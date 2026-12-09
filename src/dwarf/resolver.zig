@@ -493,13 +493,13 @@ fn enumerateCoverable(
     }
 
     switch (info.impl) {
-        .elf => |*ef| try enumerateDwarf(allocator, &ef.dwarf.?, ef.endian, &out, keys),
+        .elf => |*ef| try enumerateDwarf(allocator, &ef.dwarf.?, &out, keys),
         .macho => |*mf| {
             // Mach-O debug info is split per object file, loaded lazily during
-            // address resolution; endian is little for these.
+            // address resolution.
             for (mf.ofiles.values()) |*maybe_of| {
                 const of = &(maybe_of.* catch continue);
-                enumerateDwarf(allocator, &of.dwarf, .little, &out, keys) catch continue;
+                enumerateDwarf(allocator, &of.dwarf, &out, keys) catch continue;
             }
         },
     }
@@ -510,13 +510,14 @@ fn enumerateCoverable(
 fn enumerateDwarf(
     allocator: std.mem.Allocator,
     d: *std.debug.Dwarf,
-    endian: std.builtin.Endian,
     out: *std.ArrayList(ResolvedLocation),
     keys: *std.ArrayList(AddrKey),
 ) !void {
     const obj = @intFromPtr(d);
-    for (d.compile_unit_list.items) |*cu| {
-        d.populateSrcLocCache(allocator, endian, cu) catch continue;
+    for (d.compile_units.items(.compile_unit), 0..) |*cu, i| {
+        // Address resolution may already have populated this CU's cache, and
+        // populateSrcLocCache asserts it has not.
+        if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, @fromBackingInt(i)) catch continue;
         const slc = &cu.src_loc_cache.?;
         // DWARF < 5 file indices are 1-based; >= 5 are 0-based.
         const shift: u32 = if (slc.version < 5) 1 else 0;

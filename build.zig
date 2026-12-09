@@ -99,7 +99,7 @@ pub fn build(b: *std.Build) void {
     // that the full pipeline (sancov → .zcov → DWARF → report) is correct.
     const itest_options = b.addOptions();
     itest_options.addOptionPath("rt_lib_path", rt_obj.getEmittedBin());
-    itest_options.addOption([]const u8, "sample_dir", b.root.joinString(b.graph.arena, "test/sample") catch @panic("OOM"));
+    itest_options.addOptionPathUntracked("sample_dir", b.path("test/sample"));
     itest_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
 
     const itest_exe = b.addExecutable(.{

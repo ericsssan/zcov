@@ -366,4 +366,4 @@ zig build test   # run unit tests
 zig build bench  # run performance benchmarks
 ```
 
-Tracks the latest **Zig master** nightly (CI installs `master`). It was last verified against `0.17.0-dev.1509+bb296ab9b` — recorded as `minimum_zig_version` in `build.zig.zon`. The project uses in-flux std/build APIs, so a future master may need a small porting pass; if `zig build` fails on a fresh master, that's expected churn, not a bug.
+Tracks the latest **Zig master** nightly (CI installs `master`). It was last verified against `0.18.0-dev.1708+99ab0934a` — recorded as `minimum_zig_version` in `build.zig.zon`. The project uses in-flux std/build APIs, so a future master may need a small porting pass; if `zig build` fails on a fresh master, that's expected churn, not a bug.
