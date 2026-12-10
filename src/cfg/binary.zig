@@ -103,6 +103,9 @@ fn loadElf(gpa: std.mem.Allocator, file: []const u8) !?Image {
             if (start > file.len or file.len - start < size) continue;
             try out.append(gpa, .{ .addr = value, .code = file[@intCast(start)..][0..@intCast(size)] });
         }
+        // An ELF file has at most one SHT_SYMTAB. Stopping here also keeps a
+        // crafted file with thousands of headers naming one table linear.
+        break;
     }
     return finishImage(gpa, arch, &out);
 }
