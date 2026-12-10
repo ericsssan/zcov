@@ -50,7 +50,7 @@ pub fn resolveAddresses(
     var info = try std.debug.Info.load(allocator, io, handle.path, &coverage, builtin.object_format, builtin.cpu.arch);
     defer info.deinit(allocator);
 
-    return resolvePcs(allocator, io, &info, &coverage, slide, pcs);
+    return resolvePcs(allocator, io, &info, slide, pcs);
 }
 
 /// Result of `analyze`: resolved hits (parallel to the input PCs) plus every
@@ -114,7 +114,7 @@ pub fn analyze(
     const hit_starts = if (pcs.len == 0)
         try allocator.alloc(ResolvedLocation, 0)
     else
-        try resolvePcs(allocator, io, &info, &coverage, slide, pcs);
+        try resolvePcs(allocator, io, &info, slide, pcs);
     defer freeLocations(allocator, hit_starts);
 
     const vaddrOf = struct {
@@ -143,7 +143,7 @@ pub fn analyze(
     const blocks = if (block_pcs.len == 0)
         try allocator.alloc(ResolvedLocation, 0)
     else
-        try resolvePcs(allocator, io, &info, &coverage, slide, block_pcs);
+        try resolvePcs(allocator, io, &info, slide, block_pcs);
     errdefer freeLocations(allocator, blocks);
 
     if (block_pcs.len == 0 or coverable.len != coverable_keys.items.len) {
@@ -197,58 +197,64 @@ fn openBinary(io: std.Io, bin_path: []const u8) !OpenedBinary {
 }
 
 /// Resolve `pcs` against already-loaded debug info. Returns locations in input
-/// order.
+/// order; an address no debug info covers comes back as "<unknown>", line 0.
+///
+/// This does its own compile-unit lookup instead of going through
+/// `std.debug.Info.resolveAddresses`, because that drops the compile unit's
+/// `DW_AT_comp_dir`: a relative directory entry (Linux builds of Zig's std and
+/// compiler_rt use `std`, `compiler_rt`) would come back relative and look
+/// like a project file. `sourcePath` is shared with `enumerateDwarf`, so a hit
+/// and a coverable line for the same row always get the same path.
 fn resolvePcs(
     allocator: std.mem.Allocator,
     io: std.Io,
     info: *std.debug.Info,
-    coverage: *std.debug.Coverage,
     slide: i64,
     pcs: []const u64,
 ) ResolveError![]ResolvedLocation {
-    // Convert runtime addresses to virtual addresses (subtract ASLR slide).
-    const virtual_pcs = try allocator.alloc(u64, pcs.len);
-    defer allocator.free(virtual_pcs);
-    for (pcs, virtual_pcs) |pc, *vpc| {
-        vpc.* = if (slide >= 0)
+    const result = try allocator.alloc(ResolvedLocation, pcs.len);
+    var done: usize = 0;
+    errdefer {
+        for (result[0..done]) |loc| {
+            if (!std.mem.eql(u8, loc.file, "<unknown>")) allocator.free(loc.file);
+        }
+        allocator.free(result);
+    }
+
+    for (pcs, result) |pc, *out| {
+        const vaddr = if (slide >= 0)
             pc -| @as(u64, @intCast(slide))
         else
             pc + @as(u64, @intCast(-slide));
+        out.* = try locate(allocator, io, info, vaddr);
+        done += 1;
     }
-
-    // Sort for resolveAddresses (requires ascending order). Keep a sort index to
-    // map results back to original order.
-    const IndexedPc = struct { pc: u64, orig_idx: usize };
-    const indexed = try allocator.alloc(IndexedPc, pcs.len);
-    defer allocator.free(indexed);
-    for (virtual_pcs, 0..) |pc, i| indexed[i] = .{ .pc = pc, .orig_idx = i };
-    std.mem.sort(IndexedPc, indexed, {}, struct {
-        fn lt(_: void, a: IndexedPc, b: IndexedPc) bool {
-            return a.pc < b.pc;
-        }
-    }.lt);
-
-    const sorted_pcs = try allocator.alloc(u64, pcs.len);
-    defer allocator.free(sorted_pcs);
-    for (indexed, sorted_pcs) |ip, *sp| sp.* = ip.pc;
-
-    const raw_locs = try allocator.alloc(std.debug.Coverage.SourceLocation, pcs.len);
-    defer allocator.free(raw_locs);
-    try info.resolveAddresses(allocator, io, sorted_pcs, raw_locs);
-
-    const result = try allocator.alloc(ResolvedLocation, pcs.len);
-    errdefer allocator.free(result);
-
-    const sorted_results = try allocator.alloc(ResolvedLocation, pcs.len);
-    defer allocator.free(sorted_results);
-    for (raw_locs, 0..) |raw, i| {
-        sorted_results[i] = try convertSourceLocation(coverage, allocator, raw);
-    }
-    for (indexed, sorted_results) |ip, sr| {
-        result[ip.orig_idx] = sr;
-    }
-
     return result;
+}
+
+const unknown_location: ResolvedLocation = .{ .file = "<unknown>", .line = 0, .column = 0 };
+
+/// Source location of one virtual address, or `unknown_location`.
+fn locate(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    info: *std.debug.Info,
+    vaddr: u64,
+) error{OutOfMemory}!ResolvedLocation {
+    const key = translate(info, allocator, io, vaddr) orelse return unknown_location;
+    const d: *std.debug.Dwarf = @ptrFromInt(key.obj);
+    if (d.compile_units_by_pc.len == 0) {
+        d.populateRanges(allocator) catch return unknown_location;
+        if (d.compile_units_by_pc.len == 0) return unknown_location;
+    }
+    const cui = d.findCompileUnit(key.addr) orelse return unknown_location;
+    const cu = cui.ptr(d);
+    if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, cui) catch return unknown_location;
+    const slc = &cu.src_loc_cache.?;
+    const entry = slc.findSource(key.addr) catch return unknown_location;
+    if (entry.isInvalid()) return unknown_location;
+    const path = try sourcePath(allocator, cu, slc, entry.file) orelse return unknown_location;
+    return .{ .file = path, .line = entry.line, .column = entry.column };
 }
 
 /// An address, qualified by which DWARF object it belongs to.
@@ -519,25 +525,57 @@ fn enumerateDwarf(
         // populateSrcLocCache asserts it has not.
         if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, @fromBackingInt(i)) catch continue;
         const slc = &cu.src_loc_cache.?;
-        // DWARF < 5 file indices are 1-based; >= 5 are 0-based.
-        const shift: u32 = if (slc.version < 5) 1 else 0;
         for (slc.line_table.keys(), slc.line_table.values()) |addr, entry| {
             if (entry.isInvalid()) continue; // end_sequence marker
             if (entry.line == 0) continue;
-            if (entry.file < shift) continue;
-            const fi = entry.file - shift;
-            if (fi >= slc.files.len) continue;
-            const fe = slc.files[fi];
-            if (fe.dir_index >= slc.directories.len) continue;
-            const dir = slc.directories[fe.dir_index].path;
-            const path = if (dir.len > 0)
-                try std.fs.path.join(allocator, &.{ dir, fe.path })
-            else
-                try allocator.dupe(u8, fe.path);
+            const path = try sourcePath(allocator, cu, slc, entry.file) orelse continue;
             try out.append(allocator, .{ .file = path, .line = entry.line, .column = entry.column });
             try keys.append(allocator, .{ .obj = obj, .addr = addr });
         }
     }
+}
+
+/// The path of line-table file `file` in compile unit `cu`, or null when the
+/// index is out of range. Caller owns the result.
+fn sourcePath(
+    allocator: std.mem.Allocator,
+    cu: *const std.debug.Dwarf.CompileUnit,
+    slc: *const std.debug.Dwarf.CompileUnit.SrcLocCache,
+    file: u32,
+) error{OutOfMemory}!?[]u8 {
+    // DWARF < 5 file indices are 1-based; >= 5 are 0-based.
+    const shift: u32 = if (slc.version < 5) 1 else 0;
+    if (file < shift) return null;
+    const fi = file - shift;
+    if (fi >= slc.files.len) return null;
+    const fe = slc.files[fi];
+    if (fe.dir_index >= slc.directories.len) return null;
+    // DWARF 5 also records the compilation directory as directory 0.
+    const comp_dir: []const u8 = cu.comp_dir orelse
+        if (slc.directories.len > 0) slc.directories[0].path else "";
+    return try joinSourcePath(allocator, comp_dir, slc.directories[fe.dir_index].path, fe.path);
+}
+
+/// Build a source path the way DWARF defines it: a relative file name is
+/// relative to its directory entry, and a relative directory entry is relative
+/// to the compile unit's compilation directory (`DW_AT_comp_dir`).
+///
+/// Skipping the last step is what made Linux reports list ~140 files of Zig's
+/// std and compiler_rt as project files: their compile units use the directory
+/// entries `std` and `compiler_rt`, relative to the Zig lib directory.
+pub fn joinSourcePath(
+    allocator: std.mem.Allocator,
+    comp_dir: []const u8,
+    dir: []const u8,
+    file: []const u8,
+) error{OutOfMemory}![]u8 {
+    const isAbs = std.fs.path.isAbsolute;
+    if (isAbs(file)) return allocator.dupe(u8, file);
+    if (dir.len > 0 and isAbs(dir)) return std.fs.path.join(allocator, &.{ dir, file });
+    if (comp_dir.len > 0 and dir.len > 0) return std.fs.path.join(allocator, &.{ comp_dir, dir, file });
+    if (comp_dir.len > 0) return std.fs.path.join(allocator, &.{ comp_dir, file });
+    if (dir.len > 0) return std.fs.path.join(allocator, &.{ dir, file });
+    return allocator.dupe(u8, file);
 }
 
 fn freeLocations(allocator: std.mem.Allocator, locs: []ResolvedLocation) void {
@@ -547,31 +585,42 @@ fn freeLocations(allocator: std.mem.Allocator, locs: []ResolvedLocation) void {
     allocator.free(locs);
 }
 
-fn convertSourceLocation(
-    coverage: *std.debug.Coverage,
-    allocator: std.mem.Allocator,
-    raw: std.debug.Coverage.SourceLocation,
-) !ResolvedLocation {
-    if (raw.file == .invalid) {
-        return .{ .file = "<unknown>", .line = 0, .column = 0 };
-    }
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
-    const file = coverage.fileAt(raw.file);
-    const basename = coverage.stringAt(file.basename);
+test "joinSourcePath resolves a relative directory against comp_dir (Linux std/compiler_rt)" {
+    const a = std.testing.allocator;
+    // What Linux builds emit for Zig's prebuilt fuzzer runtime and compiler_rt:
+    // a relative directory entry, relative to the Zig lib directory.
+    const p = try joinSourcePath(a, "/opt/zig/lib", "std", "mem.zig");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/opt/zig/lib/std/mem.zig", p);
 
-    // Reconstruct the full path: directory + "/" + basename.
-    const dir_idx = file.directory_index;
-    const dir_key = coverage.directories.keys()[dir_idx];
-    const dir_name = coverage.stringAt(dir_key);
+    const q = try joinSourcePath(a, "/opt/zig/lib", "compiler_rt", "absv.zig");
+    defer a.free(q);
+    try std.testing.expectEqualStrings("/opt/zig/lib/compiler_rt/absv.zig", q);
+}
 
-    const full_path = if (dir_name.len > 0)
-        try std.fs.path.join(allocator, &.{ dir_name, basename })
-    else
-        try allocator.dupe(u8, basename);
+test "joinSourcePath keeps absolute directories and files as they are" {
+    const a = std.testing.allocator;
+    const p = try joinSourcePath(a, "/home/u/proj", "/home/u/proj/src", "main.zig");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/home/u/proj/src/main.zig", p);
 
-    return .{
-        .file = full_path,
-        .line = raw.line,
-        .column = raw.column,
-    };
+    const q = try joinSourcePath(a, "/home/u/proj", "src", "/abs/file.zig");
+    defer a.free(q);
+    try std.testing.expectEqualStrings("/abs/file.zig", q);
+}
+
+test "joinSourcePath with an empty directory entry uses comp_dir" {
+    const a = std.testing.allocator;
+    const p = try joinSourcePath(a, "/home/u/proj", "", "build.zig");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/home/u/proj/build.zig", p);
+
+    // Without any directory information the name is all there is.
+    const q = try joinSourcePath(a, "", "", "build.zig");
+    defer a.free(q);
+    try std.testing.expectEqualStrings("build.zig", q);
 }

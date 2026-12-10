@@ -74,3 +74,14 @@ test "anchor: github.write is reachable" {
     const data = emptyData(std.testing.allocator);
     _ = try github.write(std.testing.allocator, &buf.writer, &data, .{});
 }
+
+// The DWARF resolver is only reachable from the CLI main, like the reporters.
+// Calling into it pulls in its file, and with it the path-joining and
+// past-end-of-file tests.
+const resolver = @import("dwarf/resolver.zig");
+test "anchor: dwarf/resolver is reachable" {
+    const p = try resolver.joinSourcePath(std.testing.allocator, "/lib", "std", "mem.zig");
+    defer std.testing.allocator.free(p);
+    try std.testing.expectEqualStrings("/lib/std/mem.zig", p);
+    _ = &resolver.analyze;
+}
