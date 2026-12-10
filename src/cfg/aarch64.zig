@@ -29,8 +29,10 @@ pub fn decode(w: u32, pc: u64) Insn {
     // forms. The opc field (bits 21-24) tells them apart.
     if (w & 0xFE00_0000 == 0xD600_0000) {
         return switch ((w >> 21) & 0xF) {
-            0 => .{ .len = 4, .kind = .indirect_jump }, // BR, BRAA, ...
-            1 => .{ .len = 4, .kind = .normal }, // BLR: an indirect call
+            // BR, BRAAZ, BRABZ; and BRAA, BRAB (opc 8: the arm64e forms
+            // that take the modifier in a register).
+            0, 8 => .{ .len = 4, .kind = .indirect_jump },
+            1, 9 => .{ .len = 4, .kind = .normal }, // BLR and BLRAA etc.: indirect calls
             2, 4, 5 => .{ .len = 4, .kind = .ret }, // RET, ERET, DRPS
             else => .{ .len = 4, .kind = .normal },
         };
@@ -80,6 +82,10 @@ test "register branches, returns and traps" {
     try testing.expectEqual(Insn.Kind.ret, decode(0xD65F_03C0, 0).kind); // ret
     try testing.expectEqual(Insn.Kind.indirect_jump, decode(0xD61F_0100, 0).kind); // br x8
     try testing.expectEqual(Insn.Kind.normal, decode(0xD63F_0100, 0).kind); // blr x8
+    try testing.expectEqual(Insn.Kind.indirect_jump, decode(0xD71F_0901, 0).kind); // braa x8, x1
+    try testing.expectEqual(Insn.Kind.indirect_jump, decode(0xD61F_091F, 0).kind); // braaz x8
+    try testing.expectEqual(Insn.Kind.normal, decode(0xD73F_0901, 0).kind); // blraa x8, x1
+    try testing.expectEqual(Insn.Kind.ret, decode(0xD65F_0BFF, 0).kind); // retaa
     try testing.expectEqual(Insn.Kind.trap, decode(0xD420_0020, 0).kind); // brk #1
     try testing.expectEqual(Insn.Kind.trap, decode(0x0000_0000, 0).kind); // udf #0
     try testing.expectEqual(Insn.Kind.normal, decode(0xD100_83FF, 0).kind); // sub sp, sp, #0x20
