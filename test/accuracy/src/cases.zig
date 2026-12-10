@@ -112,3 +112,32 @@ pub fn safeIndex(xs: []const u8, i: usize) u8 {
     }
     return xs[i]; //@H
 }
+
+pub var sink: u32 = 0;
+
+// Switch prongs have no counter of their own. When a prong's first statement
+// has one (the early-return guard below, or a `try`'s error stub) and it never
+// fired, that counter must not be taken as the prong's entry.
+pub fn prongGuard(op: u8, len: usize) i32 {
+    switch (op) {
+        0x70...0x7F => {
+            if (len < 2) return -1; //@H
+            sink +%= op; //@H
+            return 1; //@H
+        },
+        else => return 0,
+    }
+}
+
+pub fn prongTry(op: u8, x: i32) !i32 {
+    switch (op) {
+        0x70...0x7F => {
+            const a = try mayFail(x); //@H
+            sink +%= op; //@H
+            return a; //@H
+        },
+        // A panic path is presumed not taken, so the prong above is the one
+        // that ran.
+        else => unreachable,
+    }
+}
