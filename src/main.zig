@@ -471,7 +471,7 @@ fn processZcovFile(
     // Coverable lines first (establish misses), then hits (upgrade to executed).
     // Order does not matter — recordCoverable never lowers a count — but doing
     // coverable first keeps intent clear.
-    // Exact block accounting, straight from the counters. Each block is
+    // Block accounting, straight from the counters. Each block is
     // attributed to the file its own address resolves to, so the same path
     // filter applies and the figure covers the same code as the line figures.
     if (analysis.blocks.len == data.counts.len) {
