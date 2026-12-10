@@ -44,8 +44,8 @@ pub const Summary = struct {
     functions_found: u32,
     functions_hit: u32,
     /// Instrumented basic blocks, and how many executed. Unlike the line
-    /// figures these involve no inference — the counters record exactly this —
-    /// so they are the numbers to trust when the two disagree.
+    /// figures these involve no inference, only the counters (which wrap at
+    /// 256 and do not cover every branch; see the README).
     blocks_found: u32 = 0,
     blocks_hit: u32 = 0,
 

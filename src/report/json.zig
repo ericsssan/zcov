@@ -4,7 +4,7 @@
 //!
 //! ```json
 //! {
-//!   "version": 1,
+//!   "version": 3,
 //!   "tool": "zig-cov",
 //!   "summary": { "lines_found": 4, "lines_hit": 3, "line_percent": 75.00, ... },
 //!   "files": [
@@ -26,7 +26,8 @@ const std = @import("std");
 const coverage = @import("../coverage.zig");
 
 /// Schema version. Bump on any incompatible change to the document shape.
-pub const schema_version = 2;
+/// 3: `function_percent` is null when no function data was collected.
+pub const schema_version = 3;
 
 /// Write the coverage data to `writer` as JSON.
 pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const coverage.CoverageData) !void {
@@ -49,8 +50,14 @@ pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const covera
     try writer.print("    \"line_percent\": {d:.2},\n", .{data.summary.linePercent()});
     try writer.print("    \"functions_found\": {d},\n", .{data.summary.functions_found});
     try writer.print("    \"functions_hit\": {d},\n", .{data.summary.functions_hit});
-    try writer.print("    \"function_percent\": {d:.2},\n", .{data.summary.functionPercent()});
-    // Exact: what the counters recorded, with no line attribution in between.
+    // zig-cov does not collect function data yet. With none found, null says
+    // "not measured"; 100.00 would say "every function covered".
+    if (data.summary.functions_found == 0) {
+        try writer.writeAll("    \"function_percent\": null,\n");
+    } else {
+        try writer.print("    \"function_percent\": {d:.2},\n", .{data.summary.functionPercent()});
+    }
+    // What the counters recorded, with no line attribution in between.
     try writer.print("    \"blocks_found\": {d},\n", .{data.summary.blocks_found});
     try writer.print("    \"blocks_hit\": {d},\n", .{data.summary.blocks_hit});
     try writer.print("    \"block_percent\": {d:.2}\n", .{data.summary.blockPercent()});
@@ -151,6 +158,8 @@ test "json output is valid and reports summary and per-line hits" {
     try std.testing.expectEqual(@as(i64, 3), summary.get("lines_found").?.integer);
     try std.testing.expectEqual(@as(i64, 2), summary.get("lines_hit").?.integer);
     try std.testing.expectApproxEqAbs(@as(f64, 66.67), summary.get("line_percent").?.float, 0.01);
+    // No function data: not measured, not 100%.
+    try std.testing.expect(summary.get("function_percent").? == .null);
 
     const files = root.get("files").?.array;
     try std.testing.expectEqual(@as(usize, 1), files.items.len);

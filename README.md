@@ -43,7 +43,7 @@ zig-cov uses the same SanitizerCoverage instrumentation Zig's built-in fuzzer re
 1. Reads `__sancov_cntrs` (one byte per instrumented block) and `__sancov_pcs1` (that block's address) at process exit
 2. Writes both to a `.zcov` binary file
 
-Recording the whole table rather than only what ran is what makes misses real: a block with a zero counter definitely never executed, and the table's addresses mark block boundaries, so an executed block can be expanded across every line it spans.
+Recording the whole table rather than only what ran is what makes misses real: a block with a zero counter never executed (or, since the 8-bit counters wrap, ran an exact multiple of 256 times), and the table's addresses mark block boundaries, so an executed block can be expanded across every line it spans.
 
 The CLI then maps those PC addresses back to `file:line` locations using DWARF debug information via `std.debug.Info` (supports ELF on Linux, Mach-O on macOS).
 
@@ -125,6 +125,9 @@ zig-cov test --fail-under=80
 zig-cov test -- --summary all
 ```
 
+If tests fail or crash, `zig-cov test` still writes the report for everything
+that ran, then exits with `zig build test`'s exit code, so CI still goes red.
+
 ### Generate a report from existing .zcov files
 
 ```sh
@@ -146,22 +149,29 @@ zig-cov report --format=lcov *.zcov
 | `--max-annotations=<n>` | `10` | Cap for `--format=github` (`0` = no cap) |
 
 By default only files under `--project` are reported — the Zig standard library
-and other out-of-tree files are hidden. Relative source paths (project-local)
-are always kept. To report everything, pass an `--include` that matches (e.g.
-`--include=.zig`); to see the std library too, `--include=/std/`.
+and other out-of-tree files are hidden. To report everything, pass an
+`--include` that matches (e.g. `--include=.zig`); to see the std library too,
+`--include=/std/`.
 
 ## Block coverage
 
 Alongside the line figures, `zig-cov` reports:
 
 ```
-Blocks (exact)                          62.5% (5/8)
+Blocks (counters)                       62.5% (5/8)
 ```
 
-This is what the counters literally recorded — how many instrumented basic
-blocks executed — with no line attribution in between, so unlike the line
-percentage it cannot be wrong. Blocks are attributed to files by their own
-address, so the same `--include`/`--exclude` filtering applies.
+This is what the counters recorded — how many instrumented basic blocks
+executed — with no line attribution in between. Blocks are attributed to files
+by their own address, so the same `--include`/`--exclude` filtering applies.
+It is closer to the truth than the line figure, but not exact:
+
+- The counters are 8 bits wide and wrap at 256, so a block that ran a multiple
+  of 256 times reads as not executed.
+- Zig puts no counter on switch prongs, safety checks or panic paths, so an
+  untested prong does not lower this figure.
+- A few blocks are filed under a std file (Zig's debug info for inline calls)
+  and are filtered out with it.
 
 It answers a stricter question than line coverage, closer to branch coverage: an
 error path that never runs is an unexecuted block even when every *line* of the
@@ -179,11 +189,11 @@ miss; lines with no generated code are absent.
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "tool": "zig-cov",
   "summary": {
     "lines_found": 819, "lines_hit": 301, "line_percent": 36.75,
-    "functions_found": 0, "functions_hit": 0, "function_percent": 100.00,
+    "functions_found": 0, "functions_hit": 0, "function_percent": null,
     "blocks_found": 512, "blocks_hit": 190, "block_percent": 37.11
   },
   "files": [
@@ -198,6 +208,8 @@ miss; lines with no generated code are absent.
 ```
 
 `version` is the schema version, bumped on any incompatible change.
+zig-cov does not measure function coverage yet: `function_percent` is `null`
+and the `functions` arrays are empty.
 
 ## Cobertura XML
 
@@ -283,10 +295,16 @@ NumPCs:     u32    = number of instrumented blocks
 BinPathLen: u16    = byte length of binary path
 BinPath:    [BinPathLen]u8
 PCs:        [NumPCs]u64 = address of every instrumented block
-Counts:     [NumPCs]u8  = execution count per block, saturating at 255
+Counts:     [NumPCs]u8  = execution count per block, modulo 256 (the
+                          counters wrap: 256 runs read as 0)
 ```
 
 Multiple `.zcov` files (one per test binary invocation) are merged by the CLI before generating the report.
+
+The runtime writes the file at normal exit, and also when the process receives
+SIGABRT (a panic or crash) or SIGTERM, so a crashed test keeps its coverage. A
+process killed with SIGKILL, which is what `zig build --test-timeout` uses,
+writes nothing.
 
 ## Performance
 
@@ -308,17 +326,20 @@ zig build bench
 
 - **Requires the LLVM backend.** `sanitize_coverage_trace_pc_guard` is only emitted by the LLVM backend. Zig increasingly defaults to the self-hosted backend (already the case for Debug on x86_64), which silently produces no instrumentation, so the setup snippet forces it with `use_llvm = true`. This also means `Debug` or `ReleaseSafe` only — `ReleaseFast`/`ReleaseSmall` are not supported. Coverage is inherently a debug-time activity, so this is not expected to be a practical constraint. Tracked upstream: [#23242](https://github.com/ziglang/zig/issues/23242).
 - **Line-level accuracy.** The fast mode reports line coverage, not branch/expression coverage. A line is marked hit if any control-flow edge on that line executed.
-- **Line coverage is approximate.** Coverage points are chosen by the Zig compiler, and it places them where *fuzzing* benefits rather than at every branch — `Sema.zig` marks error-handling branches as points of interest and explicitly declines others ("code coverage is not valuable on either branch", "not wanted for panic branches"). zig-cov takes that exact table and attributes each source line to the last point at or before it, which is exact for straight-line code.
+- **Line coverage is an estimate.** Coverage points are chosen by the Zig compiler, and it places them where *fuzzing* benefits rather than at every branch — `Sema.zig` marks error-handling branches as points of interest and explicitly declines others ("code coverage is not valuable on either branch", "not wanted for panic branches"). zig-cov attributes each source line to the last point at or before it in the binary, then withdraws hits inside `if`/`else`/`while`/`for` bodies whose own entry counter stayed at zero. That is right for straight-line code and wrong in known places:
 
-  Conditional bodies are handled separately, because a body with no point of its own would otherwise inherit the status of the code before it and report a never-taken branch as **covered** — the error that matters, since it hides untested code. The compiler puts a counter on a body's opening line that counts *entries into that body*, so zig-cov reads that as the verdict: zero means the loop never iterated or the branch was never taken, whatever the surrounding code did. Never-executed `if`, `else`, `while` and `for` bodies are reported as misses, including the awkward case of a body ending in `return`, where the point that resumes afterwards is attributed to the body's last line. The integration test pins both.
+  - Lines after a successful `try` are often reported **missed** although they ran: the error branch's counter sits in front of them. This is the largest error, and the reason a fully exercised test body reads below 100%.
+  - Lines after code that left early (a failing `try`, a taken `return`, an `errdefer` path) can be reported **hit** although they did not run.
+  - A braceless `if` body, an arm of an `if` expression and a one-line switch prong can inherit the status of the code before them. A braced switch prong is always reported missed, because Zig puts no counter on prongs.
+  - Counters wrap at 256 (see Block coverage).
+  - Zig's debug info for inline calls sometimes files a line under the wrong source file. Rows that point past the end of a file are dropped; the rest cannot be detected.
+  - Functions that are never referenced are not compiled, so their files or lines are absent rather than 0%.
 
-  One gap remains, and it understates rather than overstates: lines following a `try` can be reported missed. The error branch *is* instrumented, and when it never fires it still sits between the executed code and the lines after it, which have no point of their own. A function whose every line runs but which never fails therefore reads below 100%.
-
-  Treat line percentages as a close estimate and read the annotated source rather than a single number — **block coverage** (below) involves no inference at all. Closing the last gap needs Zig to emit a coverage point per branch; it is not LLVM's `-fsanitize-coverage` pruning, since Zig sets `PCTable` and `Inline8bitCounters` to false and emits its own instrumentation.
-
+  On a hand-labelled fixture of 164 lines, about one line in five was misreported, most of them lines after a `try` reported missed. Read the annotated source rather than trusting a single number.
+- **No function coverage.** The Functions column reads "not measured".
 - **No Windows support yet.** Three concrete gaps need fixing before Windows works:
   1. `std.debug.Info.load` only handles `.elf` and `.macho` — `.coff` (Windows PE) hits an `UnsupportedDebugInfo` error at runtime (`src/dwarf/resolver.zig`)
-  2. The temp directory is hardcoded to `/tmp/zig-cov-{pid}` — Windows has no `/tmp/` (`src/build_orchestrator.zig:128`)
+  2. The per-run temp directory is created with POSIX permissions (0700) under `$TMPDIR` or `/tmp` (`src/build_orchestrator.zig:201`)
   3. Finding the Zig executable uses `which zig` — Windows uses `where` instead (`src/build_orchestrator.zig:143`)
 
   Planned for v1.0.

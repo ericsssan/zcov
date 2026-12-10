@@ -100,6 +100,10 @@ pub fn build(b: *std.Build) void {
     const itest_options = b.addOptions();
     itest_options.addOptionPath("rt_lib_path", rt_obj.getEmittedBin());
     itest_options.addOptionPathUntracked("sample_dir", b.path("test/sample"));
+    itest_options.addOptionPathUntracked("failing_dir", b.path("test/failing"));
+    // The CLI itself, for end-to-end runs. The test copies it next to
+    // zig-cov-rt.o, which is where it looks for the runtime.
+    itest_options.addOptionPath("zig_cov_exe", exe.getEmittedBin());
     itest_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
 
     const itest_exe = b.addExecutable(.{

@@ -222,7 +222,184 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] never-executed branch bodies are misses, not false positives\n", .{step});
 
+    // Step 12: every path the resolver hands out is absolute, and no line lies
+    // past the end of its file. On Linux the std and compiler_rt compile units
+    // use relative directory entries (`std`, `compiler_rt`), which used to come
+    // out relative and be counted as project files. And Zig's inline-call debug
+    // info puts rows such as root.zig:58 into the 28-line root.zig.
+    {
+        var d = try zcov_format.read(gpa, io, all_zcov[0]);
+        defer d.deinit();
+        var analysis = try resolver.analyze(gpa, io, d.bin_path, d.slide, d.pcs, d.counts);
+        defer analysis.deinit();
+        const sample_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, build_options.sample_dir, gpa);
+        defer gpa.free(sample_abs);
+        for ([_][]const resolver.ResolvedLocation{ analysis.coverable, analysis.hits }) |locs| {
+            for (locs) |loc| {
+                if (!std.fs.path.isAbsolute(loc.file)) {
+                    std.debug.print("relative path from the resolver: {s}:{d}\n", .{ loc.file, loc.line });
+                    fail("the resolver returned a relative path; comp_dir was not applied");
+                }
+                if (!std.mem.startsWith(u8, loc.file, sample_abs)) continue;
+                const lines = try lineCount(gpa, io, loc.file);
+                if (loc.line > lines) {
+                    std.debug.print("{s}:{d} but the file has {d} lines\n", .{ loc.file, loc.line, lines });
+                    fail("a line past the end of its file was reported");
+                }
+            }
+        }
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] resolver paths are absolute and no line is past the end of its file\n", .{step});
+
+    // The CLI looks for zig-cov-rt.o next to itself, so put the two together.
+    const cli = try installCli(gpa, io, zcov_dir);
+    defer gpa.free(cli);
+
+    // Step 13: the CLI's default filter keeps the sample's own files only.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "sample.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.sample_dir, lcov_path);
+        check(code == 0, "zig-cov test on the sample exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        for (report.files.items) |f| {
+            const ok = std.mem.eql(u8, f, "src/math.zig") or std.mem.eql(u8, f, "src/root.zig");
+            if (!ok) {
+                std.debug.print("unexpected file in the sample report: {s}\n", .{f});
+                fail("the sample report holds files from outside the project");
+            }
+        }
+        check(report.files.items.len == 2, "the sample report should hold exactly src/math.zig and src/root.zig");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] the sample report holds only the project's two files\n", .{step});
+
+    // Step 14: failing and crashing tests still produce a report, the panicking
+    // process keeps its coverage, and the failure is passed on.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "failing.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.failing_dir, lcov_path);
+        check(code != 0, "zig-cov test must exit non-zero when tests fail");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const passing = report.hits("src/root.zig", 7) orelse fail("failing project: line 7 missing from the report");
+        const before_panic = report.hits("src/root.zig", 11) orelse fail("failing project: line 11 missing from the report");
+        const never = report.hits("src/root.zig", 15) orelse fail("failing project: line 15 missing from the report");
+        check(passing > 0, "a line run by a passing test must be hit");
+        check(before_panic > 0, "a line run only by the test that panicked must be hit (SIGABRT handler)");
+        check(never == 0, "a function that is never called must be a miss");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] failing and panicking tests still produce a report and a non-zero exit\n", .{step});
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
+}
+
+/// Copy the CLI and zig-cov-rt.o into `<dir>/bin/`. Returns the CLI's path.
+fn installCli(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
+    const bin_dir = try std.fs.path.join(gpa, &.{ dir, "bin" });
+    defer gpa.free(bin_dir);
+    std.Io.Dir.createDirAbsolute(io, bin_dir, .default_dir) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+    const cwd = std.Io.Dir.cwd();
+    const rt_dest = try std.fs.path.join(gpa, &.{ bin_dir, "zig-cov-rt.o" });
+    defer gpa.free(rt_dest);
+    try cwd.copyFile(build_options.rt_lib_path, cwd, rt_dest, io, .{});
+    const cli_dest = try std.fs.path.join(gpa, &.{ bin_dir, "zig-cov" });
+    errdefer gpa.free(cli_dest);
+    try cwd.copyFile(build_options.zig_cov_exe, cwd, cli_dest, io, .{});
+    return cli_dest;
+}
+
+/// Run `zig-cov test --format=lcov` on `project_dir`. Returns its exit code.
+fn runCli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    project_dir: []const u8,
+    lcov_path: []const u8,
+) !u8 {
+    const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project_dir});
+    defer gpa.free(project_arg);
+    const output_arg = try std.fmt.allocPrint(gpa, "--output={s}", .{lcov_path});
+    defer gpa.free(output_arg);
+
+    // zig-cov finds zig on PATH; put the one running this build first.
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var it = parent_env.iterator();
+    while (it.next()) |entry| try env.put(entry.key_ptr.*, entry.value_ptr.*);
+    const zig_dir = std.fs.path.dirname(build_options.zig_exe) orelse ".";
+    const old_path = parent_env.get("PATH") orelse "";
+    const new_path = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ zig_dir, old_path });
+    defer gpa.free(new_path);
+    try env.put("PATH", new_path);
+
+    std.debug.print("running: {s} test --format=lcov {s} {s}\n", .{ cli, project_arg, output_arg });
+    const result = try std.process.run(gpa, io, .{
+        .argv = &.{ cli, "test", "--format=lcov", project_arg, output_arg },
+        .environ_map = &env,
+    });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    if (result.stderr.len > 0) std.debug.print("[zig-cov stderr]\n{s}\n", .{result.stderr});
+    return switch (result.term) {
+        .exited => |code| code,
+        else => fail("zig-cov terminated abnormally"),
+    };
+}
+
+/// The parts of an LCOV tracefile the checks above need.
+const Lcov = struct {
+    arena: std.heap.ArenaAllocator,
+    files: std.ArrayList([]const u8) = .empty,
+    /// "path:line" -> hit count
+    lines: std.StringHashMapUnmanaged(u64) = .empty,
+
+    fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Lcov {
+        var self: Lcov = .{ .arena = .init(gpa) };
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
+        var current: []const u8 = "";
+        var it = std.mem.tokenizeScalar(u8, text, '\n');
+        while (it.next()) |line| {
+            if (std.mem.startsWith(u8, line, "SF:")) {
+                current = line[3..];
+                try self.files.append(a, current);
+            } else if (std.mem.startsWith(u8, line, "DA:")) {
+                var parts = std.mem.splitScalar(u8, line[3..], ',');
+                const n = parts.next() orelse continue;
+                const count = std.fmt.parseInt(u64, parts.next() orelse continue, 10) catch continue;
+                try self.lines.put(a, try std.fmt.allocPrint(a, "{s}:{s}", .{ current, n }), count);
+            }
+        }
+        return self;
+    }
+
+    fn deinit(self: *Lcov) void {
+        self.arena.deinit();
+    }
+
+    fn hits(self: *Lcov, file: []const u8, line: u32) ?u64 {
+        var buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "{s}:{d}", .{ file, line }) catch return null;
+        return self.lines.get(key);
+    }
+};
+
+fn lineCount(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !u32 {
+    const src = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024));
+    defer gpa.free(src);
+    var n: u32 = @intCast(std.mem.count(u8, src, "\n"));
+    if (src.len > 0 and src[src.len - 1] != '\n') n += 1;
+    return n;
 }
 
 // ---------------------------------------------------------------------------
