@@ -16,6 +16,7 @@ const std = @import("std");
 pub const OrchestratorError = error{
     ZigNotFound,
     BuildFailed,
+    TempDirFailed,
     NoCoverageFiles,
     RuntimeNotFound,
 } || std.mem.Allocator.Error || std.process.SpawnError || std.process.RunError ||
@@ -63,7 +64,7 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
 
     // Create a temporary directory for .zcov output.
     var tmp_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const zcov_dir = try makeTmpDir(io, &tmp_dir_buf);
+    const zcov_dir = try makeTmpDir(io, opts.parent_environ, &tmp_dir_buf);
     errdefer removeTmpDir(io, zcov_dir);
 
     // Find the zig executable.
@@ -191,14 +192,39 @@ fn findRuntime(
     return error.RuntimeNotFound;
 }
 
-fn makeTmpDir(io: std.Io, buf: []u8) OrchestratorError![]const u8 {
-    const pid = std.c.getpid();
-    const path = std.fmt.bufPrint(buf, "/tmp/zig-cov-{d}", .{pid}) catch return error.ZigNotFound;
-    std.Io.Dir.createDirAbsolute(io, path, .default_dir) catch |e| switch (e) {
-        error.PathAlreadyExists => {},
-        else => return error.BuildFailed,
-    };
-    return path;
+/// Create a fresh, private directory for this run: `<tmp>/zig-cov-<random>`,
+/// mode 0700, in $TMPDIR (when it is an absolute path) or /tmp.
+///
+/// The name is random and an existing directory is never reused, like
+/// mkdtemp(3). A predictable name such as zig-cov-<pid> would let another
+/// user create it first and then read or plant the .zcov files in it.
+fn makeTmpDir(io: std.Io, environ: *const std.process.Environ.Map, buf: []u8) OrchestratorError![]const u8 {
+    const base = tmpBase(environ);
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        var raw: [8]u8 = undefined;
+        io.random(&raw);
+        const name = std.fmt.bytesToHex(raw, .lower);
+        const path = std.fmt.bufPrint(buf, "{s}/zig-cov-{s}", .{ base, &name }) catch return error.TempDirFailed;
+        std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |e| switch (e) {
+            error.PathAlreadyExists => continue,
+            else => {
+                std.debug.print("zig-cov: cannot create a temp dir in {s}: {t}\n", .{ base, e });
+                return error.TempDirFailed;
+            },
+        };
+        return path;
+    }
+    std.debug.print("zig-cov: cannot create a temp dir in {s}: every name tried exists\n", .{base});
+    return error.TempDirFailed;
+}
+
+/// $TMPDIR without trailing slashes when it is an absolute path, else /tmp.
+fn tmpBase(environ: *const std.process.Environ.Map) []const u8 {
+    const dir = environ.get("TMPDIR") orelse return "/tmp";
+    const trimmed = std.mem.trimEnd(u8, dir, "/");
+    if (trimmed.len == 0 or !std.fs.path.isAbsolute(trimmed)) return "/tmp";
+    return trimmed;
 }
 
 fn removeTmpDir(io: std.Io, path: []const u8) void {
