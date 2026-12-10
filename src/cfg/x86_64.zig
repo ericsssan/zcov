@@ -67,7 +67,7 @@ fn decodeRaw(code: []const u8) Raw {
             0xC4 => 2,
             else => 3,
         };
-        if (i + payload + 1 >= code.len) return .invalid;
+        if (i + payload >= code.len) return .invalid;
         const map: u8 = switch (op) {
             0xC5 => 1,
             0xC4 => code[i] & 0x1F,
@@ -230,4 +230,69 @@ fn finish(code: []const u8, i: usize, tail: usize, kind: Insn.Kind, rel: i64) Ra
     const len = i + tail;
     if (len > code.len or len > 15) return .invalid;
     return .{ .len = @intCast(len), .kind = kind, .rel = rel };
+}
+
+const testing = std.testing;
+
+fn expectInsn(bytes: []const u8, len: u8, kind: Insn.Kind) !void {
+    const insn = decode(bytes, 0x1000);
+    testing.expectEqual(len, insn.len) catch |e| {
+        std.debug.print("length of {x}\n", .{bytes});
+        return e;
+    };
+    try testing.expectEqual(kind, insn.kind);
+}
+
+test "instruction lengths" {
+    try expectInsn(&.{0x55}, 1, .normal); // push rbp
+    try expectInsn(&.{ 0x48, 0x89, 0xE5 }, 3, .normal); // mov rbp, rsp
+    try expectInsn(&.{ 0x48, 0x83, 0xEC, 0x20 }, 4, .normal); // sub rsp, 0x20
+    try expectInsn(&.{ 0x48, 0x8B, 0x45, 0xF8 }, 4, .normal); // mov rax, [rbp-8]
+    try expectInsn(&.{ 0x48, 0x8B, 0x05, 0, 0, 0, 0 }, 7, .normal); // mov rax, [rip]
+    try expectInsn(&.{ 0x48, 0x8B, 0x04, 0x24 }, 4, .normal); // mov rax, [rsp]
+    try expectInsn(&.{ 0x48, 0x8B, 0x44, 0x24, 0x08 }, 5, .normal); // mov rax, [rsp+8]
+    try expectInsn(&.{ 0x8B, 0x04, 0x25, 0, 0, 0, 0 }, 7, .normal); // mov eax, [abs]
+    try expectInsn(&.{ 0xC7, 0x45, 0xFC, 1, 0, 0, 0 }, 7, .normal); // mov dword [rbp-4], 1
+    try expectInsn(&.{ 0x66, 0xC7, 0x45, 0xFC, 1, 0 }, 6, .normal); // mov word [rbp-4], 1
+    try expectInsn(&.{ 0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8 }, 10, .normal); // movabs rax, imm64
+    try expectInsn(&.{ 0xB8, 1, 0, 0, 0 }, 5, .normal); // mov eax, 1
+    try expectInsn(&.{ 0x0F, 0x1F, 0x44, 0, 0 }, 5, .normal); // nop dword [rax+rax]
+    try expectInsn(&.{ 0x66, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0 }, 9, .normal);
+    try expectInsn(&.{ 0xF3, 0x0F, 0x1E, 0xFA }, 4, .normal); // endbr64
+    try expectInsn(&.{ 0x0F, 0xB6, 0x45, 0xFF }, 4, .normal); // movzx eax, byte [rbp-1]
+    try expectInsn(&.{ 0x48, 0x8D, 0x3D, 0, 0, 0, 0 }, 7, .normal); // lea rdi, [rip]
+    try expectInsn(&.{ 0xF6, 0x45, 0xF8, 0x01 }, 4, .normal); // test byte [rbp-8], 1
+    try expectInsn(&.{ 0xF7, 0xD8 }, 2, .normal); // neg eax
+    try expectInsn(&.{ 0xF7, 0xC0, 1, 0, 0, 0 }, 6, .normal); // test eax, 1
+    try expectInsn(&.{ 0x66, 0x0F, 0x6F, 0x45, 0xF0 }, 5, .normal); // movdqa xmm0, [rbp-16]
+    try expectInsn(&.{ 0x66, 0x0F, 0x38, 0x00, 0xC1 }, 5, .normal); // pshufb xmm0, xmm1
+    try expectInsn(&.{ 0x66, 0x0F, 0x3A, 0x0F, 0xC1, 0x08 }, 6, .normal); // palignr xmm0, xmm1, 8
+    try expectInsn(&.{ 0xC5, 0xF8, 0x77 }, 3, .normal); // vzeroupper
+    try expectInsn(&.{ 0xC5, 0xFA, 0x6F, 0x45, 0xF0 }, 5, .normal); // vmovdqu xmm0, [rbp-16]
+    try expectInsn(&.{ 0xC4, 0xE3, 0x79, 0x16, 0xC0, 0x01 }, 6, .normal); // vpextrd eax, xmm0, 1
+    try expectInsn(&.{ 0x62, 0xF1, 0x7C, 0x48, 0x10, 0x45, 0x01 }, 7, .normal); // vmovups zmm0, [rbp+0x40]
+    try expectInsn(&.{ 0xF0, 0xFE, 0x05, 0, 0, 0, 0 }, 7, .normal); // lock inc byte [rip]
+}
+
+test "branches and their targets" {
+    try testing.expectEqual(Insn{ .len = 2, .kind = .cond_jump, .target = 0x1012 }, decode(&.{ 0x74, 0x10 }, 0x1000));
+    try testing.expectEqual(Insn{ .len = 6, .kind = .cond_jump, .target = 0x1006 - 0x10 }, decode(&.{ 0x0F, 0x84, 0xF0, 0xFF, 0xFF, 0xFF }, 0x1000));
+    try testing.expectEqual(Insn{ .len = 2, .kind = .jump, .target = 0x0FFE }, decode(&.{ 0xEB, 0xFC }, 0x1000));
+    try testing.expectEqual(Insn{ .len = 5, .kind = .jump, .target = 0x1105 }, decode(&.{ 0xE9, 0x00, 0x01, 0, 0 }, 0x1000));
+    try testing.expectEqual(Insn{ .len = 5, .kind = .call, .target = 0x1025 }, decode(&.{ 0xE8, 0x20, 0, 0, 0 }, 0x1000));
+    try expectInsn(&.{ 0xFF, 0xE0 }, 2, .indirect_jump); // jmp rax
+    try expectInsn(&.{ 0xFF, 0x24, 0xC5, 0, 0, 0, 0 }, 7, .indirect_jump); // jmp [rax*8]
+    try expectInsn(&.{ 0xFF, 0xD0 }, 2, .normal); // call rax
+    try expectInsn(&.{0xC3}, 1, .ret);
+    try expectInsn(&.{ 0x0F, 0x0B }, 2, .trap); // ud2
+    try expectInsn(&.{0xCC}, 1, .trap); // int3
+    try testing.expectEqual(Insn.Kind.invalid, decode(&.{0x06}, 0).kind); // push es: not in 64-bit mode
+    try testing.expectEqual(Insn.Kind.invalid, decode(&.{ 0x48, 0x8B }, 0).kind); // truncated
+}
+
+test "the coverage counter increment" {
+    try testing.expect(isByteAtomicAdd(&.{ 0xF0, 0xFE, 0x05, 0, 0, 0, 0 })); // lock inc byte [rip]
+    try testing.expect(isByteAtomicAdd(&.{ 0xF0, 0x80, 0x05, 0, 0, 0, 0, 1 })); // lock add byte [rip], 1
+    try testing.expect(!isByteAtomicAdd(&.{ 0xFE, 0x05, 0, 0, 0, 0 })); // not locked
+    try testing.expect(!isByteAtomicAdd(&.{ 0xF0, 0xFF, 0x05, 0, 0, 0, 0 })); // lock inc dword
 }

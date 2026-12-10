@@ -11,6 +11,11 @@
 //!                                         (coverable) once analyze() enumerates it
 //!   multiply(a, b) — tested            → math.zig line 10 HIT
 //!
+//! It then measures test/accuracy/, whose sources mark every judged line: a
+//! line marked `//@H` ran and must be reported hit, one marked `//@M` never ran
+//! and must not be. Those lines pin the cases that address-order attribution
+//! got wrong (the code after a `try`, defer/errdefer paths, early returns).
+//!
 //! Run with: zig build itest
 
 const std = @import("std");
@@ -46,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
     defer std.Io.Dir.deleteTree(.cwd(), io, zcov_dir) catch {};
 
     // Step 1: build and run the sample project with coverage instrumentation.
-    try runSampleWithCoverage(gpa, io, init.environ_map, zcov_dir, "1");
+    try runWithCoverage(gpa, io, init.environ_map, build_options.sample_dir, zcov_dir, "1");
 
     // Step 2: collect .zcov files.
     const zcov_files = try collectZcovFiles(gpa, io, zcov_dir);
@@ -139,7 +144,7 @@ pub fn main(init: std.process.Init) !void {
     // go through the build system too. It writes a new coverage-<pid>.zcov with
     // a different PID and (on macOS) a different ASLR slide; after merging both,
     // each function's hit count must be >= 2.
-    try runSampleWithCoverage(gpa, io, init.environ_map, zcov_dir, "2");
+    try runWithCoverage(gpa, io, init.environ_map, build_options.sample_dir, zcov_dir, "2");
 
     const all_zcov = try collectZcovFiles(gpa, io, zcov_dir);
     defer {
@@ -295,6 +300,11 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] failing and panicking tests still produce a report and a non-zero exit\n", .{step});
 
+    // Step 15: every marked line in test/accuracy/ comes out as marked.
+    const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir);
+    step += 1;
+    std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked\n", .{ step, marked });
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
 
@@ -402,6 +412,68 @@ fn lineCount(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !u32 {
     return n;
 }
 
+/// Build and run test/accuracy with coverage, report it the way `zig-cov`
+/// does, and compare every `//@H` / `//@M` line. Returns how many were judged.
+fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8) !usize {
+    const dir = try std.fs.path.join(gpa, &.{ parent_dir, "accuracy" });
+    defer gpa.free(dir);
+    std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+    try runWithCoverage(gpa, io, env, build_options.accuracy_dir, dir, "accuracy");
+    const files = try collectZcovFiles(gpa, io, dir);
+    defer {
+        for (files) |f| gpa.free(f);
+        gpa.free(files);
+    }
+    check(files.len > 0, "test/accuracy produced no .zcov file");
+
+    var cov = coverage_mod.Builder.init(gpa);
+    defer cov.deinit();
+    for (files) |path| {
+        var d = try zcov_format.read(gpa, io, path);
+        defer d.deinit();
+        var a = try resolver.analyze(gpa, io, d.bin_path, d.slide, d.pcs, d.counts);
+        defer a.deinit();
+        for (a.coverable) |loc| if (loc.line != 0) try cov.recordCoverable(loc.file, loc.line);
+        for (a.hits) |loc| if (loc.line != 0) try cov.recordHit(loc.file, loc.line);
+    }
+
+    var judged: usize = 0;
+    var failures: usize = 0;
+    for ([_][]const u8{ "src/cases.zig", "src/root.zig" }) |rel| {
+        const src_path = try std.fs.path.join(gpa, &.{ build_options.accuracy_dir, rel });
+        defer gpa.free(src_path);
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, src_path, gpa, .limited(1 << 20));
+        defer gpa.free(src);
+        const key = findFile(&cov, rel) orelse {
+            fail("an accuracy source is missing from the report");
+        };
+        const lines = cov.file_map.get(key).?;
+        var it = std.mem.splitScalar(u8, src, '\n');
+        var n: u32 = 0;
+        while (it.next()) |text| {
+            n += 1;
+            const want_hit = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@H");
+            const want_miss = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@M");
+            if (!want_hit and !want_miss) continue;
+            judged += 1;
+            const hits = lines.get(n) orelse 0;
+            if (want_hit and hits == 0) {
+                std.debug.print("  {s}:{d} ran but is reported {s}: {s}\n", .{ rel, n, if (lines.contains(n)) "missed" else "absent", std.mem.trim(u8, text, " ") });
+                failures += 1;
+            } else if (want_miss and hits > 0) {
+                std.debug.print("  {s}:{d} never ran but is reported hit: {s}\n", .{ rel, n, std.mem.trim(u8, text, " ") });
+                failures += 1;
+            }
+        }
+    }
+    check(failures == 0, "test/accuracy lines are reported wrongly (listed above)");
+    check(judged > 0, "test/accuracy has no marked lines");
+    return judged;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -423,10 +495,11 @@ fn findFile(builder: *const coverage_mod.Builder, suffix: []const u8) ?[]const u
     return null;
 }
 
-fn runSampleWithCoverage(
+fn runWithCoverage(
     gpa: std.mem.Allocator,
     io: std.Io,
     parent_env: *std.process.Environ.Map,
+    project_dir: []const u8,
     zcov_dir: []const u8,
     tag: []const u8,
 ) !void {
@@ -465,12 +538,12 @@ fn runSampleWithCoverage(
 
     const result = std.process.run(gpa, io, .{
         .argv = &.{ build_options.zig_exe, "build", "test", "-Dcoverage=true", rt_arg },
-        .cwd = .{ .path = build_options.sample_dir },
+        .cwd = .{ .path = project_dir },
         .environ_map = &env,
     }) catch |e| {
         std.debug.print(
             "sample build failed to spawn: {}\n  zig_exe={s}\n  sample_dir={s}\n  ZIG_LOCAL_CACHE_DIR={s}\n",
-            .{ e, build_options.zig_exe, build_options.sample_dir, sample_cache },
+            .{ e, build_options.zig_exe, project_dir, sample_cache },
         );
         return e;
     };

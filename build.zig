@@ -94,6 +94,18 @@ pub fn build(b: *std.Build) void {
     const run_report_tests = b.addRunArtifact(report_tests);
     test_step.dependOn(&run_report_tests.step);
 
+    // Control-flow analysis tests: machine-code decoding and the inference
+    // that decides which code ran.
+    const cfg_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cfg/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    if (coverage) instrument(cfg_tests, coverage_rt);
+    test_step.dependOn(&b.addRunArtifact(cfg_tests).step);
+
     // Integration test (run with: zig build itest)
     // Builds the sample project under test/sample/ with coverage and verifies
     // that the full pipeline (sancov → .zcov → DWARF → report) is correct.
@@ -104,6 +116,7 @@ pub fn build(b: *std.Build) void {
     // The CLI itself, for end-to-end runs. The test copies it next to
     // zig-cov-rt.o, which is where it looks for the runtime.
     itest_options.addOptionPath("zig_cov_exe", exe.getEmittedBin());
+    itest_options.addOptionPathUntracked("accuracy_dir", b.path("test/accuracy"));
     itest_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
 
     const itest_exe = b.addExecutable(.{

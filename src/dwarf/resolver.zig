@@ -85,9 +85,17 @@ pub const Analysis = struct {
 /// object files touched by `pcs` are enumerated — i.e. coverable lines are
 /// reported for files that had at least one hit.
 /// `block_pcs` is every instrumented block's runtime address and `counts` its
-/// execution count, index for index — exactly what the runtime recorded. Blocks
-/// with a zero count are real misses, and the addresses double as block
-/// boundaries so an executed block can be expanded across the lines it spans.
+/// execution count, index for index — exactly what the runtime recorded.
+///
+/// Most code has no counter of its own, so whether a line ran is worked out
+/// from the machine code: each instrumented function is decoded into basic
+/// blocks, and the counters are propagated through its control flow (see
+/// `cfg/flow.zig`). A line is hit when one of its line-table rows starts in a
+/// block that ran, and missed when all of them start in blocks that did not.
+/// Lines the control flow cannot settle (an untested `switch` prong has no
+/// counter, for instance) are left out rather than guessed. Functions that
+/// cannot be decoded fall back to address order: a row counts as run when the
+/// last counter before it in memory fired.
 pub fn analyze(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -141,7 +149,6 @@ pub fn analyze(
         defer allocator.free(probes);
         for (block_pcs, counts, probes) |pc, c, *pr| pr.* = .{ .addr = vaddrOf(pc, slide), .executed = c != 0 };
         std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
-        if (std.c.getenv("ZCOV_DEBUG_FN")) |v| flow.debug_fn = std.fmt.parseInt(u64, std.mem.span(v), 16) catch 0;
         flow_result = try flow.analyze(allocator, im, probes);
         for (probes) |pr| {
             const fi = cfg_binary.find(im.functions, pr.addr) orelse continue;
