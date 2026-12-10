@@ -51,6 +51,9 @@ extern "c" fn fread(ptr: *anyopaque, size: usize, count: usize, stream: *CFile) 
 /// `slide` is the ASLR slide for the current process.
 /// `bin_path` is the absolute path to the test binary.
 /// Note: path must be null-terminated (caller provides a buf with room for sentinel).
+///
+/// Uses only open(2), write(2) and close(2), with no allocation and no stdio
+/// buffering, so the runtime can call it from a signal handler.
 pub fn write(
     path: [:0]const u8,
     slide: i64,
@@ -61,8 +64,9 @@ pub fn write(
     if (bin_path.len > std.math.maxInt(u16)) return error.BinPathTooLong;
     if (pcs.len != counts.len) return error.CountMismatch;
 
-    const file = fopen(path.ptr, "wb") orelse return error.WriteError;
-    defer _ = fclose(file);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
+    if (fd < 0) return error.WriteError;
+    defer _ = std.c.close(fd);
 
     const hdr = Header{
         .magic = magic,
@@ -72,13 +76,23 @@ pub fn write(
         .bin_path_len = @intCast(bin_path.len),
     };
 
-    if (fwrite(&hdr, @sizeOf(Header), 1, file) != 1) return error.WriteError;
-    if (bin_path.len > 0 and fwrite(bin_path.ptr, 1, bin_path.len, file) != bin_path.len)
-        return error.WriteError;
-    if (pcs.len > 0 and fwrite(pcs.ptr, @sizeOf(u64), pcs.len, file) != pcs.len)
-        return error.WriteError;
-    if (counts.len > 0 and fwrite(counts.ptr, 1, counts.len, file) != counts.len)
-        return error.WriteError;
+    try writeAll(fd, std.mem.asBytes(&hdr));
+    try writeAll(fd, bin_path);
+    try writeAll(fd, std.mem.sliceAsBytes(pcs));
+    try writeAll(fd, counts);
+}
+
+fn writeAll(fd: std.c.fd_t, bytes: []const u8) error{WriteError}!void {
+    var rest = bytes;
+    while (rest.len > 0) {
+        const n = std.c.write(fd, rest.ptr, rest.len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            return error.WriteError;
+        }
+        if (n == 0) return error.WriteError;
+        rest = rest[@intCast(n)..];
+    }
 }
 
 pub const ReadError = error{
