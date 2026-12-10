@@ -56,6 +56,10 @@ extern "c" fn fread(ptr: *anyopaque, size: usize, count: usize, stream: *CFile) 
 ///
 /// Uses only open(2), write(2) and close(2), with no allocation and no stdio
 /// buffering, so the runtime can call it from a signal handler.
+///
+/// O_NOFOLLOW: if `path` is a symlink the write fails rather than going
+/// wherever the link points, so a link planted under the expected name cannot
+/// be used to overwrite another file.
 pub fn write(
     path: [:0]const u8,
     slide: i64,
@@ -66,7 +70,11 @@ pub fn write(
     if (bin_path.len > std.math.maxInt(u16)) return error.BinPathTooLong;
     if (pcs.len != counts.len) return error.CountMismatch;
 
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
+    const fd = std.c.open(
+        path.ptr,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true },
+        @as(c_uint, 0o644),
+    );
     if (fd < 0) return error.WriteError;
     defer _ = std.c.close(fd);
 
@@ -345,4 +353,27 @@ test "zcov_format write rejects mismatched pcs and counts" {
         error.CountMismatch,
         write("/tmp/zcov-unit-mismatch.zcov", 0, "/bin/x", &pcs, &counts),
     );
+}
+
+test "zcov_format write refuses to follow a symlink and leaves its target alone" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const target_data = "do not overwrite me\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "target", .data = target_data });
+    try tmp.dir.symLink(io, "target", "coverage-1.zcov", .{});
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const link_path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/coverage-1.zcov", .{dir_path}, 0);
+
+    const pcs = [_]u64{0x10};
+    const counts = [_]u8{1};
+    try std.testing.expectError(error.WriteError, write(link_path, 0, "/bin/x", &pcs, &counts));
+
+    var buf: [64]u8 = undefined;
+    const got = try tmp.dir.readFile(io, "target", &buf);
+    try std.testing.expectEqualStrings(target_data, got);
 }
