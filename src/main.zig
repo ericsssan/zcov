@@ -155,13 +155,19 @@ const PathFilter = struct {
             return false;
         }
         if (self.project_prefix) |prefix| {
-            // Relative paths come from DWARF relative to the build cwd (the
-            // project root), so they are project files — keep them. Only absolute
-            // paths (e.g. the Zig std library) are prefix-checked.
-            if (!std.fs.path.isAbsolute(path)) return true;
-            if (!std.mem.startsWith(u8, path, prefix)) return false;
+            // The resolver joins every DWARF path with its compile unit's
+            // directory, so a path that is still relative has no known root
+            // and cannot be shown to be under the project. Keeping such paths
+            // used to let ~140 std and compiler_rt files into Linux reports.
+            if (!std.fs.path.isAbsolute(path)) return false;
+            // Compare the resolved path: `<project>/../x` starts with the
+            // project prefix but is not in the project.
+            var buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&buf);
+            const clean = std.fs.path.resolveAlloc(fba.allocator(), &.{path}) catch return false;
+            if (!std.mem.startsWith(u8, clean, prefix)) return false;
             // Match a directory boundary so /a/proj does not match /a/project2.
-            return path.len == prefix.len or path[prefix.len] == '/';
+            return clean.len == prefix.len or clean[prefix.len] == '/';
         }
         return true;
     }
@@ -247,21 +253,41 @@ fn cmdTest(
 
     std.debug.print("zig-cov: running tests with coverage...\n", .{});
 
-    var run_result = try orchestrator.run(.{
-        .project_dir = opts.project,
-        .extra_args = opts.extra_args.items,
-        .allocator = gpa,
-        .io = io,
-        .parent_environ = parent_environ,
-    });
-    defer run_result.deinit();
+    // Scoped so the temp dir is removed before exiting: std.process.exit does
+    // not run defers.
+    const exit_code: u8 = code: {
+        var run_result = try orchestrator.run(.{
+            .project_dir = opts.project,
+            .extra_args = opts.extra_args.items,
+            .allocator = gpa,
+            .io = io,
+            .parent_environ = parent_environ,
+        });
+        defer run_result.deinit();
+        const test_code = run_result.test_exit_code;
 
-    if (run_result.zcov_files.len == 0) {
-        std.debug.print("zig-cov: no .zcov files found — did you add the build.zig integration?\n", .{});
-        std.process.exit(1);
-    }
+        if (run_result.zcov_files.len == 0) {
+            if (test_code != 0) {
+                std.debug.print("zig-cov: zig build test failed (exit code {d}) and left no coverage data\n", .{test_code});
+                break :code test_code;
+            }
+            std.debug.print("zig-cov: no .zcov files found — did you add the build.zig integration?\n", .{});
+            break :code 1;
+        }
 
-    try generateReport(gpa, io, run_result.zcov_files, &opts);
+        // Report first, then pass a test failure on: the coverage of the tests
+        // that did run is still worth having, and CI must still go red.
+        const passes = try generateReport(gpa, io, run_result.zcov_files, &opts);
+        if (test_code != 0) {
+            std.debug.print(
+                "zig-cov: tests failed (zig build test exit code {d}); the report covers the tests that ran\n",
+                .{test_code},
+            );
+            break :code test_code;
+        }
+        break :code if (passes) 0 else 1;
+    };
+    if (exit_code != 0) std.process.exit(exit_code);
 }
 
 // ---------------------------------------------------------------------------
@@ -279,19 +305,21 @@ fn cmdReport(gpa: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !
 
     // Positional args (non-option args) are the .zcov files.
     const zcov_files = opts.extra_args.items;
-    try generateReport(gpa, io, zcov_files, &opts);
+    if (!try generateReport(gpa, io, zcov_files, &opts)) std.process.exit(1);
 }
 
 // ---------------------------------------------------------------------------
 // Core: build coverage model from .zcov files, generate report
 // ---------------------------------------------------------------------------
 
+/// Returns false when the report could not be made or the --fail-under
+/// threshold was missed; the caller decides the exit code.
 fn generateReport(
     gpa: std.mem.Allocator,
     io: std.Io,
     zcov_files: []const []const u8,
     opts: *const Opts,
-) !void {
+) !bool {
     var builder = coverage.Builder.init(gpa);
     defer builder.deinit();
 
@@ -327,7 +355,7 @@ fn generateReport(
         } else {
             std.debug.print("zig-cov: no coverage data could be resolved\n", .{});
         }
-        std.process.exit(1);
+        return false;
     }
 
     // Write report using a buffer for stdout.
@@ -342,7 +370,7 @@ fn generateReport(
                 .fail_under = opts.fail_under,
             });
             try stdout.flush();
-            if (!passes) std.process.exit(1);
+            return passes;
         },
         .lcov => {
             // Repo-relative SF: paths, so Codecov/Coveralls can match the files.
@@ -383,7 +411,7 @@ fn generateReport(
                 .fail_under = opts.fail_under,
             });
             try stdout.flush();
-            if (!passes) std.process.exit(1);
+            return passes;
         },
         .cobertura => {
             // Timestamps come from the clock, so reports are not byte-identical
@@ -418,6 +446,7 @@ fn generateReport(
             std.debug.print("zig-cov: wrote HTML report to {s}\n", .{out_path});
         },
     }
+    return true;
 }
 
 fn processZcovFile(
@@ -447,7 +476,7 @@ fn processZcovFile(
     // Coverable lines first (establish misses), then hits (upgrade to executed).
     // Order does not matter — recordCoverable never lowers a count — but doing
     // coverable first keeps intent clear.
-    // Exact block accounting, straight from the counters. Each block is
+    // Block accounting, straight from the counters. Each block is
     // attributed to the file its own address resolves to, so the same path
     // filter applies and the figure covers the same code as the line figures.
     if (analysis.blocks.len == data.counts.len) {
@@ -611,8 +640,25 @@ test "PathFilter default keeps only files under the project prefix" {
     try std.testing.expect(f.accept("/home/u/proj")); // the dir itself
     try std.testing.expect(!f.accept("/usr/lib/std/mem.zig")); // std lib dropped
     try std.testing.expect(!f.accept("/home/u/proj2/x.zig")); // sibling, not under prefix
-    try std.testing.expect(f.accept("src/util.zig")); // relative = project-local
-    try std.testing.expect(f.accept("clap/args.zig")); // relative subdir
+}
+
+test "PathFilter default resolves .. before the prefix check" {
+    const f = PathFilter{ .project_prefix = "/home/u/proj", .include = &.{}, .exclude = &.{} };
+    // A compile unit directory of /home/u/proj with a "../lib" entry.
+    try std.testing.expect(!f.accept("/home/u/proj/../lib/std/mem.zig"));
+    try std.testing.expect(!f.accept("/home/u/proj/src/../../proj2/x.zig"));
+    try std.testing.expect(f.accept("/home/u/proj/src/../src/main.zig"));
+    try std.testing.expect(f.accept("/home/u/proj/./src/main.zig"));
+}
+
+test "PathFilter default drops relative paths" {
+    // A relative path has no known root. On Linux, Zig's std and compiler_rt
+    // compile units name their directories `std` and `compiler_rt`; these
+    // were once taken for project files.
+    const f = PathFilter{ .project_prefix = "/home/u/proj", .include = &.{}, .exclude = &.{} };
+    try std.testing.expect(!f.accept("std/mem.zig"));
+    try std.testing.expect(!f.accept("compiler_rt/absv.zig"));
+    try std.testing.expect(!f.accept("src/util.zig"));
 }
 
 test "PathFilter include overrides the project prefix" {

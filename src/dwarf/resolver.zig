@@ -50,7 +50,7 @@ pub fn resolveAddresses(
     var info = try std.debug.Info.load(allocator, io, handle.path, &coverage, builtin.object_format, builtin.cpu.arch);
     defer info.deinit(allocator);
 
-    return resolvePcs(allocator, io, &info, &coverage, slide, pcs);
+    return resolvePcs(allocator, io, &info, slide, pcs);
 }
 
 /// Result of `analyze`: resolved hits (parallel to the input PCs) plus every
@@ -114,7 +114,7 @@ pub fn analyze(
     const hit_starts = if (pcs.len == 0)
         try allocator.alloc(ResolvedLocation, 0)
     else
-        try resolvePcs(allocator, io, &info, &coverage, slide, pcs);
+        try resolvePcs(allocator, io, &info, slide, pcs);
     defer freeLocations(allocator, hit_starts);
 
     const vaddrOf = struct {
@@ -135,7 +135,7 @@ pub fn analyze(
     // Best-effort: a malformed line program should not sink the whole report.
     var coverable_keys: std.ArrayList(AddrKey) = .empty;
     defer coverable_keys.deinit(allocator);
-    const coverable = enumerateCoverable(allocator, &info, &coverable_keys) catch
+    var coverable = enumerateCoverable(allocator, &info, &coverable_keys) catch
         try allocator.alloc(ResolvedLocation, 0);
     errdefer freeLocations(allocator, coverable);
 
@@ -143,13 +143,16 @@ pub fn analyze(
     const blocks = if (block_pcs.len == 0)
         try allocator.alloc(ResolvedLocation, 0)
     else
-        try resolvePcs(allocator, io, &info, &coverage, slide, block_pcs);
+        try resolvePcs(allocator, io, &info, slide, block_pcs);
     errdefer freeLocations(allocator, blocks);
 
     if (block_pcs.len == 0 or coverable.len != coverable_keys.items.len) {
         // No instrumentation found, an object format we cannot decode, or the
         // enumeration bailed part way: mark just the lines the PCs resolved to.
-        const hits = try dupeLocations(allocator, hit_starts);
+        var hits = try dupeLocations(allocator, hit_starts);
+        errdefer freeLocations(allocator, hits);
+        hits = try dropPastEof(allocator, io, hits);
+        coverable = try dropPastEof(allocator, io, coverable);
         return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .allocator = allocator };
     }
 
@@ -167,7 +170,12 @@ pub fn analyze(
     }
 
     const raw_hits = try expandBlocks(allocator, exec_keys.items, block_keys.items, coverable, coverable_keys.items);
-    const hits = try dropUnprovenBranches(allocator, io, raw_hits, blocks, counts);
+    var hits = try dropUnprovenBranches(allocator, io, raw_hits, blocks, counts);
+    errdefer freeLocations(allocator, hits);
+    // Only now: `coverable` must stay parallel to `coverable_keys` until the
+    // expansion above is done.
+    hits = try dropPastEof(allocator, io, hits);
+    coverable = try dropPastEof(allocator, io, coverable);
     return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .allocator = allocator };
 }
 
@@ -197,58 +205,64 @@ fn openBinary(io: std.Io, bin_path: []const u8) !OpenedBinary {
 }
 
 /// Resolve `pcs` against already-loaded debug info. Returns locations in input
-/// order.
+/// order; an address no debug info covers comes back as "<unknown>", line 0.
+///
+/// This does its own compile-unit lookup instead of going through
+/// `std.debug.Info.resolveAddresses`, because that drops the compile unit's
+/// `DW_AT_comp_dir`: a relative directory entry (Linux builds of Zig's std and
+/// compiler_rt use `std`, `compiler_rt`) would come back relative and look
+/// like a project file. `sourcePath` is shared with `enumerateDwarf`, so a hit
+/// and a coverable line for the same row always get the same path.
 fn resolvePcs(
     allocator: std.mem.Allocator,
     io: std.Io,
     info: *std.debug.Info,
-    coverage: *std.debug.Coverage,
     slide: i64,
     pcs: []const u64,
 ) ResolveError![]ResolvedLocation {
-    // Convert runtime addresses to virtual addresses (subtract ASLR slide).
-    const virtual_pcs = try allocator.alloc(u64, pcs.len);
-    defer allocator.free(virtual_pcs);
-    for (pcs, virtual_pcs) |pc, *vpc| {
-        vpc.* = if (slide >= 0)
+    const result = try allocator.alloc(ResolvedLocation, pcs.len);
+    var done: usize = 0;
+    errdefer {
+        for (result[0..done]) |loc| {
+            if (!std.mem.eql(u8, loc.file, "<unknown>")) allocator.free(loc.file);
+        }
+        allocator.free(result);
+    }
+
+    for (pcs, result) |pc, *out| {
+        const vaddr = if (slide >= 0)
             pc -| @as(u64, @intCast(slide))
         else
             pc + @as(u64, @intCast(-slide));
+        out.* = try locate(allocator, io, info, vaddr);
+        done += 1;
     }
-
-    // Sort for resolveAddresses (requires ascending order). Keep a sort index to
-    // map results back to original order.
-    const IndexedPc = struct { pc: u64, orig_idx: usize };
-    const indexed = try allocator.alloc(IndexedPc, pcs.len);
-    defer allocator.free(indexed);
-    for (virtual_pcs, 0..) |pc, i| indexed[i] = .{ .pc = pc, .orig_idx = i };
-    std.mem.sort(IndexedPc, indexed, {}, struct {
-        fn lt(_: void, a: IndexedPc, b: IndexedPc) bool {
-            return a.pc < b.pc;
-        }
-    }.lt);
-
-    const sorted_pcs = try allocator.alloc(u64, pcs.len);
-    defer allocator.free(sorted_pcs);
-    for (indexed, sorted_pcs) |ip, *sp| sp.* = ip.pc;
-
-    const raw_locs = try allocator.alloc(std.debug.Coverage.SourceLocation, pcs.len);
-    defer allocator.free(raw_locs);
-    try info.resolveAddresses(allocator, io, sorted_pcs, raw_locs);
-
-    const result = try allocator.alloc(ResolvedLocation, pcs.len);
-    errdefer allocator.free(result);
-
-    const sorted_results = try allocator.alloc(ResolvedLocation, pcs.len);
-    defer allocator.free(sorted_results);
-    for (raw_locs, 0..) |raw, i| {
-        sorted_results[i] = try convertSourceLocation(coverage, allocator, raw);
-    }
-    for (indexed, sorted_results) |ip, sr| {
-        result[ip.orig_idx] = sr;
-    }
-
     return result;
+}
+
+const unknown_location: ResolvedLocation = .{ .file = "<unknown>", .line = 0, .column = 0 };
+
+/// Source location of one virtual address, or `unknown_location`.
+fn locate(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    info: *std.debug.Info,
+    vaddr: u64,
+) error{OutOfMemory}!ResolvedLocation {
+    const key = translate(info, allocator, io, vaddr) orelse return unknown_location;
+    const d: *std.debug.Dwarf = @ptrFromInt(key.obj);
+    if (d.compile_units_by_pc.len == 0) {
+        d.populateRanges(allocator) catch return unknown_location;
+        if (d.compile_units_by_pc.len == 0) return unknown_location;
+    }
+    const cui = d.findCompileUnit(key.addr) orelse return unknown_location;
+    const cu = cui.ptr(d);
+    if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, cui) catch return unknown_location;
+    const slc = &cu.src_loc_cache.?;
+    const entry = slc.findSource(key.addr) catch return unknown_location;
+    if (entry.isInvalid()) return unknown_location;
+    const path = try sourcePath(allocator, cu, slc, entry.file) orelse return unknown_location;
+    return .{ .file = path, .line = entry.line, .column = entry.column };
 }
 
 /// An address, qualified by which DWARF object it belongs to.
@@ -519,25 +533,145 @@ fn enumerateDwarf(
         // populateSrcLocCache asserts it has not.
         if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, @fromBackingInt(i)) catch continue;
         const slc = &cu.src_loc_cache.?;
-        // DWARF < 5 file indices are 1-based; >= 5 are 0-based.
-        const shift: u32 = if (slc.version < 5) 1 else 0;
         for (slc.line_table.keys(), slc.line_table.values()) |addr, entry| {
             if (entry.isInvalid()) continue; // end_sequence marker
             if (entry.line == 0) continue;
-            if (entry.file < shift) continue;
-            const fi = entry.file - shift;
-            if (fi >= slc.files.len) continue;
-            const fe = slc.files[fi];
-            if (fe.dir_index >= slc.directories.len) continue;
-            const dir = slc.directories[fe.dir_index].path;
-            const path = if (dir.len > 0)
-                try std.fs.path.join(allocator, &.{ dir, fe.path })
-            else
-                try allocator.dupe(u8, fe.path);
+            const path = try sourcePath(allocator, cu, slc, entry.file) orelse continue;
             try out.append(allocator, .{ .file = path, .line = entry.line, .column = entry.column });
             try keys.append(allocator, .{ .obj = obj, .addr = addr });
         }
     }
+}
+
+/// The path of line-table file `file` in compile unit `cu`, or null when the
+/// index is out of range. Caller owns the result.
+fn sourcePath(
+    allocator: std.mem.Allocator,
+    cu: *const std.debug.Dwarf.CompileUnit,
+    slc: *const std.debug.Dwarf.CompileUnit.SrcLocCache,
+    file: u32,
+) error{OutOfMemory}!?[]u8 {
+    // DWARF < 5 file indices are 1-based; >= 5 are 0-based.
+    const shift: u32 = if (slc.version < 5) 1 else 0;
+    if (file < shift) return null;
+    const fi = file - shift;
+    if (fi >= slc.files.len) return null;
+    const fe = slc.files[fi];
+    if (fe.dir_index >= slc.directories.len) return null;
+    // DWARF 5 also records the compilation directory as directory 0.
+    const comp_dir: []const u8 = cu.comp_dir orelse
+        if (slc.directories.len > 0) slc.directories[0].path else "";
+    return try joinSourcePath(allocator, comp_dir, slc.directories[fe.dir_index].path, fe.path);
+}
+
+/// Build a source path the way DWARF defines it: a relative file name is
+/// relative to its directory entry, and a relative directory entry is relative
+/// to the compile unit's compilation directory (`DW_AT_comp_dir`).
+///
+/// Skipping the last step is what made Linux reports list ~140 files of Zig's
+/// std and compiler_rt as project files: their compile units use the directory
+/// entries `std` and `compiler_rt`, relative to the Zig lib directory.
+pub fn joinSourcePath(
+    allocator: std.mem.Allocator,
+    comp_dir: []const u8,
+    dir: []const u8,
+    file: []const u8,
+) error{OutOfMemory}![]u8 {
+    const isAbs = std.fs.path.isAbsolute;
+    const joined = if (isAbs(file))
+        try allocator.dupe(u8, file)
+    else if (dir.len > 0 and isAbs(dir))
+        try std.fs.path.join(allocator, &.{ dir, file })
+    else if (comp_dir.len > 0 and dir.len > 0)
+        try std.fs.path.join(allocator, &.{ comp_dir, dir, file })
+    else if (comp_dir.len > 0)
+        try std.fs.path.join(allocator, &.{ comp_dir, file })
+    else if (dir.len > 0)
+        try std.fs.path.join(allocator, &.{ dir, file })
+    else
+        try allocator.dupe(u8, file);
+    if (!isAbs(joined)) return joined;
+    // Resolve `.` and `..` so the path names the file it really is: the
+    // project filter compares prefixes, and `<project>/../x` is not in it.
+    defer allocator.free(joined);
+    return std.fs.path.resolveAlloc(allocator, &.{joined});
+}
+
+/// Drop locations whose line lies past the end of their source file.
+///
+/// Stop-gap for a Zig compiler bug, not a zcov one: in the LLVM backend,
+/// `genBodyDebugScope` (src/codegen/llvm/FuncGen.zig, around lines 644-717 at
+/// 99ab0934a) switches to an inline callee's file without updating
+/// `prev_dbg_line`/`prev_dbg_column`, and does not restore them on the way
+/// out. The line table then holds rows that pair one file with another file's
+/// line number, e.g. `src/root.zig:58` in a 28-line file (the 58 is
+/// `std/testing.zig:58`, inside `expectEqual`). Rows past the end of the file
+/// are certainly wrong, so they are dropped. Wrong rows that happen to land
+/// inside the file cannot be told apart and are kept.
+///
+/// A file that cannot be read keeps all its rows. On success `locs` is
+/// consumed and the surviving rows are returned; on error it is left untouched.
+fn dropPastEof(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    locs: []ResolvedLocation,
+) ![]ResolvedLocation {
+    // Line count per file, read once. null = unreadable, keep everything.
+    var line_counts = std.StringHashMap(?u32).init(allocator);
+    defer {
+        var it = line_counts.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        line_counts.deinit();
+    }
+
+    // Everything that can fail happens before `locs` is touched.
+    for (locs) |loc| {
+        if (loc.line == 0 or line_counts.contains(loc.file)) continue;
+        const count: ?u32 = if (std.Io.Dir.cwd().readFileAlloc(
+            io,
+            loc.file,
+            allocator,
+            std.Io.Limit.limited(64 * 1024 * 1024),
+        )) |src| c: {
+            defer allocator.free(src);
+            break :c countLines(src);
+        } else |_| null;
+        const key = try allocator.dupe(u8, loc.file);
+        line_counts.put(key, count) catch |e| {
+            allocator.free(key);
+            return e;
+        };
+    }
+    var keep: usize = 0;
+    for (locs) |loc| {
+        if (!pastEof(loc, &line_counts)) keep += 1;
+    }
+
+    const out = try allocator.alloc(ResolvedLocation, keep);
+    var n: usize = 0;
+    for (locs) |loc| {
+        if (pastEof(loc, &line_counts)) {
+            if (!std.mem.eql(u8, loc.file, "<unknown>")) allocator.free(loc.file);
+        } else {
+            out[n] = loc;
+            n += 1;
+        }
+    }
+    std.debug.assert(n == keep);
+    allocator.free(locs);
+    return out;
+}
+
+fn pastEof(loc: ResolvedLocation, line_counts: *const std.StringHashMap(?u32)) bool {
+    const count = line_counts.get(loc.file) orelse return false;
+    return loc.line > (count orelse return false);
+}
+
+/// Number of lines in `src`, counting a last line without a newline.
+fn countLines(src: []const u8) u32 {
+    var n: u32 = @intCast(std.mem.count(u8, src, "\n"));
+    if (src.len > 0 and src[src.len - 1] != '\n') n += 1;
+    return n;
 }
 
 fn freeLocations(allocator: std.mem.Allocator, locs: []ResolvedLocation) void {
@@ -547,31 +681,87 @@ fn freeLocations(allocator: std.mem.Allocator, locs: []ResolvedLocation) void {
     allocator.free(locs);
 }
 
-fn convertSourceLocation(
-    coverage: *std.debug.Coverage,
-    allocator: std.mem.Allocator,
-    raw: std.debug.Coverage.SourceLocation,
-) !ResolvedLocation {
-    if (raw.file == .invalid) {
-        return .{ .file = "<unknown>", .line = 0, .column = 0 };
-    }
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
-    const file = coverage.fileAt(raw.file);
-    const basename = coverage.stringAt(file.basename);
+test "joinSourcePath resolves a relative directory against comp_dir (Linux std/compiler_rt)" {
+    const a = std.testing.allocator;
+    // What Linux builds emit for Zig's prebuilt fuzzer runtime and compiler_rt:
+    // a relative directory entry, relative to the Zig lib directory.
+    const p = try joinSourcePath(a, "/opt/zig/lib", "std", "mem.zig");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/opt/zig/lib/std/mem.zig", p);
 
-    // Reconstruct the full path: directory + "/" + basename.
-    const dir_idx = file.directory_index;
-    const dir_key = coverage.directories.keys()[dir_idx];
-    const dir_name = coverage.stringAt(dir_key);
+    const q = try joinSourcePath(a, "/opt/zig/lib", "compiler_rt", "absv.zig");
+    defer a.free(q);
+    try std.testing.expectEqualStrings("/opt/zig/lib/compiler_rt/absv.zig", q);
+}
 
-    const full_path = if (dir_name.len > 0)
-        try std.fs.path.join(allocator, &.{ dir_name, basename })
-    else
-        try allocator.dupe(u8, basename);
+test "joinSourcePath keeps absolute directories and files as they are" {
+    const a = std.testing.allocator;
+    const p = try joinSourcePath(a, "/home/u/proj", "/home/u/proj/src", "main.zig");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/home/u/proj/src/main.zig", p);
 
-    return .{
-        .file = full_path,
-        .line = raw.line,
-        .column = raw.column,
-    };
+    const q = try joinSourcePath(a, "/home/u/proj", "src", "/abs/file.zig");
+    defer a.free(q);
+    try std.testing.expectEqualStrings("/abs/file.zig", q);
+}
+
+test "joinSourcePath with an empty directory entry uses comp_dir" {
+    const a = std.testing.allocator;
+    const p = try joinSourcePath(a, "/home/u/proj", "", "build.zig");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/home/u/proj/build.zig", p);
+
+    // Without any directory information the name is all there is.
+    const q = try joinSourcePath(a, "", "", "build.zig");
+    defer a.free(q);
+    try std.testing.expectEqualStrings("build.zig", q);
+}
+
+test "joinSourcePath resolves . and .. in the result" {
+    const a = std.testing.allocator;
+    const p = try joinSourcePath(a, "/home/u/proj", "../other/./src", "x.zig");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/home/u/other/src/x.zig", p);
+}
+
+test "countLines counts a final line without a newline" {
+    try std.testing.expectEqual(@as(u32, 0), countLines(""));
+    try std.testing.expectEqual(@as(u32, 1), countLines("a"));
+    try std.testing.expectEqual(@as(u32, 1), countLines("a\n"));
+    try std.testing.expectEqual(@as(u32, 2), countLines("a\nb"));
+    try std.testing.expectEqual(@as(u32, 3), countLines("a\n\nb\n"));
+}
+
+test "dropPastEof drops rows past the end of the file and keeps the rest" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A three-line file, like test/sample's root.zig being given line 58.
+    try tmp.dir.writeFile(io, .{ .sub_path = "short.zig", .data = "const a = 1;\nconst b = 2;\nconst c = 3;\n" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const file = try std.fs.path.join(a, &.{ dir_path, "short.zig" });
+    defer a.free(file);
+
+    const locs = try a.alloc(ResolvedLocation, 5);
+    locs[0] = .{ .file = try a.dupe(u8, file), .line = 1, .column = 1 };
+    locs[1] = .{ .file = try a.dupe(u8, file), .line = 58, .column = 5 }; // past EOF
+    locs[2] = .{ .file = try a.dupe(u8, file), .line = 3, .column = 1 };
+    locs[3] = .{ .file = try a.dupe(u8, file), .line = 4, .column = 1 }; // past EOF
+    // An unreadable file keeps its rows: there is nothing to check against.
+    locs[4] = .{ .file = try a.dupe(u8, "/nonexistent/zcov/x.zig"), .line = 999, .column = 1 };
+
+    const kept = try dropPastEof(a, io, locs);
+    defer freeLocations(a, kept);
+
+    try std.testing.expectEqual(@as(usize, 3), kept.len);
+    try std.testing.expectEqual(@as(u32, 1), kept[0].line);
+    try std.testing.expectEqual(@as(u32, 3), kept[1].line);
+    try std.testing.expectEqual(@as(u32, 999), kept[2].line);
 }

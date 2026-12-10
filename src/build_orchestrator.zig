@@ -5,14 +5,18 @@
 //!  1. Locate the `zig` executable.
 //!  2. Determine the output directory for .zcov files (temp dir per run).
 //!  3. Invoke `zig build test -Dcoverage=true -Dcoverage-rt=<path>`.
-//!  4. Collect .zcov files from the output directory.
-//!  5. Return paths to the collected data files and the test binary.
+//!  4. Collect .zcov files from the output directory, whether or not the tests
+//!     passed. Failing and crashing tests still leave coverage behind (a test
+//!     process killed for a timeout does not, but the rest of the run does),
+//!     and the caller reports it before passing the failure on.
+//!  5. Return paths to the collected data files and how the build ended.
 
 const std = @import("std");
 
 pub const OrchestratorError = error{
     ZigNotFound,
     BuildFailed,
+    TempDirFailed,
     NoCoverageFiles,
     RuntimeNotFound,
 } || std.mem.Allocator.Error || std.process.SpawnError || std.process.RunError ||
@@ -21,11 +25,17 @@ pub const OrchestratorError = error{
 pub const RunResult = struct {
     /// Absolute path to the directory containing .zcov files.
     zcov_dir: []u8,
+    /// Exit code for zig-cov to finish with on behalf of `zig build test`:
+    /// 0 when the build and every test passed, otherwise the build's own exit
+    /// code (1 if it was killed by a signal).
+    test_exit_code: u8,
     /// Paths to all .zcov files collected (may be empty if no tests ran).
     zcov_files: [][]u8,
     allocator: std.mem.Allocator,
+    io: std.Io,
 
     pub fn deinit(self: *RunResult) void {
+        removeTmpDir(self.io, self.zcov_dir);
         self.allocator.free(self.zcov_dir);
         for (self.zcov_files) |f| self.allocator.free(f);
         self.allocator.free(self.zcov_files);
@@ -54,7 +64,7 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
 
     // Create a temporary directory for .zcov output.
     var tmp_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const zcov_dir = try makeTmpDir(io, &tmp_dir_buf);
+    const zcov_dir = try makeTmpDir(io, opts.parent_environ, &tmp_dir_buf);
     errdefer removeTmpDir(io, zcov_dir);
 
     // Find the zig executable.
@@ -123,19 +133,34 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
         std.debug.print("{s}", .{result.stdout});
     }
 
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.BuildFailed,
-        else => return error.BuildFailed,
-    }
+    // A failing test is not a reason to throw coverage away: the processes
+    // that ran (including one that panicked, see the runtime's SIGABRT
+    // handler) have written their .zcov files. Collect them either way and let
+    // the caller report first and pass the failure on afterwards.
+    const test_exit_code = exitCodeOf(result.term);
 
     // Collect .zcov files.
     const zcov_files = try collectZcovFiles(allocator, io, zcov_dir);
+    errdefer {
+        for (zcov_files) |f| allocator.free(f);
+        allocator.free(zcov_files);
+    }
 
     const zcov_dir_owned = try allocator.dupe(u8, zcov_dir);
     return RunResult{
         .zcov_dir = zcov_dir_owned,
+        .test_exit_code = test_exit_code,
         .zcov_files = zcov_files,
         .allocator = allocator,
+        .io = io,
+    };
+}
+
+/// The exit code that stands for how `zig build test` ended.
+fn exitCodeOf(term: std.process.Child.Term) u8 {
+    return switch (term) {
+        .exited => |code| code,
+        else => 1,
     };
 }
 
@@ -167,14 +192,39 @@ fn findRuntime(
     return error.RuntimeNotFound;
 }
 
-fn makeTmpDir(io: std.Io, buf: []u8) OrchestratorError![]const u8 {
-    const pid = std.c.getpid();
-    const path = std.fmt.bufPrint(buf, "/tmp/zig-cov-{d}", .{pid}) catch return error.ZigNotFound;
-    std.Io.Dir.createDirAbsolute(io, path, .default_dir) catch |e| switch (e) {
-        error.PathAlreadyExists => {},
-        else => return error.BuildFailed,
-    };
-    return path;
+/// Create a fresh, private directory for this run: `<tmp>/zig-cov-<random>`,
+/// mode 0700, in $TMPDIR (when it is an absolute path) or /tmp.
+///
+/// The name is random and an existing directory is never reused, like
+/// mkdtemp(3). A predictable name such as zig-cov-<pid> would let another
+/// user create it first and then read or plant the .zcov files in it.
+fn makeTmpDir(io: std.Io, environ: *const std.process.Environ.Map, buf: []u8) OrchestratorError![]const u8 {
+    const base = tmpBase(environ);
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        var raw: [8]u8 = undefined;
+        io.random(&raw);
+        const name = std.fmt.bytesToHex(raw, .lower);
+        const path = std.fmt.bufPrint(buf, "{s}/zig-cov-{s}", .{ base, &name }) catch return error.TempDirFailed;
+        std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |e| switch (e) {
+            error.PathAlreadyExists => continue,
+            else => {
+                std.debug.print("zig-cov: cannot create a temp dir in {s}: {t}\n", .{ base, e });
+                return error.TempDirFailed;
+            },
+        };
+        return path;
+    }
+    std.debug.print("zig-cov: cannot create a temp dir in {s}: every name tried exists\n", .{base});
+    return error.TempDirFailed;
+}
+
+/// $TMPDIR without trailing slashes when it is an absolute path, else /tmp.
+fn tmpBase(environ: *const std.process.Environ.Map) []const u8 {
+    const dir = environ.get("TMPDIR") orelse return "/tmp";
+    const trimmed = std.mem.trimEnd(u8, dir, "/");
+    if (trimmed.len == 0 or !std.fs.path.isAbsolute(trimmed)) return "/tmp";
+    return trimmed;
 }
 
 fn removeTmpDir(io: std.Io, path: []const u8) void {

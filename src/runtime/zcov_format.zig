@@ -8,7 +8,9 @@
 //!   BinPathLen: u16    = byte length of the binary path string
 //!   BinPath:    [BinPathLen]u8
 //!   PCs:        [NumPCs]u64 = runtime address of every instrumented block
-//!   Counts:     [NumPCs]u8  = execution count per block, saturating at 255
+//!   Counts:     [NumPCs]u8  = execution count per block, modulo 256: the
+//!                             compiler's counters wrap, so a block that ran
+//!                             a multiple of 256 times reads as 0
 //!
 //! PCs covers *every* instrumented block, not just the executed ones: a block
 //! with count 0 is a real miss. Recording the whole table is what lets the
@@ -51,6 +53,13 @@ extern "c" fn fread(ptr: *anyopaque, size: usize, count: usize, stream: *CFile) 
 /// `slide` is the ASLR slide for the current process.
 /// `bin_path` is the absolute path to the test binary.
 /// Note: path must be null-terminated (caller provides a buf with room for sentinel).
+///
+/// Uses only open(2), write(2) and close(2), with no allocation and no stdio
+/// buffering, so the runtime can call it from a signal handler.
+///
+/// O_NOFOLLOW: if `path` is a symlink the write fails rather than going
+/// wherever the link points, so a link planted under the expected name cannot
+/// be used to overwrite another file.
 pub fn write(
     path: [:0]const u8,
     slide: i64,
@@ -61,8 +70,13 @@ pub fn write(
     if (bin_path.len > std.math.maxInt(u16)) return error.BinPathTooLong;
     if (pcs.len != counts.len) return error.CountMismatch;
 
-    const file = fopen(path.ptr, "wb") orelse return error.WriteError;
-    defer _ = fclose(file);
+    const fd = std.c.open(
+        path.ptr,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true },
+        @as(c_uint, 0o644),
+    );
+    if (fd < 0) return error.WriteError;
+    defer _ = std.c.close(fd);
 
     const hdr = Header{
         .magic = magic,
@@ -72,13 +86,23 @@ pub fn write(
         .bin_path_len = @intCast(bin_path.len),
     };
 
-    if (fwrite(&hdr, @sizeOf(Header), 1, file) != 1) return error.WriteError;
-    if (bin_path.len > 0 and fwrite(bin_path.ptr, 1, bin_path.len, file) != bin_path.len)
-        return error.WriteError;
-    if (pcs.len > 0 and fwrite(pcs.ptr, @sizeOf(u64), pcs.len, file) != pcs.len)
-        return error.WriteError;
-    if (counts.len > 0 and fwrite(counts.ptr, 1, counts.len, file) != counts.len)
-        return error.WriteError;
+    try writeAll(fd, std.mem.asBytes(&hdr));
+    try writeAll(fd, bin_path);
+    try writeAll(fd, std.mem.sliceAsBytes(pcs));
+    try writeAll(fd, counts);
+}
+
+fn writeAll(fd: std.c.fd_t, bytes: []const u8) error{WriteError}!void {
+    var rest = bytes;
+    while (rest.len > 0) {
+        const n = std.c.write(fd, rest.ptr, rest.len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            return error.WriteError;
+        }
+        if (n == 0) return error.WriteError;
+        rest = rest[@intCast(n)..];
+    }
 }
 
 pub const ReadError = error{
@@ -329,4 +353,27 @@ test "zcov_format write rejects mismatched pcs and counts" {
         error.CountMismatch,
         write("/tmp/zcov-unit-mismatch.zcov", 0, "/bin/x", &pcs, &counts),
     );
+}
+
+test "zcov_format write refuses to follow a symlink and leaves its target alone" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const target_data = "do not overwrite me\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "target", .data = target_data });
+    try tmp.dir.symLink(io, "target", "coverage-1.zcov", .{});
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const link_path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/coverage-1.zcov", .{dir_path}, 0);
+
+    const pcs = [_]u64{0x10};
+    const counts = [_]u8{1};
+    try std.testing.expectError(error.WriteError, write(link_path, 0, "/bin/x", &pcs, &counts));
+
+    var buf: [64]u8 = undefined;
+    const got = try tmp.dir.readFile(io, "target", &buf);
+    try std.testing.expectEqualStrings(target_data, got);
 }
