@@ -60,13 +60,13 @@ fn loadElf(gpa: std.mem.Allocator, file: []const u8) !?Image {
     const Section = struct { addr: u64, off: u64, size: u64, exec: bool };
     const sectionAt = struct {
         fn f(bytes: []const u8, base: u64, idx: u64, entsize: u64) ?Section {
-            const h = base + idx * entsize;
-            const flags = int(u64, bytes, h + 8) orelse return null;
-            const typ = int(u32, bytes, h + 4) orelse return null;
+            const h = base +| idx *| entsize;
+            const flags = int(u64, bytes, h +| 8) orelse return null;
+            const typ = int(u32, bytes, h +| 4) orelse return null;
             return .{
-                .addr = int(u64, bytes, h + 16) orelse return null,
-                .off = int(u64, bytes, h + 24) orelse return null,
-                .size = int(u64, bytes, h + 32) orelse return null,
+                .addr = int(u64, bytes, h +| 16) orelse return null,
+                .off = int(u64, bytes, h +| 24) orelse return null,
+                .size = int(u64, bytes, h +| 32) orelse return null,
                 // SHF_EXECINSTR, and file contents present (not SHT_NOBITS).
                 .exec = flags & 0x4 != 0 and typ != 8,
             };
@@ -77,25 +77,29 @@ fn loadElf(gpa: std.mem.Allocator, file: []const u8) !?Image {
     errdefer out.deinit(gpa);
 
     for (0..shnum) |s| {
-        const h = shoff + s * shentsize;
-        if ((int(u32, file, h + 4) orelse return null) != 2) continue; // SHT_SYMTAB
-        const sym_off = int(u64, file, h + 24) orelse return null;
-        const sym_size = int(u64, file, h + 32) orelse return null;
-        const entsize = @max(int(u64, file, h + 56) orelse 24, 24);
+        const h = shoff +| s *| shentsize;
+        if ((int(u32, file, h +| 4) orelse return null) != 2) continue; // SHT_SYMTAB
+        const sym_off = int(u64, file, h +| 24) orelse return null;
+        const sym_size = int(u64, file, h +| 32) orelse return null;
+        // The table must lie inside the file: a huge sh_size would otherwise
+        // make the loop below run (almost) forever.
+        if (sym_off > file.len or sym_size > file.len - sym_off) return null;
+        const entsize = @max(int(u64, file, h +| 56) orelse 24, 24);
         var e: u64 = 0;
-        while (e + 24 <= sym_size) : (e += entsize) {
-            const p = sym_off + e;
-            const info = int(u8, file, p + 4) orelse continue;
+        while (e +| 24 <= sym_size) : (e +|= entsize) {
+            const p = sym_off +| e;
+            const info = int(u8, file, p +| 4) orelse continue;
             if (info & 0xF != 2) continue; // STT_FUNC
-            const shndx = int(u16, file, p + 6) orelse continue;
+            const shndx = int(u16, file, p +| 6) orelse continue;
             if (shndx == 0 or shndx >= shnum) continue;
-            const value = int(u64, file, p + 8) orelse continue;
-            const size = int(u64, file, p + 16) orelse continue;
+            const value = int(u64, file, p +| 8) orelse continue;
+            const size = int(u64, file, p +| 16) orelse continue;
             if (size == 0) continue;
             const sec = sectionAt(file, shoff, shndx, shentsize) orelse continue;
             if (!sec.exec) continue;
+            _ = std.math.add(u64, sec.addr, sec.size) catch continue;
             if (value < sec.addr or value - sec.addr > sec.size or sec.size - (value - sec.addr) < size) continue;
-            const start = sec.off + (value - sec.addr);
+            const start = sec.off +| (value - sec.addr);
             if (start > file.len or file.len - start < size) continue;
             try out.append(gpa, .{ .addr = value, .code = file[@intCast(start)..][0..@intCast(size)] });
         }
@@ -121,30 +125,30 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     var lc: u64 = 32;
     for (0..ncmds) |_| {
         const cmd = int(u32, file, lc) orelse return null;
-        const size = int(u32, file, lc + 4) orelse return null;
+        const size = int(u32, file, lc +| 4) orelse return null;
         if (size < 8) return null;
         switch (cmd) {
             0x19 => { // LC_SEGMENT_64
-                const nsects = int(u32, file, lc + 64) orelse return null;
+                const nsects = int(u32, file, lc +| 64) orelse return null;
                 for (0..nsects) |k| {
-                    const s = lc + 72 + k * 80;
-                    const flags = int(u32, file, s + 64) orelse return null;
+                    const s = lc +| 72 +| k *| 80;
+                    const flags = int(u32, file, s +| 64) orelse return null;
                     try sections.append(gpa, .{
-                        .addr = int(u64, file, s + 32) orelse return null,
-                        .size = int(u64, file, s + 40) orelse return null,
-                        .off = int(u32, file, s + 48) orelse return null,
+                        .addr = int(u64, file, s +| 32) orelse return null,
+                        .size = int(u64, file, s +| 40) orelse return null,
+                        .off = int(u32, file, s +| 48) orelse return null,
                         // S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS
                         .exec = flags & 0x8000_0400 != 0,
                     });
                 }
             },
             0x2 => { // LC_SYMTAB
-                symoff = int(u32, file, lc + 8) orelse return null;
-                nsyms = int(u32, file, lc + 12) orelse return null;
+                symoff = int(u32, file, lc +| 8) orelse return null;
+                nsyms = int(u32, file, lc +| 12) orelse return null;
             },
             else => {},
         }
-        lc += size;
+        lc +|= size;
     }
 
     // Symbol starts, per section. Only defined, non-debugging symbols.
@@ -152,14 +156,14 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     var starts: std.ArrayList(Start) = .empty;
     defer starts.deinit(gpa);
     for (0..nsyms) |k| {
-        const p = symoff + k * 16;
-        const n_type = (int(u8, file, p + 4) orelse return null);
+        const p = symoff +| k *| 16;
+        const n_type = (int(u8, file, p +| 4) orelse return null);
         if (n_type & 0xE0 != 0) continue; // N_STAB
         if (n_type & 0x0E != 0x0E) continue; // N_SECT
-        const n_sect = int(u8, file, p + 5) orelse return null;
+        const n_sect = int(u8, file, p +| 5) orelse return null;
         if (n_sect == 0 or n_sect > sections.items.len) continue;
         if (!sections.items[n_sect - 1].exec) continue;
-        try starts.append(gpa, .{ .addr = int(u64, file, p + 8) orelse return null, .sect = n_sect });
+        try starts.append(gpa, .{ .addr = int(u64, file, p +| 8) orelse return null, .sect = n_sect });
     }
     std.mem.sort(Start, starts.items, {}, struct {
         fn lt(_: void, a: Start, b: Start) bool {
@@ -172,11 +176,11 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     for (starts.items, 0..) |st, k| {
         if (k + 1 < starts.items.len and starts.items[k + 1].addr == st.addr) continue; // alias
         const sec = sections.items[st.sect - 1];
-        const sec_end = sec.addr + sec.size;
+        const sec_end = std.math.add(u64, sec.addr, sec.size) catch continue;
         if (st.addr < sec.addr or st.addr >= sec_end) continue;
         var end = sec_end;
         if (k + 1 < starts.items.len and starts.items[k + 1].addr < end) end = starts.items[k + 1].addr;
-        const off = sec.off + (st.addr - sec.addr);
+        const off = sec.off +| (st.addr - sec.addr);
         const len = end - st.addr;
         if (off > file.len or file.len - off < len) continue;
         try out.append(gpa, .{ .addr = st.addr, .code = file[@intCast(off)..][0..@intCast(len)] });
@@ -195,7 +199,7 @@ fn finishImage(gpa: std.mem.Allocator, arch: Arch, out: *std.ArrayList(Function)
                 if (f.code.len > prev.code.len) prev.code = f.code;
                 continue;
             }
-            if (prev.addr + prev.code.len > f.addr) prev.code = prev.code[0..@intCast(f.addr - prev.addr)];
+            if (prev.addr +| prev.code.len > f.addr) prev.code = prev.code[0..@intCast(f.addr - prev.addr)];
         }
         out.items[kept] = f;
         kept += 1;
@@ -231,6 +235,53 @@ test "rejects what it does not understand" {
     try testing.expectEqual(@as(?Image, null), try load(testing.allocator, "not a binary at all, just text that is long enough to read a header from"));
     var short: [8]u8 = .{ 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
     try testing.expectEqual(@as(?Image, null), try load(testing.allocator, &short));
+}
+
+/// A 64-bit little-endian aarch64 ELF header with one section header at 64.
+fn craftedElf(shoff: u64) [128]u8 {
+    var f: [128]u8 = @splat(0);
+    @memcpy(f[0..6], &[_]u8{ 0x7f, 'E', 'L', 'F', 2, 1 });
+    std.mem.writeInt(u16, f[0x12..][0..2], 183, .little); // EM_AARCH64
+    std.mem.writeInt(u64, f[0x28..][0..8], shoff, .little);
+    std.mem.writeInt(u16, f[0x3A..][0..2], 64, .little); // e_shentsize
+    std.mem.writeInt(u16, f[0x3C..][0..2], 1, .little); // e_shnum
+    std.mem.writeInt(u32, f[64 + 4 ..][0..4], 2, .little); // SHT_SYMTAB
+    std.mem.writeInt(u64, f[64 + 56 ..][0..8], 24, .little); // sh_entsize
+    return f;
+}
+
+test "a symbol table larger than the file is rejected, not walked" {
+    // Used to loop over 2^48 bytes of symbols that are not there.
+    var f = craftedElf(64);
+    std.mem.writeInt(u64, f[64 + 32 ..][0..8], 0xFFFF_FFFF_FFFF, .little); // sh_size
+    try testing.expectEqual(@as(?Image, null), try load(testing.allocator, &f));
+}
+
+test "offsets near the top of the address space do not overflow" {
+    // ELF: section headers said to start 2 bytes below 2^64.
+    const elf = craftedElf(0xFFFF_FFFF_FFFF_FFFE);
+    try testing.expectEqual(@as(?Image, null), try load(testing.allocator, &elf));
+
+    // Mach-O: a code section that ends past 2^64, holding one symbol.
+    var m: [224]u8 = @splat(0);
+    std.mem.writeInt(u32, m[0..4], 0xFEEDFACF, .little);
+    std.mem.writeInt(u32, m[4..8], 0x0100_000C, .little); // arm64
+    std.mem.writeInt(u32, m[16..20], 2, .little); // ncmds
+    std.mem.writeInt(u32, m[32..36], 0x19, .little); // LC_SEGMENT_64
+    std.mem.writeInt(u32, m[36..40], 72 + 80, .little);
+    std.mem.writeInt(u32, m[32 + 64 ..][0..4], 1, .little); // nsects
+    const s = 32 + 72;
+    std.mem.writeInt(u64, m[s + 32 ..][0..8], 0xFFFF_FFFF_FFFF_FFF0, .little); // addr
+    std.mem.writeInt(u64, m[s + 40 ..][0..8], 0x100, .little); // size
+    std.mem.writeInt(u32, m[s + 64 ..][0..4], 0x8000_0400, .little); // code
+    std.mem.writeInt(u32, m[184..188], 0x2, .little); // LC_SYMTAB
+    std.mem.writeInt(u32, m[188..192], 24, .little);
+    std.mem.writeInt(u32, m[192..196], 208, .little); // symoff
+    std.mem.writeInt(u32, m[196..200], 1, .little); // nsyms
+    m[208 + 4] = 0x0E; // N_SECT
+    m[208 + 5] = 1;
+    std.mem.writeInt(u64, m[208 + 8 ..][0..8], 0xFFFF_FFFF_FFFF_FFF8, .little);
+    try testing.expectEqual(@as(?Image, null), try load(testing.allocator, &m));
 }
 
 test "find returns the function holding an address" {
