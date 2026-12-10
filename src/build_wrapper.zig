@@ -31,43 +31,19 @@ pub fn build(b: *std.Build) !void {
     if (!options.contains("coverage")) _ = b.option(bool, "coverage", "Enable zig-cov instrumentation");
     const rt_path = b.option([]const u8, "coverage-rt", "Path to zig-cov-rt.o") orelse return;
 
-    var walk: Walk = .{ .b = b, .rt_path = rt_path };
-    for (b.package.top_level_steps.values()) |tls| try walk.visit(&tls.step);
-
-    // Run the instrumented test binaries one at a time. Two fuzz-instrumented
-    // test runners starting together in one cache directory race in Zig's
-    // fuzzer setup ("failed to create file 'tmp/libfuzzer.log': FileNotFound")
-    // and one of them dies. `walk.runs` is in dependency order (every step
-    // comes after the steps it depends on), so chaining each run onto the one
-    // before it cannot create a cycle.
-    var prev: ?*std.Build.Step = null;
-    for (walk.runs.items) |run| {
-        if (prev) |p| run.dependOn(p);
-        prev = run;
-    }
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    for (b.package.top_level_steps.values()) |tls| try instrumentTests(b, &tls.step, &seen, rt_path);
 }
 
-const Walk = struct {
+fn instrumentTests(
     b: *std.Build,
+    step: *std.Build.Step,
+    seen: *std.AutoHashMapUnmanaged(*std.Build.Step, void),
     rt_path: []const u8,
-    seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty,
-    /// Steps that run an instrumented test binary, dependencies first.
-    runs: std.ArrayList(*std.Build.Step) = .empty,
-
-    fn visit(w: *Walk, step: *std.Build.Step) !void {
-        if ((try w.seen.getOrPut(w.b.allocator, step)).found_existing) return;
-        instrument(step, w.rt_path);
-        for (step.dependencies.items) |dep| try w.visit(dep);
-        if (step.cast(std.Build.Step.Run) != null and runsTest(step)) try w.runs.append(w.b.allocator, step);
-    }
-};
-
-fn runsTest(step: *std.Build.Step) bool {
-    for (step.dependencies.items) |dep| {
-        const compile = dep.cast(std.Build.Step.Compile) orelse continue;
-        if (compile.kind == .@"test") return true;
-    }
-    return false;
+) !void {
+    if ((try seen.getOrPut(b.allocator, step)).found_existing) return;
+    instrument(step, rt_path);
+    for (step.dependencies.items) |dep| try instrumentTests(b, dep, seen, rt_path);
 }
 
 fn instrument(step: *std.Build.Step, rt_path: []const u8) void {

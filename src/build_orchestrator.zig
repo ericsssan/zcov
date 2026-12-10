@@ -124,6 +124,14 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     defer allocator.free(proj_cache);
     try child_env.put("ZIG_LOCAL_CACHE_DIR", proj_cache);
 
+    // Instrumented test processes take turns on this lock (see `serialize` in
+    // src/runtime/sancov.zig): two starting together race in Zig's fuzzer
+    // setup. The lock lives for one process, so a failing test does not stop
+    // the others from running, as ordering the build steps would.
+    const lock_path = try std.fs.path.join(allocator, &.{ zcov_dir, "lock" });
+    defer allocator.free(lock_path);
+    try child_env.put("ZIG_COV_LOCK", lock_path);
+
     // Run the build.
     // Print the command as text. ({any} on [][]const u8 renders each argument as
     // a list of byte values, which is unreadable.)

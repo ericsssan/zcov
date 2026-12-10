@@ -101,10 +101,14 @@ If the project directory is not writable, zig-cov says so and runs
 `zig build test -Dcoverage=true -Dcoverage-rt=<path>` on your own `build.zig`
 instead, which works when it has the optional setup below.
 
-Instrumented test binaries are run one at a time: two of them starting
-together race in Zig's fuzzer setup, and one dies with "failed to create file
-'tmp/libfuzzer.log'". If you use the optional setup with more than one test
-binary, make each run step depend on the previous one.
+Instrumented test binaries take turns: two of them starting together race in
+Zig's fuzzer setup on macOS, and one dies with "failed to create file
+'tmp/libfuzzer.log'". `zig-cov test` sets `ZIG_COV_LOCK` to a lock file, and
+the runtime in each instrumented binary holds that lock from before `main`
+until the process exits. The build graph is left as it is, so a binary whose
+tests fail or crash does not stop the others from running and being measured.
+This works the same with the optional setup below; nothing needs to be added
+for it.
 
 Arguments after `--` still go to `zig build`.
 
