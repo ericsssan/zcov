@@ -155,10 +155,11 @@ const PathFilter = struct {
             return false;
         }
         if (self.project_prefix) |prefix| {
-            // Relative paths come from DWARF relative to the build cwd (the
-            // project root), so they are project files — keep them. Only absolute
-            // paths (e.g. the Zig std library) are prefix-checked.
-            if (!std.fs.path.isAbsolute(path)) return true;
+            // The resolver joins every DWARF path with its compile unit's
+            // directory, so a path that is still relative has no known root
+            // and cannot be shown to be under the project. Keeping such paths
+            // used to let ~140 std and compiler_rt files into Linux reports.
+            if (!std.fs.path.isAbsolute(path)) return false;
             if (!std.mem.startsWith(u8, path, prefix)) return false;
             // Match a directory boundary so /a/proj does not match /a/project2.
             return path.len == prefix.len or path[prefix.len] == '/';
@@ -611,8 +612,16 @@ test "PathFilter default keeps only files under the project prefix" {
     try std.testing.expect(f.accept("/home/u/proj")); // the dir itself
     try std.testing.expect(!f.accept("/usr/lib/std/mem.zig")); // std lib dropped
     try std.testing.expect(!f.accept("/home/u/proj2/x.zig")); // sibling, not under prefix
-    try std.testing.expect(f.accept("src/util.zig")); // relative = project-local
-    try std.testing.expect(f.accept("clap/args.zig")); // relative subdir
+}
+
+test "PathFilter default drops relative paths" {
+    // A relative path has no known root. On Linux, Zig's std and compiler_rt
+    // compile units name their directories `std` and `compiler_rt`; these
+    // were once taken for project files.
+    const f = PathFilter{ .project_prefix = "/home/u/proj", .include = &.{}, .exclude = &.{} };
+    try std.testing.expect(!f.accept("std/mem.zig"));
+    try std.testing.expect(!f.accept("compiler_rt/absv.zig"));
+    try std.testing.expect(!f.accept("src/util.zig"));
 }
 
 test "PathFilter include overrides the project prefix" {
