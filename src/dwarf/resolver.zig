@@ -421,7 +421,7 @@ const RowState = enum {
 const no_region = std.math.maxInt(u32);
 
 /// A counter block that opens a body, identified by the first line it runs.
-const BodyEntry = struct { file: []const u8, line: u32, executed: bool };
+const BodyEntry = struct { file: []const u8, line: u32, column: u32, executed: bool };
 
 /// For every counter block (other than a function entry), the first row past
 /// the counter increment. The counter's own address often resolves to line 0
@@ -453,6 +453,7 @@ fn findBodyEntries(
         try out.append(allocator, .{
             .file = row.file,
             .line = row.line,
+            .column = row.column,
             .executed = fl.result.regions[e.key_ptr.*].status == .executed,
         });
     }
@@ -678,7 +679,7 @@ fn dropUnprovenBranches(
     if (blocks.len != counts.len or hits.len == 0) return hits;
 
     // Body entries per file.
-    const Entry = struct { line: u32, executed: bool };
+    const Entry = struct { line: u32, column: u32, executed: bool };
     var entry_map = std.StringHashMap(std.ArrayList(Entry)).init(allocator);
     defer {
         var it = entry_map.valueIterator();
@@ -688,7 +689,43 @@ fn dropUnprovenBranches(
     for (entries) |e| {
         const gop = try entry_map.getOrPut(e.file);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(allocator, .{ .line = e.line, .executed = e.executed });
+        try gop.value_ptr.append(allocator, .{ .line = e.line, .column = e.column, .executed = e.executed });
+    }
+    // A counter inside a nested conditional of a body's statement (the early
+    // return of `if (len < 2) return -1;`, or a `try`'s error path) is not
+    // that body's entry. Drop those, reading each file once.
+    {
+        var it = entry_map.iterator();
+        while (it.next()) |fe| {
+            const list = fe.value_ptr;
+            const src = std.Io.Dir.cwd().readFileAllocOptions(
+                io,
+                fe.key_ptr.*,
+                allocator,
+                std.Io.Limit.limited(8 * 1024 * 1024),
+                .of(u8),
+                0,
+            ) catch continue; // unreadable: keep the entries as they are
+            defer allocator.free(src);
+            std.mem.sort(Entry, list.items, {}, struct {
+                fn lt(_: void, a: Entry, b: Entry) bool {
+                    return branches.Pos.lessThan({}, .{ .line = a.line, .column = a.column }, .{ .line = b.line, .column = b.column });
+                }
+            }.lt);
+            const pos = try allocator.alloc(branches.Pos, list.items.len);
+            defer allocator.free(pos);
+            const nested = try allocator.alloc(bool, list.items.len);
+            defer allocator.free(nested);
+            for (list.items, pos) |e, *p| p.* = .{ .line = e.line, .column = e.column };
+            branches.markNested(src, pos, nested);
+            var n: usize = 0;
+            for (list.items, nested) |e, skip| {
+                if (skip) continue;
+                list.items[n] = e;
+                n += 1;
+            }
+            list.shrinkRetainingCapacity(n);
+        }
     }
 
     // Coverage points per file, with whether each one fired.

@@ -21,3 +21,8 @@ test "branches and loops" {
     try expectEqual(@as(u32, 3), cases.labeled(10)); //@H
     try expectEqual(@as(u8, 'b'), cases.safeIndex("abc", 1)); //@H
 }
+
+test "switch prongs whose first statement has a counter" {
+    try expectEqual(@as(i32, 1), cases.prongGuard(0x74, 5)); //@H
+    try expectEqual(@as(i32, 2), try cases.prongTry(0x74, 1)); //@H
+}

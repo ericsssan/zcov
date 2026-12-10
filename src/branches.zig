@@ -91,6 +91,85 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
     return out.toOwnedSlice(gpa);
 }
 
+/// A 1-based source position, as DWARF line tables give it.
+pub const Pos = struct {
+    line: u32,
+    column: u32,
+
+    pub fn lessThan(_: void, a: Pos, b: Pos) bool {
+        return a.line < b.line or (a.line == b.line and a.column < b.column);
+    }
+};
+
+/// For each position (sorted with `Pos.lessThan`), whether the code there is
+/// a conditional nested inside its statement rather than the statement
+/// itself: the arm of a braceless `if`, `else`, `while`, `for`, `catch` or
+/// `orelse`, or a `try`.
+///
+/// A counter found at such a position belongs to that inner branch. It is not
+/// the entry of the braced body around the statement: the first statement of
+/// a switch prong can be `if (len < 2) return -1;` or `const a = try f();`,
+/// and the counter of that early return or error path says nothing about
+/// whether the prong ran.
+pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []bool) void {
+    @memset(out, false);
+    if (positions.len == 0) return;
+    var tok = std.zig.Tokenizer.init(source);
+    var scanned: usize = 0;
+    var line: u32 = 1;
+    var line_start: usize = 0;
+    var next: usize = 0; // the next position to answer
+
+    // Statement state.
+    var nested = false;
+    var depth: u32 = 0; // ( and [ nesting
+    var cond_depth: ?u32 = null; // depth at the `(` of an if/while/for condition
+    var await_cond = false; // just saw if/while/for, expecting `(`
+
+    while (next < positions.len) {
+        const t = tok.next();
+        while (scanned < t.loc.start) : (scanned += 1) {
+            if (source[scanned] == '\n') {
+                line += 1;
+                line_start = scanned + 1;
+            }
+        }
+        const here: Pos = .{ .line = line, .column = @intCast(t.loc.start - line_start + 1) };
+        // Answer every position this token is at or past.
+        while (next < positions.len and !Pos.lessThan({}, here, positions[next])) : (next += 1) {
+            const at_token = here.line == positions[next].line and here.column == positions[next].column;
+            out[next] = nested or (at_token and t.tag == .keyword_try);
+        }
+        switch (t.tag) {
+            .eof => break,
+            .semicolon, .l_brace, .r_brace, .equal_angle_bracket_right => {
+                nested = false;
+                cond_depth = null;
+                await_cond = false;
+            },
+            .comma => if (depth == 0) {
+                nested = false;
+                cond_depth = null;
+            },
+            .keyword_if, .keyword_while, .keyword_for => await_cond = true,
+            .keyword_else, .keyword_catch, .keyword_orelse => nested = true,
+            .l_paren, .l_bracket => {
+                if (await_cond and t.tag == .l_paren and cond_depth == null) cond_depth = depth;
+                await_cond = false;
+                depth += 1;
+            },
+            .r_paren, .r_bracket => {
+                depth -|= 1;
+                if (cond_depth) |d| if (d == depth and t.tag == .r_paren) {
+                    nested = true;
+                    cond_depth = null;
+                };
+            },
+            else => {},
+        }
+    }
+}
+
 /// The tightest span containing `line`, or null when it is not inside any
 /// conditional body.
 pub fn innermost(spans: []const Span, line: u32) ?Span {
@@ -229,4 +308,36 @@ test "unbalanced source does not crash or report a span" {
     defer alloc.free(spans);
     // The unclosed braces never produce an end line, so nothing is reported.
     try std.testing.expectEqual(@as(usize, 0), spans.len);
+}
+
+test "markNested: guards and trys inside a statement are nested" {
+    const src =
+        \\fn f(op: u8, len: usize) !i32 {
+        \\    switch (op) {
+        \\        1 => {
+        \\            if (len < 2) return -1;
+        \\            const a = try g(len);
+        \\            r = x * 2;
+        \\            if (i == 3) break;
+        \\            if (b)
+        \\                return 5;
+        \\            return a;
+        \\        },
+        \\        else => return 0,
+        \\    }
+        \\}
+    ;
+    const ps = [_]Pos{
+        .{ .line = 4, .column = 13 }, // `if` of the guard: the statement itself
+        .{ .line = 4, .column = 26 }, // its `return -1`
+        .{ .line = 5, .column = 13 }, // `const`
+        .{ .line = 5, .column = 23 }, // `try`
+        .{ .line = 6, .column = 17 }, // `x * 2`
+        .{ .line = 7, .column = 17 }, // `i` in the condition
+        .{ .line = 9, .column = 17 }, // braceless body on its own line
+        .{ .line = 10, .column = 13 }, // `return a`
+    };
+    var got: [ps.len]bool = undefined;
+    markNested(src, &ps, &got);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, true, false, false, true, false }, &got);
 }
