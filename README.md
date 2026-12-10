@@ -85,12 +85,23 @@ project that has a `build.zig` with a `test` step.
    wrapper calls your `build` function unchanged, then walks every step your
    build declared and instruments each test compile step it reaches (see
    below).
-3. It deletes the wrapper when the build ends, pass or fail.
+3. It deletes the wrapper when the build ends, pass or fail, and also when
+   zig-cov is interrupted with Ctrl-C, SIGTERM (a cancelled CI job) or SIGHUP.
 
-Your `build.zig` and the rest of the project are not modified, but the project
-directory has to be writable. If zig-cov is killed before it can clean up, a
-`.zig-cov-build-*.zig` file can be left behind; it is safe to delete. Arguments
-after `--` still go to `zig build`.
+Your `build.zig` and the rest of the project are not modified. A process
+killed with SIGKILL, or a crash, can still leave the wrapper behind; it is safe
+to delete, and you can keep it out of version control with this line in
+`.gitignore`:
+
+```
+.zig-cov-build-*.zig
+```
+
+If the project directory is not writable, zig-cov says so and runs
+`zig build test -Dcoverage=true -Dcoverage-rt=<path>` on your own `build.zig`
+instead, which works when it has the optional setup below.
+
+Arguments after `--` still go to `zig build`.
 
 The wrapper applies these settings to each test compile step:
 
