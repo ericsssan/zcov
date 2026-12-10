@@ -339,7 +339,9 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(ro_dir);
         try copyProject(gpa, io, build_options.sample_dir, ro_dir, &.{ "build.zig", "src/math.zig", "src/root.zig" });
         const cwd = std.Io.Dir.cwd();
-        var dir = try cwd.openDir(io, ro_dir, .{});
+        // Iterable, so Linux opens a real descriptor rather than an O_PATH one,
+        // which fchmod rejects.
+        var dir = try cwd.openDir(io, ro_dir, .{ .iterate = true });
         defer dir.close(io);
         try dir.setPermissions(io, .fromMode(0o555));
         // Writable again afterwards, so the scratch directory can be deleted.
