@@ -190,27 +190,49 @@ fn writeRaw() !void {
 }
 
 const fatal_signals = [_]std.posix.SIG{ .ABRT, .TERM };
-var previous_actions: [fatal_signals.len]std.posix.Sigaction = undefined;
-
+/// Install the handler only where the signal still has its default action. A
+/// signal the program ignores stays ignored, and a handler the program (or a
+/// library) set up first stays in charge.
 fn installSignalHandlers() void {
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = onFatalSignal },
         .mask = std.posix.sigemptyset(),
-        .flags = 0,
+        // A write interrupted by SIGTERM-and-continue elsewhere in the
+        // program should not see EINTR because of us.
+        .flags = std.posix.SA.RESTART,
     };
-    for (fatal_signals, &previous_actions) |sig, *prev| std.posix.sigaction(sig, &act, prev);
+    for (fatal_signals) |sig| {
+        var old: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &old);
+        if (!isDefaultAction(old)) continue;
+        std.posix.sigaction(sig, &act, null);
+    }
 }
 
-/// Save the counters, then put back whatever handled the signal before and
-/// raise it again, so the process ends exactly as it would have without
-/// zig-cov (the exit status still says "killed by SIGABRT").
+fn isDefaultAction(act: std.posix.Sigaction) bool {
+    if (act.flags & std.posix.SA.SIGINFO != 0) return false; // a sigaction-style handler
+    return act.handler.handler == std.posix.SIG.DFL;
+}
+
+/// Only ever installed over the default action (see installSignalHandlers).
+/// Save the counters, then put the default action back and raise the signal
+/// again, so the process ends exactly as it would have without zig-cov (the
+/// exit status still says "killed by SIGABRT").
 fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
+    // Whatever was interrupted may be about to read errno.
+    const errno_ptr = std.c._errno();
+    const saved_errno = errno_ptr.*;
+    defer errno_ptr.* = saved_errno;
+
     writeRaw() catch {};
-    for (fatal_signals, previous_actions) |s, prev| {
-        if (s == sig) std.posix.sigaction(sig, &prev, null);
-    }
+    const dfl: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(sig, &dfl, null);
     // The signal is blocked while this handler runs, so the re-raised one is
-    // delivered, to the restored handler, as soon as this returns.
+    // delivered, with the default action, as soon as this returns.
     _ = std.c.raise(sig);
 }
 
