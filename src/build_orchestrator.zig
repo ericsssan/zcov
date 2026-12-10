@@ -4,7 +4,10 @@
 //! Workflow:
 //!  1. Locate the `zig` executable.
 //!  2. Determine the output directory for .zcov files (temp dir per run).
-//!  3. Invoke `zig build test -Dcoverage=true -Dcoverage-rt=<path>`.
+//!  3. Write a wrapper build script into the project (see build_wrapper.zig) and
+//!     invoke `zig build --build-file <wrapper> test -Dcoverage=true
+//!     -Dcoverage-rt=<path>`. The wrapper runs the project's build.zig and
+//!     instruments its test steps, so the project needs no setup of its own.
 //!  4. Collect .zcov files from the output directory, whether or not the tests
 //!     passed. Failing and crashing tests still leave coverage behind (a test
 //!     process killed for a timeout does not, but the rest of the run does),
@@ -17,6 +20,7 @@ pub const OrchestratorError = error{
     ZigNotFound,
     BuildFailed,
     TempDirFailed,
+    WrapperFailed,
     NoCoverageFiles,
     RuntimeNotFound,
 } || std.mem.Allocator.Error || std.process.SpawnError || std.process.RunError ||
@@ -87,9 +91,16 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     const cov_rt_arg = try std.fmt.allocPrint(allocator, "-Dcoverage-rt={s}", .{rt_path});
     defer allocator.free(cov_rt_arg);
 
+    // The wrapper build script, removed again once the build is over.
+    var wrapper_name_buf: [64]u8 = undefined;
+    const wrapper_name = try writeWrapper(io, opts.project_dir, &wrapper_name_buf);
+    defer removeWrapper(io, opts.project_dir, wrapper_name);
+
     try argv.appendSlice(allocator, &.{
         zig_path,
         "build",
+        "--build-file",
+        wrapper_name,
         "test",
         "-Dcoverage=true",
         cov_rt_arg,
@@ -190,6 +201,41 @@ fn findRuntime(
         .{self_dir},
     );
     return error.RuntimeNotFound;
+}
+
+/// The build script `zig-cov test` runs in place of the project's build.zig.
+const wrapper_source = @embedFile("build_wrapper.zig");
+
+/// Write the wrapper next to the project's build.zig under a name of its own
+/// (`.zig-cov-build-<random>.zig`), so two runs on one project do not remove
+/// each other's file. Returns the file name, relative to `project_dir`.
+fn writeWrapper(io: std.Io, project_dir: []const u8, buf: []u8) OrchestratorError![]const u8 {
+    var dir = std.Io.Dir.cwd().openDir(io, project_dir, .{}) catch |e| {
+        std.debug.print("zig-cov: cannot open the project directory {s}: {t}\n", .{ project_dir, e });
+        return error.WrapperFailed;
+    };
+    defer dir.close(io);
+    // The wrapper imports build.zig; without one the build would fail with a
+    // compile error about the wrapper, which says nothing useful.
+    dir.access(io, "build.zig", .{}) catch {
+        std.debug.print("zig-cov: no build.zig in {s} (use --project=<dir>)\n", .{project_dir});
+        return error.WrapperFailed;
+    };
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    const hex = std.fmt.bytesToHex(raw, .lower);
+    const name = std.fmt.bufPrint(buf, ".zig-cov-build-{s}.zig", .{&hex}) catch return error.WrapperFailed;
+    dir.writeFile(io, .{ .sub_path = name, .data = wrapper_source, .flags = .{ .exclusive = true } }) catch |e| {
+        std.debug.print("zig-cov: cannot write {s} in {s}: {t}\n", .{ name, project_dir, e });
+        return error.WrapperFailed;
+    };
+    return name;
+}
+
+fn removeWrapper(io: std.Io, project_dir: []const u8, name: []const u8) void {
+    var dir = std.Io.Dir.cwd().openDir(io, project_dir, .{}) catch return;
+    defer dir.close(io);
+    dir.deleteFile(io, name) catch {};
 }
 
 /// Create a fresh, private directory for this run: `<tmp>/zig-cov-<random>`,
