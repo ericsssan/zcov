@@ -393,10 +393,22 @@ const Cfg = struct {
             }
         }
 
-        for (probes) |pr| {
+        var pi: usize = 0;
+        while (pi < probes.len) {
+            const pr = probes[pi];
+            // Optimised builds can give several counters the same address
+            // (LLVM duplicates a shared error stub, and every copy keeps the
+            // original's address). Only one copy is here, and which of the
+            // counters it increments is unknown, so the address only proves
+            // something when they all agree.
+            var agree = true;
+            pi += 1;
+            while (pi < probes.len and probes[pi].addr == pr.addr) : (pi += 1) {
+                if (probes[pi].executed != pr.executed) agree = false;
+            }
             const first = indexOf(addrs.items, pr.addr).?;
             const b = block_of[first];
-            self.status.items[b] = if (pr.executed) .executed else .not_executed;
+            self.status.items[b] = if (!agree) .unknown else if (pr.executed) .executed else .not_executed;
             if (first == 0) continue; // a function's entry inherits nothing
             // Find the counter increment; failing that, assume only a row that
             // starts exactly at the block's first instruction is inherited.
@@ -861,6 +873,25 @@ test "a settled successor makes no choice" {
     var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
     defer result.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), result.choices.len);
+}
+
+test "counters sharing an address settle nothing unless they agree" {
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.cbz(0x04, 0x10), // 0x04
+        a64.nop, //            0x08
+        a64.ret, //            0x0c
+        a64.nop, //            0x10 stub copy: two counters point here
+        a64.ret, //            0x14
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    var got: [1]?Status = undefined;
+    const mixed = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x10, .executed = true }, .{ .addr = 0x10, .executed = false } };
+    try statuses(.aarch64, &fns, &mixed, &.{0x10}, &got);
+    try testing.expectEqual(@as(?Status, .unknown), got[0]);
+    const zero = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x10, .executed = false }, .{ .addr = 0x10, .executed = false } };
+    try statuses(.aarch64, &fns, &zero, &.{0x10}, &got);
+    try testing.expectEqual(@as(?Status, .not_executed), got[0]);
 }
 
 test "a function with no counter is not analysed" {
