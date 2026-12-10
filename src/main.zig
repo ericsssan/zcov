@@ -160,9 +160,14 @@ const PathFilter = struct {
             // and cannot be shown to be under the project. Keeping such paths
             // used to let ~140 std and compiler_rt files into Linux reports.
             if (!std.fs.path.isAbsolute(path)) return false;
-            if (!std.mem.startsWith(u8, path, prefix)) return false;
+            // Compare the resolved path: `<project>/../x` starts with the
+            // project prefix but is not in the project.
+            var buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&buf);
+            const clean = std.fs.path.resolveAlloc(fba.allocator(), &.{path}) catch return false;
+            if (!std.mem.startsWith(u8, clean, prefix)) return false;
             // Match a directory boundary so /a/proj does not match /a/project2.
-            return path.len == prefix.len or path[prefix.len] == '/';
+            return clean.len == prefix.len or clean[prefix.len] == '/';
         }
         return true;
     }
@@ -635,6 +640,15 @@ test "PathFilter default keeps only files under the project prefix" {
     try std.testing.expect(f.accept("/home/u/proj")); // the dir itself
     try std.testing.expect(!f.accept("/usr/lib/std/mem.zig")); // std lib dropped
     try std.testing.expect(!f.accept("/home/u/proj2/x.zig")); // sibling, not under prefix
+}
+
+test "PathFilter default resolves .. before the prefix check" {
+    const f = PathFilter{ .project_prefix = "/home/u/proj", .include = &.{}, .exclude = &.{} };
+    // A compile unit directory of /home/u/proj with a "../lib" entry.
+    try std.testing.expect(!f.accept("/home/u/proj/../lib/std/mem.zig"));
+    try std.testing.expect(!f.accept("/home/u/proj/src/../../proj2/x.zig"));
+    try std.testing.expect(f.accept("/home/u/proj/src/../src/main.zig"));
+    try std.testing.expect(f.accept("/home/u/proj/./src/main.zig"));
 }
 
 test "PathFilter default drops relative paths" {
