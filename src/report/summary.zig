@@ -8,6 +8,9 @@
 //!   ─────────────────────────────────────────────────
 //!   Total                      90.6% (48/53)   95.3% (16/17)
 //!
+//! zig-cov does not collect function data yet, so the Functions column reads
+//! "not measured" rather than a vacuous "100.0% (0/0)".
+//!
 //! Color coding (when terminal supports it):
 //!   Green  ≥ 80%
 //!   Yellow ≥ 60%
@@ -69,13 +72,11 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
         for (fc.functions) |fn_cov| if (fn_cov.hit_count > 0) {
             fh += 1;
         };
-        const fpct: f64 = if (ff == 0) 100.0 else @as(f64, @floatFromInt(fh)) / @as(f64, @floatFromInt(ff)) * 100.0;
-
         // Trim long paths to fit column
         const display_path = trimPath(fc.path, COL_FILE - 2);
         try writePadded(writer, display_path, COL_FILE);
         try writePercent(writer, lpct, lh, lf, COL_LINES, opts.color);
-        try writePercent(writer, fpct, fh, ff, COL_FUNCS, opts.color);
+        try writeFunctions(writer, fh, ff, opts.color);
         try writer.writeByte('\n');
     }
 
@@ -88,21 +89,21 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
     const total_ff = data.summary.functions_found;
     const total_fh = data.summary.functions_hit;
     const total_lpct = data.summary.linePercent();
-    const total_fpct = data.summary.functionPercent();
 
     if (opts.color) try writer.writeAll(ANSI_BOLD);
     try writePadded(writer, "Total", COL_FILE);
     try writePercent(writer, total_lpct, total_lh, total_lf, COL_LINES, opts.color);
-    try writePercent(writer, total_fpct, total_fh, total_ff, COL_FUNCS, opts.color);
+    try writeFunctions(writer, total_fh, total_ff, opts.color);
     if (opts.color) try writer.writeAll(ANSI_RESET);
     try writer.writeByte('\n');
 
-    // Block coverage, when available. This is what the counters literally
-    // recorded, with no line attribution in between, so it is exact — worth
-    // showing next to the line figure, which is an estimate.
+    // Block coverage, when available. This is what the counters recorded,
+    // with no line attribution in between — worth showing next to the line
+    // figure, which is an estimate. It is not exact either: the counters wrap
+    // at 256 and Zig puts none on some branches.
     if (data.summary.blocks_found > 0) {
         try writer.print(
-            "Blocks (exact)                          {d:.1}% ({d}/{d})\n",
+            "Blocks (counters)                       {d:.1}% ({d}/{d})\n",
             .{ data.summary.blockPercent(), data.summary.blocks_hit, data.summary.blocks_found },
         );
     }
@@ -146,6 +147,14 @@ fn writePercent(
     }
     try writePadded(writer, text, col_width);
     if (color) try writer.writeAll(ANSI_RESET);
+}
+
+/// The Functions column. With nothing found there is nothing to report: a
+/// percentage of 0/0 would read as "all functions covered".
+fn writeFunctions(writer: *std.Io.Writer, hit: usize, total: usize, color: bool) !void {
+    if (total == 0) return writePadded(writer, "not measured", COL_FUNCS);
+    const pct = @as(f64, @floatFromInt(hit)) / @as(f64, @floatFromInt(total)) * 100.0;
+    try writePercent(writer, pct, hit, total, COL_FUNCS, color);
 }
 
 fn colorFor(pct: f64) []const u8 {
@@ -217,6 +226,27 @@ test "summary output contains file path and percentage" {
     try std.testing.expect(std.mem.indexOf(u8, out, "src/parser.zig") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "50.0%") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Total") != null);
+}
+
+test "summary shows functions as not measured when there is no function data" {
+    const alloc = std.testing.allocator;
+    var buf = std.Io.Writer.Allocating.init(alloc);
+    defer buf.deinit();
+
+    const lines = [_]coverage.LineCoverage{.{ .line = 1, .hit_count = 1 }};
+    const fc = coverage.FileCoverage{ .path = "src/a.zig", .lines = @constCast(&lines), .functions = &.{} };
+    const data = coverage.CoverageData{
+        .allocator = alloc,
+        .files = @constCast(&[_]coverage.FileCoverage{fc}),
+        .summary = .{ .lines_found = 1, .lines_hit = 1, .functions_found = 0, .functions_hit = 0 },
+    };
+
+    _ = try write(&buf.writer, &data, .{ .color = false });
+    const out = buf.written();
+
+    // "100.0% (0/0)" would claim every function is covered.
+    try std.testing.expect(std.mem.indexOf(u8, out, "(0/0)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "not measured") != null);
 }
 
 test "summary fail_under passes when coverage is above threshold" {

@@ -8,7 +8,9 @@
 //!   BinPathLen: u16    = byte length of the binary path string
 //!   BinPath:    [BinPathLen]u8
 //!   PCs:        [NumPCs]u64 = runtime address of every instrumented block
-//!   Counts:     [NumPCs]u8  = execution count per block, saturating at 255
+//!   Counts:     [NumPCs]u8  = execution count per block, modulo 256: the
+//!                             compiler's counters wrap, so a block that ran
+//!                             a multiple of 256 times reads as 0
 //!
 //! PCs covers *every* instrumented block, not just the executed ones: a block
 //! with count 0 is a real miss. Recording the whole table is what lets the
