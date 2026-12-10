@@ -12,7 +12,8 @@
 //!  - a block that never ran implies every block it dominates never ran;
 //!  - when a block ran and all but one of its successors never did, that one
 //!    ran (and the same backwards through predecessors);
-//!  - a block whose predecessors all never ran never ran.
+//!  - a block whose predecessors all never ran never ran, and so did one whose
+//!    successors all never ran.
 //!
 //! A block that ends in a trap or in a call to a function that never returns
 //! (a panic) is presumed not to have run: had it run, the process would have
@@ -79,7 +80,6 @@ pub const Result = struct {
 
 /// Analyse every function in `image` that contains at least one probe.
 /// `probes` must be sorted by address.
-pub var debug_fn: u64 = 0;
 pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Probe) std.mem.Allocator.Error!Result {
     const fns = image.functions;
     const returns = try findReturningFunctions(gpa, image);
@@ -88,23 +88,23 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     var regions: std.ArrayList(Region) = .empty;
     errdefer regions.deinit(gpa);
 
+    // Graph scratch space, reused from one function to the next.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
     var p: usize = 0;
     for (fns, 0..) |f, fi| {
         while (p < probes.len and probes[p].addr < f.addr) p += 1;
         var q = p;
         while (q < probes.len and probes[q].addr - f.addr < f.code.len) q += 1;
         if (q == p) continue; // not instrumented: nothing to go on
-        var cfg = Cfg.build(gpa, image.arch, fns, returns, fi, probes[p..q]) catch |e| switch (e) {
+        _ = arena_state.reset(.retain_capacity);
+        var cfg = Cfg.build(arena, image.arch, fns, returns, fi, probes[p..q]) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Undecodable => continue,
         };
-        defer cfg.deinit(gpa);
-        try cfg.solve(gpa);
-        if (debug_fn != 0 and debug_fn >= f.addr and debug_fn < f.addr + f.code.len) {
-            for (cfg.blocks.items, cfg.status.items, 0..) |b, st, bi| {
-                std.debug.print("DBG blk{d} {x}-{x} {s} exits={} dead={} succs={any}\n", .{ bi, b.start, b.end, @tagName(st), b.exits, b.dead_end, cfg.succs.items[bi].items });
-            }
-        }
+        try cfg.solve(arena);
         for (cfg.blocks.items, cfg.status.items) |b, s| {
             try regions.append(gpa, .{ .start = b.start, .end = b.end, .status = s, .counter_end = b.counter_end });
         }
@@ -471,13 +471,15 @@ const Cfg = struct {
                     },
                     .unknown => {
                         // Every predecessor never ran.
-                        if (b != 0 and !blocks[b].maybe_indirect and preds.len > 0) {
-                            for (preds) |pr| {
-                                if (st[pr] != .not_executed) break;
-                            } else {
-                                st[b] = .not_executed;
-                                changed = true;
-                            }
+                        if (b != 0 and !blocks[b].maybe_indirect and preds.len > 0 and allNotExecuted(st, preds)) {
+                            st[b] = .not_executed;
+                            changed = true;
+                        }
+                        // Every successor never ran, and control cannot leave
+                        // any other way: it never got here either.
+                        if (st[b] == .unknown and !blocks[b].exits and succs.len > 0 and allNotExecuted(st, succs)) {
+                            st[b] = .not_executed;
+                            changed = true;
                         }
                     },
                     .not_executed => {},
@@ -486,6 +488,11 @@ const Cfg = struct {
         }
     }
 };
+
+fn allNotExecuted(st: []const Status, list: []const u32) bool {
+    for (list) |x| if (st[x] != .not_executed) return false;
+    return true;
+}
 
 /// The single member of `list` not known to be unexecuted, if exactly one.
 fn onlyLive(st: []const Status, list: []const u32) ?u32 {
@@ -587,4 +594,195 @@ fn intersect(idom: []const u32, rank: []const u32, a0: u32, b0: u32) u32 {
         while (rank[b] > rank[a]) b = idom[b];
     }
     return a;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// AArch64 encoders for hand-built functions. Offsets are in bytes.
+const a64 = struct {
+    const nop: u32 = 0xD503_201F;
+    const ret: u32 = 0xD65F_03C0;
+    const brk: u32 = 0xD420_0020;
+    fn b(from: u32, to: u32) u32 {
+        return 0x1400_0000 | ((@as(u32, @bitCast(@as(i32, @intCast(to)) - @as(i32, @intCast(from)))) >> 2) & 0x03FF_FFFF);
+    }
+    fn bl(from: u32, to: u32) u32 {
+        return 0x8000_0000 | b(from, to);
+    }
+    fn imm19(from: u32, to: u32) u32 {
+        return ((@as(u32, @bitCast(@as(i32, @intCast(to)) - @as(i32, @intCast(from)))) >> 2) & 0x7_FFFF) << 5;
+    }
+    fn cbz(from: u32, to: u32) u32 {
+        return 0x3400_0008 | imm19(from, to); // cbz w8
+    }
+    fn cbnz(from: u32, to: u32) u32 {
+        return 0x3500_0008 | imm19(from, to); // cbnz w8
+    }
+    fn bytes(comptime words: []const u32) [words.len * 4]u8 {
+        var out: [words.len * 4]u8 = undefined;
+        for (words, 0..) |w, i| std.mem.writeInt(u32, out[i * 4 ..][0..4], w, .little);
+        return out;
+    }
+};
+
+/// Run the analysis over `fns` and return the status at each of `at`.
+fn statuses(arch: binary.Arch, fns: []binary.Function, probes: []const Probe, at: []const u64, out: []?Status) !void {
+    var result = try analyze(testing.allocator, .{ .arch = arch, .functions = fns }, probes);
+    defer result.deinit(testing.allocator);
+    for (at, out) |a, *o| o.* = result.statusAt(a);
+}
+
+test "the success path after a try runs when the error stub did not" {
+    // Zig's layout: the error stub (with a counter) sits between the check
+    // and the success path (without one).
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (counter: ran)
+        a64.bl(0x04, 0x100), // 0x04 call a function that returns
+        a64.cbnz(0x08, 0x10), // 0x08 error?
+        a64.b(0x0c, 0x18), //  0x0c success
+        a64.nop, //            0x10 error stub (counter: never ran)
+        a64.ret, //            0x14
+        a64.nop, //            0x18 success path: no counter
+        a64.ret, //            0x1c
+    });
+    const callee = comptime a64.bytes(&.{a64.ret});
+    var fns = [_]binary.Function{ .{ .addr = 0, .code = &code }, .{ .addr = 0x100, .code = &callee } };
+    const probes = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x10, .executed = false }, .{ .addr = 0x100, .executed = true } };
+    var got: [2]?Status = undefined;
+    try statuses(.aarch64, &fns, &probes, &.{ 0x18, 0x10 }, &got);
+    try testing.expectEqual(@as(?Status, .executed), got[0]);
+    try testing.expectEqual(@as(?Status, .not_executed), got[1]);
+}
+
+test "a jump over a stub that never ran is taken, through a trampoline" {
+    // Linux lays the check out as `cbz success; b stub`.
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.cbz(0x04, 0x14), // 0x04
+        a64.b(0x08, 0x0c), //  0x08 trampoline to the stub
+        a64.nop, //            0x0c stub (never ran)
+        a64.ret, //            0x10
+        a64.nop, //            0x14 success
+        a64.ret, //            0x18
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x0c, .executed = false } };
+    var got: [2]?Status = undefined;
+    try statuses(.aarch64, &fns, &probes, &.{ 0x14, 0x08 }, &got);
+    try testing.expectEqual(@as(?Status, .executed), got[0]);
+    try testing.expectEqual(@as(?Status, .not_executed), got[1]);
+}
+
+test "a panic path is presumed not taken, and the merge point ran" {
+    const code = comptime a64.bytes(&.{
+        a64.nop, //             0x00 entry (ran)
+        0x3700_0068, //         0x04 tbnz w8, #0, 0x10 (overflow?)
+        a64.b(0x08, 0x18), //   0x08
+        a64.nop, //             0x0c
+        a64.bl(0x10, 0x100), // 0x10 call the panic handler
+        a64.nop, //             0x14
+        a64.nop, //             0x18 carries on
+        a64.ret, //             0x1c
+    });
+    const panic = comptime a64.bytes(&.{a64.brk}); // never returns
+    var fns = [_]binary.Function{ .{ .addr = 0, .code = &code }, .{ .addr = 0x100, .code = &panic } };
+    const probes = [_]Probe{.{ .addr = 0x0, .executed = true }};
+    var got: [2]?Status = undefined;
+    try statuses(.aarch64, &fns, &probes, &.{ 0x18, 0x10 }, &got);
+    try testing.expectEqual(@as(?Status, .executed), got[0]);
+    try testing.expectEqual(@as(?Status, .not_executed), got[1]);
+}
+
+test "code a zero counter dominates never ran, and a merge after both arms did" {
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.cbz(0x04, 0x10), // 0x04
+        a64.b(0x08, 0x20), //  0x08 the other arm
+        a64.nop, //            0x0c
+        a64.nop, //            0x10 arm (counter: never ran)
+        a64.cbz(0x14, 0x1c), // 0x14
+        a64.b(0x18, 0x20), //  0x18
+        a64.nop, //            0x1c inside the arm, no counter
+        a64.ret, //            0x20 merge
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x10, .executed = false } };
+    var got: [3]?Status = undefined;
+    try statuses(.aarch64, &fns, &probes, &.{ 0x1c, 0x20, 0x08 }, &got);
+    try testing.expectEqual(@as(?Status, .not_executed), got[0]);
+    try testing.expectEqual(@as(?Status, .executed), got[1]);
+    try testing.expectEqual(@as(?Status, .executed), got[2]); // the only arm left
+}
+
+test "arms without counters stay unknown" {
+    // A switch: Zig gives its prongs no counters, so nothing says which ran.
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.cbz(0x04, 0x0c), // 0x04
+        a64.b(0x08, 0x10), //  0x08
+        a64.b(0x0c, 0x14), //  0x0c prong A
+        a64.nop, //            0x10 prong B
+        a64.ret, //            0x14 merge
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{.{ .addr = 0x0, .executed = true }};
+    var got: [3]?Status = undefined;
+    try statuses(.aarch64, &fns, &probes, &.{ 0x0c, 0x10, 0x14 }, &got);
+    try testing.expectEqual(@as(?Status, .unknown), got[0]);
+    try testing.expectEqual(@as(?Status, .unknown), got[1]);
+    try testing.expectEqual(@as(?Status, .executed), got[2]);
+}
+
+test "a function with no counter is not analysed" {
+    const code = comptime a64.bytes(&.{ a64.nop, a64.ret });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    var got: [1]?Status = undefined;
+    try statuses(.aarch64, &fns, &.{}, &.{0x0}, &got);
+    try testing.expectEqual(@as(?Status, null), got[0]);
+}
+
+test "the try success path on x86-64" {
+    const code = [_]u8{
+        0x90, //                         0x00 nop (entry, ran)
+        0xE8, 0x1A, 0x00, 0x00, 0x00, // 0x01 call 0x20
+        0x85, 0xC0, //                   0x06 test eax, eax
+        0x75, 0x02, //                   0x08 jne 0x0c (error)
+        0xEB, 0x03, //                   0x0a jmp 0x0f (success)
+        0x90, //                         0x0c error stub (never ran)
+        0xC3, //                         0x0d ret
+        0xCC, //                         0x0e padding
+        0x90, //                         0x0f success path
+        0xC3, //                         0x10 ret
+    };
+    const callee = [_]u8{0xC3};
+    var fns = [_]binary.Function{ .{ .addr = 0, .code = &code }, .{ .addr = 0x20, .code = &callee } };
+    const probes = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x0c, .executed = false } };
+    var got: [2]?Status = undefined;
+    try statuses(.x86_64, &fns, &probes, &.{ 0x0f, 0x0c }, &got);
+    try testing.expectEqual(@as(?Status, .executed), got[0]);
+    try testing.expectEqual(@as(?Status, .not_executed), got[1]);
+}
+
+test "rows before the counter increment are flagged as inherited" {
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.cbz(0x04, 0x0c), // 0x04
+        a64.ret, //            0x08
+        a64.nop, //            0x0c arm: counter block
+        0x3828_0128, //        0x10 ldaddb w8, w8, [x9]
+        a64.nop, //            0x14 the arm's first statement
+        a64.ret, //            0x18
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x0c, .executed = true } };
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    defer result.deinit(testing.allocator);
+    const arm = result.regions[result.regionAt(0x0c).?];
+    try testing.expectEqual(@as(u64, 0x14), arm.counter_end);
+    const entry = result.regions[result.regionAt(0x00).?];
+    try testing.expectEqual(entry.start, entry.counter_end); // an entry inherits nothing
 }

@@ -1,0 +1,114 @@
+// Accuracy cases. Every line marked //@H ran and must be reported hit; every
+// line marked //@M never ran and must not be. Unmarked lines are not judged.
+// The tests in root.zig decide what runs; keep the two files in step.
+
+fn mayFail(x: i32) !i32 {
+    if (x < 0) return error.Negative; //@H
+    return x + 1; //@H
+}
+
+// The success path after a `try` has no counter of its own and is laid out
+// after the error stub, which does: address order pins it to the stub.
+pub fn tryNoErr(x: i32) !i32 {
+    const a = try mayFail(x); //@H
+    const b = try mayFail(a); //@H
+    const c = a + b; //@H
+    return c; //@H
+}
+
+// The first `try` fails: nothing after it runs.
+pub fn tryErr(x: i32) !i32 {
+    const a = try mayFail(x); //@H
+    const b = try mayFail(a); //@M
+    return a + b; //@M
+}
+
+pub var counter: i32 = 0;
+
+// Success path: the errdefers never run.
+pub fn deferOk(fail: bool) !void {
+    defer counter += 1; //@H
+    errdefer counter += 100; //@M
+    errdefer {
+        counter += 1000; //@M
+    }
+    if (fail) return error.Boom; //@H
+    counter += 2; //@H
+}
+
+// Error path: the errdefers run, the code after the early return does not.
+pub fn deferErr(fail: bool) !void {
+    defer counter += 1; //@H
+    errdefer counter += 100; //@H
+    errdefer {
+        counter += 1000; //@H
+    }
+    if (fail) return error.Boom; //@H
+    counter += 2; //@M
+}
+
+pub fn early(x: i32) i32 {
+    if (x > 0) { //@H
+        return 1; //@H
+    }
+    const y = x * 2; //@M
+    return y; //@M
+}
+
+pub fn ifElse(x: i32) i32 {
+    var r: i32 = 0; //@H
+    if (x > 0) { //@H
+        r = x * 2; //@H
+        r += 1; //@H
+    } else {
+        r = -x; //@M
+        r -= 1; //@M
+    }
+    return r; //@H
+}
+
+pub fn braceless(x: i32) i32 {
+    var r: i32 = x; //@H
+    if (x == 12345) //@H
+        r = 99; //@M
+    return r; //@H
+}
+
+pub fn ifExpr(x: i32) i32 {
+    const v = if (x > 1000) //@H
+        x * 3 //@M
+    else
+        x * 4; //@H
+    return v; //@H
+}
+
+pub fn loopN(n: usize) usize {
+    var total: usize = 0; //@H
+    for (0..n) |j| { //@H
+        total += j * 2; //@H
+    }
+    return total; //@H
+}
+
+pub fn catchBlock(x: i32) i32 {
+    const v = mayFail(x) catch { //@H
+        counter += 7; //@M
+        return -1; //@M
+    };
+    return v; //@H
+}
+
+pub fn labeled(n: u32) u32 {
+    var i: u32 = 0; //@H
+    outer: while (i < n) : (i += 1) { //@H
+        if (i == 3) break :outer; //@H
+    }
+    return i; //@H
+}
+
+pub fn safeIndex(xs: []const u8, i: usize) u8 {
+    if (i >= xs.len) { //@H
+        @panic("out of range"); //@M
+    }
+    return xs[i]; //@H
+}
