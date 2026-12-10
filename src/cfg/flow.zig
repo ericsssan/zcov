@@ -947,6 +947,11 @@ test "rows before the counter increment are flagged as inherited" {
 test "decodes every function of the running test binary" {
     const builtin = @import("builtin");
     if (builtin.object_format != .elf and builtin.object_format != .macho) return error.SkipZigTest;
+    // Instrumented binaries always come from LLVM. Zig's own x86-64 backend
+    // places jump tables inside functions, which no linear decoder can tell
+    // from code, so this only holds for an LLVM build (build.zig builds the
+    // cfg tests that way; other test roots may reach this file too).
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
     const path = try std.process.executablePathAlloc(io, gpa);
