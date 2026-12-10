@@ -7,12 +7,18 @@
 //! belong to, in two sections:
 //!
 //!   __sancov_cntrs   [*]u8     one byte per instrumented block, incremented in
-//!                              line (no call), saturating
+//!                              line (no call); it wraps at 256, so a block
+//!                              run 256·k times reads as 0
 //!   __sancov_pcs1    [*]usize  the address of each block, index for index
 //!
 //! This runtime reads both at process exit and writes them to a .zcov file. It
-//! defines no `__sanitizer_cov_*` callbacks, which is what lets it coexist with
-//! Zig's own fuzzer runtime that `fuzz = true` also links in.
+//! also writes them when the process gets SIGABRT (a panic, a failed
+//! assertion, a crash Zig's segfault handler turns into an abort) or SIGTERM,
+//! so a test that crashes or is terminated keeps its coverage. SIGKILL, which
+//! `zig build --test-timeout` uses, cannot be caught: a timed-out test process
+//! loses its counters. It defines no `__sanitizer_cov_*` callbacks, which is
+//! what lets it coexist with Zig's own fuzzer runtime that `fuzz = true` also
+//! links in.
 //!
 //! Recording the whole table, not just what ran, is the point: a block with a
 //! zero counter is a genuine miss, and the table's addresses mark block
@@ -78,10 +84,54 @@ fn blockPcs() []const usize {
 }
 
 // ---------------------------------------------------------------------------
-// Exit handling
+// Exit and signal handling
 // ---------------------------------------------------------------------------
 
 var registered: bool = false;
+
+/// What the writer needs that is not safe to work out inside a signal handler
+/// (it allocates, takes locks or reads files), worked out once at startup.
+const Prepared = struct {
+    slide: i64 = 0,
+    bin_buf: [std.fs.max_path_bytes]u8 = undefined,
+    bin_len: usize = 0,
+    dir_buf: [std.fs.max_path_bytes]u8 = undefined,
+    dir_len: usize = 0,
+
+    fn binPath(p: *const Prepared) []const u8 {
+        return if (p.bin_len > 0) p.bin_buf[0..p.bin_len] else "<unknown>";
+    }
+    fn outDir(p: *const Prepared) []const u8 {
+        return if (p.dir_len > 0) p.dir_buf[0..p.dir_len] else ".";
+    }
+};
+var prepared: Prepared = .{};
+
+/// Set while a .zcov is being written, so a signal that arrives during the
+/// exit-time write does not start a second writer on the same file.
+var writing = std.atomic.Value(bool).init(false);
+
+fn prepare() void {
+    // Nothing to record in an uninstrumented binary; leave the process alone.
+    if (counters().len == 0) return;
+
+    prepared.slide = getAslrSlide();
+
+    // Our own executable path, so the reporter knows which binary's debug info
+    // to resolve these addresses against.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    prepared.bin_len = std.process.executablePath(io, &prepared.bin_buf) catch 0;
+
+    if (std.c.getenv("ZIG_COV_DIR")) |cstr| {
+        const dir = std.mem.span(cstr);
+        if (dir.len <= prepared.dir_buf.len) {
+            @memcpy(prepared.dir_buf[0..dir.len], dir);
+            prepared.dir_len = dir.len;
+        }
+    }
+
+    installSignalHandlers();
+}
 
 fn writeCoverageOnExit() callconv(.c) void {
     writeCoverage() catch |err| {
@@ -102,39 +152,66 @@ fn writeCoverage() !void {
         return;
     }
 
-    const slide = getAslrSlide();
-    const io = std.Io.Threaded.global_single_threaded.io();
-
-    // Our own executable path, so the reporter knows which binary's debug info
-    // to resolve these addresses against.
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe_len = std.process.executablePath(io, &exe_buf) catch 0;
-    const bin_path: []const u8 = if (exe_len > 0) exe_buf[0..exe_len] else "<unknown>";
-
-    const out_dir_cstr = std.c.getenv("ZIG_COV_DIR");
-    const out_dir: []const u8 = if (out_dir_cstr) |cstr| std.mem.span(cstr) else ".";
-
-    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const pid = std.c.getpid();
-    const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/coverage-{d}.zcov", .{ out_dir, pid }, 0) catch |e| {
-        std.debug.print("zig-cov: path too long: {}\n", .{e});
-        return;
-    };
-
     if (std.c.getenv("ZIG_COV_DEBUG") != null) {
         var hit: usize = 0;
         for (cntrs) |c| if (c != 0) {
             hit += 1;
         };
         std.debug.print(
-            "zig-cov[debug]: {d}/{d} blocks executed; writing {s} (ZIG_COV_DIR={s})\n",
-            .{ hit, cntrs.len, path, out_dir },
+            "zig-cov[debug]: {d}/{d} blocks executed; writing to {s}\n",
+            .{ hit, cntrs.len, prepared.outDir() },
         );
     }
 
+    try writeRaw();
+}
+
+/// Write the .zcov file. Async-signal-safe: no allocation, no locks, no stdio;
+/// only getpid(2) and the raw open/write/close in `zcov.write`.
+fn writeRaw() !void {
+    const cntrs = counters();
+    const pcs = blockPcs();
+    if (cntrs.len == 0 or cntrs.len != pcs.len) return;
+    if (writing.swap(true, .acquire)) return; // another writer is running
+    defer writing.store(false, .release);
+
+    // The PID is taken now, not at startup, so a forked child that exits
+    // writes its own file instead of overwriting its parent's.
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(
+        &path_buf,
+        "{s}/coverage-{d}.zcov",
+        .{ prepared.outDir(), std.c.getpid() },
+        0,
+    );
     // `pcs` is []const usize; the format stores u64. They are the same width on
     // the targets zig-cov supports, so the table can be passed through directly.
-    try zcov.write(path, slide, bin_path, @ptrCast(pcs), cntrs);
+    try zcov.write(path, prepared.slide, prepared.binPath(), @ptrCast(pcs), cntrs);
+}
+
+const fatal_signals = [_]std.posix.SIG{ .ABRT, .TERM };
+var previous_actions: [fatal_signals.len]std.posix.Sigaction = undefined;
+
+fn installSignalHandlers() void {
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onFatalSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    for (fatal_signals, &previous_actions) |sig, *prev| std.posix.sigaction(sig, &act, prev);
+}
+
+/// Save the counters, then put back whatever handled the signal before and
+/// raise it again, so the process ends exactly as it would have without
+/// zig-cov (the exit status still says "killed by SIGABRT").
+fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
+    writeRaw() catch {};
+    for (fatal_signals, previous_actions) |s, prev| {
+        if (s == sig) std.posix.sigaction(sig, &prev, null);
+    }
+    // The signal is blocked while this handler runs, so the re-raised one is
+    // delivered, to the restored handler, as soon as this returns.
+    _ = std.c.raise(sig);
 }
 
 /// Registered as an ELF `.init_array` / Mach-O `__mod_init_func` entry, which
@@ -143,6 +220,7 @@ fn writeCoverage() !void {
 fn registerAtExit() callconv(.c) void {
     if (registered) return;
     registered = true;
+    prepare();
     _ = atexit(&writeCoverageOnExit);
 }
 

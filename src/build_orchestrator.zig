@@ -5,8 +5,11 @@
 //!  1. Locate the `zig` executable.
 //!  2. Determine the output directory for .zcov files (temp dir per run).
 //!  3. Invoke `zig build test -Dcoverage=true -Dcoverage-rt=<path>`.
-//!  4. Collect .zcov files from the output directory.
-//!  5. Return paths to the collected data files and the test binary.
+//!  4. Collect .zcov files from the output directory, whether or not the tests
+//!     passed. Failing and crashing tests still leave coverage behind (a test
+//!     process killed for a timeout does not, but the rest of the run does),
+//!     and the caller reports it before passing the failure on.
+//!  5. Return paths to the collected data files and how the build ended.
 
 const std = @import("std");
 
@@ -21,11 +24,17 @@ pub const OrchestratorError = error{
 pub const RunResult = struct {
     /// Absolute path to the directory containing .zcov files.
     zcov_dir: []u8,
+    /// Exit code for zig-cov to finish with on behalf of `zig build test`:
+    /// 0 when the build and every test passed, otherwise the build's own exit
+    /// code (1 if it was killed by a signal).
+    test_exit_code: u8,
     /// Paths to all .zcov files collected (may be empty if no tests ran).
     zcov_files: [][]u8,
     allocator: std.mem.Allocator,
+    io: std.Io,
 
     pub fn deinit(self: *RunResult) void {
+        removeTmpDir(self.io, self.zcov_dir);
         self.allocator.free(self.zcov_dir);
         for (self.zcov_files) |f| self.allocator.free(f);
         self.allocator.free(self.zcov_files);
@@ -123,19 +132,34 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
         std.debug.print("{s}", .{result.stdout});
     }
 
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.BuildFailed,
-        else => return error.BuildFailed,
-    }
+    // A failing test is not a reason to throw coverage away: the processes
+    // that ran (including one that panicked, see the runtime's SIGABRT
+    // handler) have written their .zcov files. Collect them either way and let
+    // the caller report first and pass the failure on afterwards.
+    const test_exit_code = exitCodeOf(result.term);
 
     // Collect .zcov files.
     const zcov_files = try collectZcovFiles(allocator, io, zcov_dir);
+    errdefer {
+        for (zcov_files) |f| allocator.free(f);
+        allocator.free(zcov_files);
+    }
 
     const zcov_dir_owned = try allocator.dupe(u8, zcov_dir);
     return RunResult{
         .zcov_dir = zcov_dir_owned,
+        .test_exit_code = test_exit_code,
         .zcov_files = zcov_files,
         .allocator = allocator,
+        .io = io,
+    };
+}
+
+/// The exit code that stands for how `zig build test` ended.
+fn exitCodeOf(term: std.process.Child.Term) u8 {
+    return switch (term) {
+        .exited => |code| code,
+        else => 1,
     };
 }
 

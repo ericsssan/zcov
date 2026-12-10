@@ -248,21 +248,41 @@ fn cmdTest(
 
     std.debug.print("zig-cov: running tests with coverage...\n", .{});
 
-    var run_result = try orchestrator.run(.{
-        .project_dir = opts.project,
-        .extra_args = opts.extra_args.items,
-        .allocator = gpa,
-        .io = io,
-        .parent_environ = parent_environ,
-    });
-    defer run_result.deinit();
+    // Scoped so the temp dir is removed before exiting: std.process.exit does
+    // not run defers.
+    const exit_code: u8 = code: {
+        var run_result = try orchestrator.run(.{
+            .project_dir = opts.project,
+            .extra_args = opts.extra_args.items,
+            .allocator = gpa,
+            .io = io,
+            .parent_environ = parent_environ,
+        });
+        defer run_result.deinit();
+        const test_code = run_result.test_exit_code;
 
-    if (run_result.zcov_files.len == 0) {
-        std.debug.print("zig-cov: no .zcov files found — did you add the build.zig integration?\n", .{});
-        std.process.exit(1);
-    }
+        if (run_result.zcov_files.len == 0) {
+            if (test_code != 0) {
+                std.debug.print("zig-cov: zig build test failed (exit code {d}) and left no coverage data\n", .{test_code});
+                break :code test_code;
+            }
+            std.debug.print("zig-cov: no .zcov files found — did you add the build.zig integration?\n", .{});
+            break :code 1;
+        }
 
-    try generateReport(gpa, io, run_result.zcov_files, &opts);
+        // Report first, then pass a test failure on: the coverage of the tests
+        // that did run is still worth having, and CI must still go red.
+        const passes = try generateReport(gpa, io, run_result.zcov_files, &opts);
+        if (test_code != 0) {
+            std.debug.print(
+                "zig-cov: tests failed (zig build test exit code {d}); the report covers the tests that ran\n",
+                .{test_code},
+            );
+            break :code test_code;
+        }
+        break :code if (passes) 0 else 1;
+    };
+    if (exit_code != 0) std.process.exit(exit_code);
 }
 
 // ---------------------------------------------------------------------------
@@ -280,19 +300,21 @@ fn cmdReport(gpa: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !
 
     // Positional args (non-option args) are the .zcov files.
     const zcov_files = opts.extra_args.items;
-    try generateReport(gpa, io, zcov_files, &opts);
+    if (!try generateReport(gpa, io, zcov_files, &opts)) std.process.exit(1);
 }
 
 // ---------------------------------------------------------------------------
 // Core: build coverage model from .zcov files, generate report
 // ---------------------------------------------------------------------------
 
+/// Returns false when the report could not be made or the --fail-under
+/// threshold was missed; the caller decides the exit code.
 fn generateReport(
     gpa: std.mem.Allocator,
     io: std.Io,
     zcov_files: []const []const u8,
     opts: *const Opts,
-) !void {
+) !bool {
     var builder = coverage.Builder.init(gpa);
     defer builder.deinit();
 
@@ -328,7 +350,7 @@ fn generateReport(
         } else {
             std.debug.print("zig-cov: no coverage data could be resolved\n", .{});
         }
-        std.process.exit(1);
+        return false;
     }
 
     // Write report using a buffer for stdout.
@@ -343,7 +365,7 @@ fn generateReport(
                 .fail_under = opts.fail_under,
             });
             try stdout.flush();
-            if (!passes) std.process.exit(1);
+            return passes;
         },
         .lcov => {
             // Repo-relative SF: paths, so Codecov/Coveralls can match the files.
@@ -384,7 +406,7 @@ fn generateReport(
                 .fail_under = opts.fail_under,
             });
             try stdout.flush();
-            if (!passes) std.process.exit(1);
+            return passes;
         },
         .cobertura => {
             // Timestamps come from the clock, so reports are not byte-identical
@@ -419,6 +441,7 @@ fn generateReport(
             std.debug.print("zig-cov: wrote HTML report to {s}\n", .{out_path});
         },
     }
+    return true;
 }
 
 fn processZcovFile(
