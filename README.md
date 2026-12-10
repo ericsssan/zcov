@@ -101,6 +101,11 @@ If the project directory is not writable, zig-cov says so and runs
 `zig build test -Dcoverage=true -Dcoverage-rt=<path>` on your own `build.zig`
 instead, which works when it has the optional setup below.
 
+Instrumented test binaries are run one at a time: two of them starting
+together race in Zig's fuzzer setup, and one dies with "failed to create file
+'tmp/libfuzzer.log'". If you use the optional setup with more than one test
+binary, make each run step depend on the previous one.
+
 Arguments after `--` still go to `zig build`.
 
 The wrapper applies these settings to each test compile step:
