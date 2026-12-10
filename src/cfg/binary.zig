@@ -1,0 +1,222 @@
+//! Finds the machine code of every function in an executable: its address and
+//! its bytes. Reads the section headers and symbol table of a 64-bit
+//! little-endian ELF or (thin) Mach-O image directly from the file contents.
+//!
+//! Function bounds come from the symbol table. ELF symbols carry a size; Mach-O
+//! symbols do not, so a function there runs to the next symbol in its section.
+
+const std = @import("std");
+
+pub const Arch = enum { aarch64, x86_64 };
+
+pub const Function = struct {
+    /// Virtual address of the first instruction, as linked.
+    addr: u64,
+    code: []const u8,
+
+    fn lessThan(_: void, a: Function, b: Function) bool {
+        return a.addr < b.addr;
+    }
+};
+
+pub const Image = struct {
+    arch: Arch,
+    /// Sorted by address, non-overlapping. `code` points into the file bytes.
+    functions: []Function,
+
+    pub fn deinit(self: *Image, gpa: std.mem.Allocator) void {
+        gpa.free(self.functions);
+        self.* = undefined;
+    }
+};
+
+/// Returns null for anything other than a 64-bit little-endian ELF or thin
+/// Mach-O for aarch64 or x86_64, or when the file is malformed.
+pub fn load(gpa: std.mem.Allocator, file: []const u8) error{OutOfMemory}!?Image {
+    if (file.len < 64) return null;
+    if (std.mem.eql(u8, file[0..4], "\x7fELF")) return loadElf(gpa, file);
+    if (std.mem.readInt(u32, file[0..4], .little) == 0xFEEDFACF) return loadMachO(gpa, file);
+    return null;
+}
+
+fn int(comptime T: type, file: []const u8, off: u64) ?T {
+    const n = @sizeOf(T);
+    if (off > file.len or file.len - off < n) return null;
+    return std.mem.readInt(T, file[@intCast(off)..][0..n], .little);
+}
+
+fn loadElf(gpa: std.mem.Allocator, file: []const u8) !?Image {
+    if (file[4] != 2 or file[5] != 1) return null; // ELFCLASS64, little endian
+    const arch: Arch = switch (int(u16, file, 0x12) orelse return null) {
+        183 => .aarch64,
+        62 => .x86_64,
+        else => return null,
+    };
+    const shoff = int(u64, file, 0x28) orelse return null;
+    const shentsize = int(u16, file, 0x3A) orelse return null;
+    const shnum = int(u16, file, 0x3C) orelse return null;
+    if (shentsize < 64) return null;
+
+    const Section = struct { addr: u64, off: u64, size: u64, exec: bool };
+    const sectionAt = struct {
+        fn f(bytes: []const u8, base: u64, idx: u64, entsize: u64) ?Section {
+            const h = base + idx * entsize;
+            const flags = int(u64, bytes, h + 8) orelse return null;
+            const typ = int(u32, bytes, h + 4) orelse return null;
+            return .{
+                .addr = int(u64, bytes, h + 16) orelse return null,
+                .off = int(u64, bytes, h + 24) orelse return null,
+                .size = int(u64, bytes, h + 32) orelse return null,
+                // SHF_EXECINSTR, and file contents present (not SHT_NOBITS).
+                .exec = flags & 0x4 != 0 and typ != 8,
+            };
+        }
+    }.f;
+
+    var out: std.ArrayList(Function) = .empty;
+    errdefer out.deinit(gpa);
+
+    for (0..shnum) |s| {
+        const h = shoff + s * shentsize;
+        if ((int(u32, file, h + 4) orelse return null) != 2) continue; // SHT_SYMTAB
+        const sym_off = int(u64, file, h + 24) orelse return null;
+        const sym_size = int(u64, file, h + 32) orelse return null;
+        const entsize = @max(int(u64, file, h + 56) orelse 24, 24);
+        var e: u64 = 0;
+        while (e + 24 <= sym_size) : (e += entsize) {
+            const p = sym_off + e;
+            const info = int(u8, file, p + 4) orelse continue;
+            if (info & 0xF != 2) continue; // STT_FUNC
+            const shndx = int(u16, file, p + 6) orelse continue;
+            if (shndx == 0 or shndx >= shnum) continue;
+            const value = int(u64, file, p + 8) orelse continue;
+            const size = int(u64, file, p + 16) orelse continue;
+            if (size == 0) continue;
+            const sec = sectionAt(file, shoff, shndx, shentsize) orelse continue;
+            if (!sec.exec) continue;
+            if (value < sec.addr or value - sec.addr > sec.size or sec.size - (value - sec.addr) < size) continue;
+            const start = sec.off + (value - sec.addr);
+            if (start > file.len or file.len - start < size) continue;
+            try out.append(gpa, .{ .addr = value, .code = file[@intCast(start)..][0..@intCast(size)] });
+        }
+    }
+    return finishImage(gpa, arch, &out);
+}
+
+fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
+    const arch: Arch = switch (int(u32, file, 4) orelse return null) {
+        0x0100_000C => .aarch64,
+        0x0100_0007 => .x86_64,
+        else => return null,
+    };
+    const ncmds = int(u32, file, 16) orelse return null;
+
+    // Sections that hold instructions, numbered from 1 as nlist.n_sect is.
+    const Section = struct { addr: u64, off: u64, size: u64, exec: bool };
+    var sections: std.ArrayList(Section) = .empty;
+    defer sections.deinit(gpa);
+    var symoff: u64 = 0;
+    var nsyms: u64 = 0;
+
+    var lc: u64 = 32;
+    for (0..ncmds) |_| {
+        const cmd = int(u32, file, lc) orelse return null;
+        const size = int(u32, file, lc + 4) orelse return null;
+        if (size < 8) return null;
+        switch (cmd) {
+            0x19 => { // LC_SEGMENT_64
+                const nsects = int(u32, file, lc + 64) orelse return null;
+                for (0..nsects) |k| {
+                    const s = lc + 72 + k * 80;
+                    const flags = int(u32, file, s + 64) orelse return null;
+                    try sections.append(gpa, .{
+                        .addr = int(u64, file, s + 32) orelse return null,
+                        .size = int(u64, file, s + 40) orelse return null,
+                        .off = int(u32, file, s + 48) orelse return null,
+                        // S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS
+                        .exec = flags & 0x8000_0400 != 0,
+                    });
+                }
+            },
+            0x2 => { // LC_SYMTAB
+                symoff = int(u32, file, lc + 8) orelse return null;
+                nsyms = int(u32, file, lc + 12) orelse return null;
+            },
+            else => {},
+        }
+        lc += size;
+    }
+
+    // Symbol starts, per section. Only defined, non-debugging symbols.
+    const Start = struct { addr: u64, sect: u8 };
+    var starts: std.ArrayList(Start) = .empty;
+    defer starts.deinit(gpa);
+    for (0..nsyms) |k| {
+        const p = symoff + k * 16;
+        const n_type = (int(u8, file, p + 4) orelse return null);
+        if (n_type & 0xE0 != 0) continue; // N_STAB
+        if (n_type & 0x0E != 0x0E) continue; // N_SECT
+        const n_sect = int(u8, file, p + 5) orelse return null;
+        if (n_sect == 0 or n_sect > sections.items.len) continue;
+        if (!sections.items[n_sect - 1].exec) continue;
+        try starts.append(gpa, .{ .addr = int(u64, file, p + 8) orelse return null, .sect = n_sect });
+    }
+    std.mem.sort(Start, starts.items, {}, struct {
+        fn lt(_: void, a: Start, b: Start) bool {
+            return a.addr < b.addr;
+        }
+    }.lt);
+
+    var out: std.ArrayList(Function) = .empty;
+    errdefer out.deinit(gpa);
+    for (starts.items, 0..) |st, k| {
+        if (k + 1 < starts.items.len and starts.items[k + 1].addr == st.addr) continue; // alias
+        const sec = sections.items[st.sect - 1];
+        const sec_end = sec.addr + sec.size;
+        if (st.addr < sec.addr or st.addr >= sec_end) continue;
+        var end = sec_end;
+        if (k + 1 < starts.items.len and starts.items[k + 1].addr < end) end = starts.items[k + 1].addr;
+        const off = sec.off + (st.addr - sec.addr);
+        const len = end - st.addr;
+        if (off > file.len or file.len - off < len) continue;
+        try out.append(gpa, .{ .addr = st.addr, .code = file[@intCast(off)..][0..@intCast(len)] });
+    }
+    return finishImage(gpa, arch, &out);
+}
+
+/// Sort, then drop aliases and trim overlaps so lookups are unambiguous.
+fn finishImage(gpa: std.mem.Allocator, arch: Arch, out: *std.ArrayList(Function)) !?Image {
+    std.mem.sort(Function, out.items, {}, Function.lessThan);
+    var kept: usize = 0;
+    for (out.items) |f| {
+        if (kept > 0) {
+            const prev = &out.items[kept - 1];
+            if (f.addr == prev.addr) {
+                if (f.code.len > prev.code.len) prev.code = f.code;
+                continue;
+            }
+            if (prev.addr + prev.code.len > f.addr) prev.code = prev.code[0..@intCast(f.addr - prev.addr)];
+        }
+        out.items[kept] = f;
+        kept += 1;
+    }
+    out.shrinkRetainingCapacity(kept);
+    if (kept == 0) {
+        out.deinit(gpa);
+        return null;
+    }
+    return .{ .arch = arch, .functions = try out.toOwnedSlice(gpa) };
+}
+
+/// The function containing `addr`, or null.
+pub fn find(functions: []const Function, addr: u64) ?usize {
+    const idx = std.sort.upperBound(Function, functions, addr, struct {
+        fn order(ctx: u64, f: Function) std.math.Order {
+            return std.math.order(ctx, f.addr);
+        }
+    }.order);
+    if (idx == 0) return null;
+    const f = functions[idx - 1];
+    if (addr - f.addr >= f.code.len) return null;
+    return idx - 1;
+}

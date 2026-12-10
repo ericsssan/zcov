@@ -1,0 +1,590 @@
+//! Works out which machine code ran, from the coverage counters plus the
+//! program's control flow.
+//!
+//! The compiler only places counters where fuzzing benefits, so most code has
+//! no counter of its own. Address order is a poor guide to what ran: Zig lays
+//! out a `try`'s error stub (with a counter) ahead of the success path (without
+//! one), so "the last counter before this address" pins the success path to the
+//! stub that never ran. Instead this decodes each instrumented function into
+//! basic blocks and propagates what the counters prove:
+//!
+//!  - a block that ran implies its dominators and post-dominators ran;
+//!  - a block that never ran implies every block it dominates never ran;
+//!  - when a block ran and all but one of its successors never did, that one
+//!    ran (and the same backwards through predecessors);
+//!  - a block whose predecessors all never ran never ran.
+//!
+//! A block that ends in a trap or in a call to a function that never returns
+//! (a panic) is presumed not to have run: had it run, the process would have
+//! died before writing its counters. Whatever the rules cannot settle stays
+//! `unknown`, and the caller reports those lines as neither hit nor missed.
+
+const std = @import("std");
+const Insn = @import("insn.zig").Insn;
+const binary = @import("binary.zig");
+const aarch64 = @import("aarch64.zig");
+const x86_64 = @import("x86_64.zig");
+
+pub const Status = enum(u2) { unknown, executed, not_executed };
+
+/// A counter's block address (as linked) and whether its counter is non-zero.
+pub const Probe = struct {
+    addr: u64,
+    executed: bool,
+
+    pub fn lessThan(_: void, a: Probe, b: Probe) bool {
+        return a.addr < b.addr;
+    }
+};
+
+/// A basic block's address range and what is known about it.
+pub const Region = struct {
+    start: u64,
+    end: u64,
+    status: Status,
+    /// For a block that starts with a counter, other than a function's entry:
+    /// the address just past the counter increment, else `start`. Zig emits the
+    /// increment before the block's first statement, so the line it carries is
+    /// whatever was generated last, often a line from a different branch.
+    counter_end: u64,
+};
+
+pub const Result = struct {
+    /// Sorted by address. Only functions that were analysed have regions.
+    regions: []Region,
+
+    pub fn deinit(self: *Result, gpa: std.mem.Allocator) void {
+        gpa.free(self.regions);
+        self.* = undefined;
+    }
+
+    /// What is known about the instruction at `addr`, or null when `addr` is
+    /// outside every analysed function.
+    pub fn statusAt(self: Result, addr: u64) ?Status {
+        const i = self.regionAt(addr) orelse return null;
+        return self.regions[i].status;
+    }
+
+    /// Index of the region holding `addr`, if any.
+    pub fn regionAt(self: Result, addr: u64) ?usize {
+        const idx = std.sort.upperBound(Region, self.regions, addr, struct {
+            fn order(ctx: u64, r: Region) std.math.Order {
+                return std.math.order(ctx, r.start);
+            }
+        }.order);
+        if (idx == 0) return null;
+        return if (addr < self.regions[idx - 1].end) idx - 1 else null;
+    }
+};
+
+/// Analyse every function in `image` that contains at least one probe.
+/// `probes` must be sorted by address.
+pub var debug_fn: u64 = 0;
+pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Probe) std.mem.Allocator.Error!Result {
+    const fns = image.functions;
+    const returns = try findReturningFunctions(gpa, image);
+    defer gpa.free(returns);
+
+    var regions: std.ArrayList(Region) = .empty;
+    errdefer regions.deinit(gpa);
+
+    var p: usize = 0;
+    for (fns, 0..) |f, fi| {
+        while (p < probes.len and probes[p].addr < f.addr) p += 1;
+        var q = p;
+        while (q < probes.len and probes[q].addr - f.addr < f.code.len) q += 1;
+        if (q == p) continue; // not instrumented: nothing to go on
+        var cfg = Cfg.build(gpa, image.arch, fns, returns, fi, probes[p..q]) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Undecodable => continue,
+        };
+        defer cfg.deinit(gpa);
+        try cfg.solve(gpa);
+        if (debug_fn != 0 and debug_fn >= f.addr and debug_fn < f.addr + f.code.len) {
+            for (cfg.blocks.items, cfg.status.items, 0..) |b, st, bi| {
+                std.debug.print("DBG blk{d} {x}-{x} {s} exits={} dead={} succs={any}\n", .{ bi, b.start, b.end, @tagName(st), b.exits, b.dead_end, cfg.succs.items[bi].items });
+            }
+        }
+        for (cfg.blocks.items, cfg.status.items) |b, s| {
+            try regions.append(gpa, .{ .start = b.start, .end = b.end, .status = s, .counter_end = b.counter_end });
+        }
+        p = q;
+    }
+    return .{ .regions = try regions.toOwnedSlice(gpa) };
+}
+
+fn isCounterIncrement(arch: binary.Arch, code: []const u8) bool {
+    return switch (arch) {
+        .aarch64 => code.len >= 4 and aarch64.isByteAtomicAdd(std.mem.readInt(u32, code[0..4], .little)),
+        .x86_64 => x86_64.isByteAtomicAdd(code),
+    };
+}
+
+fn decodeAt(arch: binary.Arch, code: []const u8, pc: u64) Insn {
+    return switch (arch) {
+        .aarch64 => if (code.len < 4) .invalid else aarch64.decode(std.mem.readInt(u32, code[0..4], .little), pc),
+        .x86_64 => x86_64.decode(code, pc),
+    };
+}
+
+/// Per function: whether it can return to its caller. A function that never
+/// executes a return (or a tail call into one that does) is a panic handler or
+/// similar, and a call to it ends the caller's path. Undecodable functions are
+/// assumed to return.
+fn findReturningFunctions(gpa: std.mem.Allocator, image: binary.Image) std.mem.Allocator.Error![]bool {
+    const fns = image.functions;
+    const returns = try gpa.alloc(bool, fns.len);
+    errdefer gpa.free(returns);
+
+    // Tail calls into other functions: (caller, callee) pairs.
+    const Tail = struct { from: u32, to: u32 };
+    var tails: std.ArrayList(Tail) = .empty;
+    defer tails.deinit(gpa);
+
+    for (fns, 0..) |f, fi| {
+        returns[fi] = false;
+        var off: usize = 0;
+        while (off < f.code.len) {
+            const pc = f.addr + off;
+            const insn = decodeAt(image.arch, f.code[off..], pc);
+            if (insn.kind == .invalid) {
+                returns[fi] = true;
+                break;
+            }
+            switch (insn.kind) {
+                .ret, .indirect_jump => returns[fi] = true,
+                .jump, .cond_jump => if (insn.target -% f.addr >= f.code.len) {
+                    if (binary.find(fns, insn.target)) |to| {
+                        if (fns[to].addr == insn.target) {
+                            try tails.append(gpa, .{ .from = @intCast(fi), .to = @intCast(to) });
+                        } else returns[fi] = true;
+                    } else returns[fi] = true;
+                },
+                else => {},
+            }
+            if (returns[fi]) break;
+            off += insn.len;
+        }
+    }
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (tails.items) |t| {
+            if (!returns[t.from] and returns[t.to]) {
+                returns[t.from] = true;
+                changed = true;
+            }
+        }
+    }
+    return returns;
+}
+
+const none = std.math.maxInt(u32);
+
+const Block = struct {
+    start: u64,
+    end: u64,
+    counter_end: u64,
+    /// Ends in a trap or a call that never returns.
+    dead_end: bool = false,
+    /// Leaves the function: returns, tail calls or jumps indirectly.
+    exits: bool = false,
+    /// Ends in an indirect jump.
+    indirect: bool = false,
+    /// Could be reached through a jump table, so its predecessors are unknown.
+    maybe_indirect: bool = false,
+};
+
+const Cfg = struct {
+    blocks: std.ArrayList(Block) = .empty,
+    succs: std.ArrayList(std.ArrayList(u32)) = .empty,
+    preds: std.ArrayList(std.ArrayList(u32)) = .empty,
+    status: std.ArrayList(Status) = .empty,
+
+    fn deinit(self: *Cfg, gpa: std.mem.Allocator) void {
+        for (self.succs.items) |*l| l.deinit(gpa);
+        for (self.preds.items) |*l| l.deinit(gpa);
+        self.succs.deinit(gpa);
+        self.preds.deinit(gpa);
+        self.blocks.deinit(gpa);
+        self.status.deinit(gpa);
+    }
+
+    fn build(
+        gpa: std.mem.Allocator,
+        arch: binary.Arch,
+        fns: []const binary.Function,
+        returns: []const bool,
+        fi: usize,
+        probes: []const Probe,
+    ) (error{Undecodable} || std.mem.Allocator.Error)!Cfg {
+        const f = fns[fi];
+        const end = f.addr + f.code.len;
+
+        // Decode the whole function.
+        var addrs: std.ArrayList(u64) = .empty;
+        defer addrs.deinit(gpa);
+        var insns: std.ArrayList(Insn) = .empty;
+        defer insns.deinit(gpa);
+        var off: usize = 0;
+        while (off < f.code.len) {
+            const insn = decodeAt(arch, f.code[off..], f.addr + off);
+            if (insn.kind == .invalid) return error.Undecodable;
+            try addrs.append(gpa, f.addr + off);
+            try insns.append(gpa, insn);
+            off += insn.len;
+        }
+        const n = insns.items.len;
+
+        const noReturnCall = struct {
+            fn check(all: []const binary.Function, ret: []const bool, target: u64) bool {
+                const callee = binary.find(all, target) orelse return false;
+                return all[callee].addr == target and !ret[callee];
+            }
+        }.check;
+
+        // Block leaders.
+        const leader = try gpa.alloc(bool, n);
+        defer gpa.free(leader);
+        @memset(leader, false);
+        leader[0] = true;
+        for (insns.items, 0..) |insn, i| {
+            const ends_block = switch (insn.kind) {
+                .jump, .cond_jump => blk: {
+                    if (insn.target >= f.addr and insn.target < end) {
+                        leader[indexOf(addrs.items, insn.target) orelse return error.Undecodable] = true;
+                    }
+                    break :blk true;
+                },
+                .ret, .indirect_jump, .trap => true,
+                .call => noReturnCall(fns, returns, insn.target),
+                .normal, .invalid => false,
+            };
+            if (ends_block and i + 1 < n) leader[i + 1] = true;
+        }
+        for (probes) |pr| leader[indexOf(addrs.items, pr.addr) orelse return error.Undecodable] = true;
+
+        var self: Cfg = .{};
+        errdefer self.deinit(gpa);
+
+        // Blocks, and the block each instruction belongs to.
+        const block_of = try gpa.alloc(u32, n);
+        defer gpa.free(block_of);
+        for (0..n) |i| {
+            if (leader[i]) {
+                try self.blocks.append(gpa, .{ .start = addrs.items[i], .end = addrs.items[i], .counter_end = addrs.items[i] });
+            }
+            const b = &self.blocks.items[self.blocks.items.len - 1];
+            b.end = addrs.items[i] + insns.items[i].len;
+            block_of[i] = @intCast(self.blocks.items.len - 1);
+        }
+        const nb = self.blocks.items.len;
+        try self.succs.appendNTimes(gpa, .empty, nb);
+        try self.preds.appendNTimes(gpa, .empty, nb);
+        try self.status.appendNTimes(gpa, .unknown, nb);
+
+        // Edges, from each block's last instruction.
+        var has_indirect = false;
+        for (0..n) |i| {
+            if (i + 1 < n and !leader[i + 1]) continue;
+            const b: u32 = block_of[i];
+            const blk = &self.blocks.items[b];
+            const insn = insns.items[i];
+            const next: ?u32 = if (i + 1 < n) block_of[i + 1] else null;
+            switch (insn.kind) {
+                .jump, .cond_jump => {
+                    if (insn.target >= f.addr and insn.target < end) {
+                        try self.edge(gpa, b, block_of[indexOf(addrs.items, insn.target).?]);
+                    } else if (!noReturnCall(fns, returns, insn.target)) {
+                        blk.exits = true; // tail call
+                    }
+                    if (insn.kind == .cond_jump) {
+                        if (next) |nx| try self.edge(gpa, b, nx) else blk.exits = true;
+                    }
+                },
+                .ret => blk.exits = true,
+                .indirect_jump => {
+                    blk.exits = true;
+                    blk.indirect = true;
+                    has_indirect = true;
+                },
+                .trap => blk.dead_end = true,
+                .call => if (noReturnCall(fns, returns, insn.target)) {
+                    blk.dead_end = true;
+                } else if (next) |nx| try self.edge(gpa, b, nx) else {
+                    blk.exits = true;
+                },
+                .normal, .invalid => if (next) |nx| try self.edge(gpa, b, nx) else {
+                    blk.exits = true;
+                },
+            }
+        }
+
+        // Jump tables are not decoded. Any block nothing jumps to could be one
+        // of their targets, so give it every indirect jump as a predecessor.
+        if (has_indirect) {
+            for (1..nb) |t| {
+                if (self.preds.items[t].items.len != 0) continue;
+                self.blocks.items[t].maybe_indirect = true;
+                for (0..nb) |s| {
+                    if (self.blocks.items[s].indirect) try self.edge(gpa, @intCast(s), @intCast(t));
+                }
+            }
+        }
+
+        for (probes) |pr| {
+            const first = indexOf(addrs.items, pr.addr).?;
+            const b = block_of[first];
+            self.status.items[b] = if (pr.executed) .executed else .not_executed;
+            if (first == 0) continue; // a function's entry inherits nothing
+            // Find the counter increment; failing that, assume only a row that
+            // starts exactly at the block's first instruction is inherited.
+            const blk = &self.blocks.items[b];
+            blk.counter_end = blk.start + 1;
+            var i = first;
+            while (i < n and block_of[i] == b) : (i += 1) {
+                const at = addrs.items[i] - f.addr;
+                if (isCounterIncrement(arch, f.code[at..])) {
+                    blk.counter_end = addrs.items[i] + insns.items[i].len;
+                    break;
+                }
+            }
+        }
+        return self;
+    }
+
+    fn edge(self: *Cfg, gpa: std.mem.Allocator, from: u32, to: u32) !void {
+        for (self.succs.items[from].items) |s| if (s == to) return;
+        try self.succs.items[from].append(gpa, to);
+        try self.preds.items[to].append(gpa, from);
+    }
+
+    /// Apply the inference rules until nothing changes.
+    fn solve(self: *Cfg, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+        const nb: u32 = @intCast(self.blocks.items.len);
+        const st = self.status.items;
+        const blocks = self.blocks.items;
+
+        // A dead end that no counter vouches for did not run.
+        for (blocks, st) |b, *s| {
+            if (b.dead_end and s.* == .unknown) s.* = .not_executed;
+        }
+
+        // Dominators, over the graph from the entry block.
+        const fwd_order = try reversePostorder(gpa, nb, &[_]u32{0}, self.succs.items);
+        defer gpa.free(fwd_order);
+        const idom = try dominators(gpa, nb, fwd_order, self.preds.items);
+        defer gpa.free(idom);
+
+        // Post-dominators: the same over the reversed graph, from a virtual
+        // exit node (index nb) that every exiting block leads to. Dead ends
+        // have no edge to it, so paths into a panic do not count.
+        var exit_preds: std.ArrayList(u32) = .empty;
+        defer exit_preds.deinit(gpa);
+        for (blocks, 0..) |b, i| if (b.exits) try exit_preds.append(gpa, @intCast(i));
+        const rev_succs = try gpa.alloc([]const u32, nb + 1);
+        defer gpa.free(rev_succs);
+        const rev_preds = try gpa.alloc([]const u32, nb + 1);
+        defer gpa.free(rev_preds);
+        var exit_succ_lists: std.ArrayList([]u32) = .empty;
+        defer {
+            for (exit_succ_lists.items) |l| gpa.free(l);
+            exit_succ_lists.deinit(gpa);
+        }
+        for (0..nb) |i| {
+            rev_succs[i] = self.preds.items[i].items;
+            if (blocks[i].exits) {
+                // Successors in the original graph, plus the virtual exit.
+                const l = try gpa.alloc(u32, self.succs.items[i].items.len + 1);
+                @memcpy(l[0 .. l.len - 1], self.succs.items[i].items);
+                l[l.len - 1] = nb;
+                try exit_succ_lists.append(gpa, l);
+                rev_preds[i] = l;
+            } else rev_preds[i] = self.succs.items[i].items;
+        }
+        rev_succs[nb] = exit_preds.items;
+        rev_preds[nb] = &.{};
+        const bwd_order = try reversePostorder(gpa, nb + 1, &[_]u32{nb}, rev_succs);
+        defer gpa.free(bwd_order);
+        const ipdom = try dominators(gpa, nb + 1, bwd_order, rev_preds);
+        defer gpa.free(ipdom);
+
+        var changed = true;
+        while (changed) {
+            changed = false;
+            // Never ran: neither did anything it dominates. Parents come first
+            // in reverse postorder, so one pass carries it down the tree.
+            for (fwd_order) |b| {
+                const d = idom[b];
+                if (d == none or d == b) continue;
+                if (st[b] == .unknown and st[d] == .not_executed) {
+                    st[b] = .not_executed;
+                    changed = true;
+                }
+            }
+            // Ran: so did its dominators. Children first, so walk backwards.
+            var k = fwd_order.len;
+            while (k > 0) {
+                k -= 1;
+                const b = fwd_order[k];
+                const d = idom[b];
+                if (d == none or d == b) continue;
+                if (st[b] == .executed and st[d] == .unknown) {
+                    st[d] = .executed;
+                    changed = true;
+                }
+            }
+            // Ran: so did its post-dominators.
+            k = bwd_order.len;
+            while (k > 0) {
+                k -= 1;
+                const b = bwd_order[k];
+                if (b == nb) continue;
+                const d = ipdom[b];
+                if (d == none or d == b or d == nb) continue;
+                if (st[b] == .executed and st[d] == .unknown) {
+                    st[d] = .executed;
+                    changed = true;
+                }
+            }
+            // Local elimination over edges.
+            for (0..nb) |b| {
+                const succs = self.succs.items[b].items;
+                const preds = self.preds.items[b].items;
+                switch (st[b]) {
+                    .executed => {
+                        // All successors but one never ran: that one did.
+                        if (!blocks[b].exits) {
+                            if (onlyLive(st, succs)) |s| if (st[s] == .unknown) {
+                                st[s] = .executed;
+                                changed = true;
+                            };
+                        }
+                        // All predecessors but one never ran: that one did.
+                        if (b != 0 and !blocks[b].maybe_indirect) {
+                            if (onlyLive(st, preds)) |pr| if (st[pr] == .unknown) {
+                                st[pr] = .executed;
+                                changed = true;
+                            };
+                        }
+                    },
+                    .unknown => {
+                        // Every predecessor never ran.
+                        if (b != 0 and !blocks[b].maybe_indirect and preds.len > 0) {
+                            for (preds) |pr| {
+                                if (st[pr] != .not_executed) break;
+                            } else {
+                                st[b] = .not_executed;
+                                changed = true;
+                            }
+                        }
+                    },
+                    .not_executed => {},
+                }
+            }
+        }
+    }
+};
+
+/// The single member of `list` not known to be unexecuted, if exactly one.
+fn onlyLive(st: []const Status, list: []const u32) ?u32 {
+    var found: ?u32 = null;
+    for (list) |x| {
+        if (st[x] == .not_executed) continue;
+        if (found != null) return null;
+        found = x;
+    }
+    return found;
+}
+
+fn indexOf(addrs: []const u64, addr: u64) ?usize {
+    const i = std.sort.lowerBound(u64, addrs, addr, struct {
+        fn order(ctx: u64, item: u64) std.math.Order {
+            return std.math.order(ctx, item);
+        }
+    }.order);
+    return if (i < addrs.len and addrs[i] == addr) i else null;
+}
+
+/// Nodes reachable from `roots`, in reverse postorder.
+fn reversePostorder(gpa: std.mem.Allocator, n: u32, roots: []const u32, succs: anytype) ![]u32 {
+    const seen = try gpa.alloc(bool, n);
+    defer gpa.free(seen);
+    @memset(seen, false);
+    var post: std.ArrayList(u32) = .empty;
+    errdefer post.deinit(gpa);
+    const Frame = struct { node: u32, next: u32 };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(gpa);
+    for (roots) |r| {
+        if (seen[r]) continue;
+        seen[r] = true;
+        try stack.append(gpa, .{ .node = r, .next = 0 });
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            const out = listOf(succs, top.node);
+            if (top.next < out.len) {
+                const s = out[top.next];
+                top.next += 1;
+                if (!seen[s]) {
+                    seen[s] = true;
+                    try stack.append(gpa, .{ .node = s, .next = 0 });
+                }
+            } else {
+                try post.append(gpa, top.node);
+                _ = stack.pop();
+            }
+        }
+    }
+    std.mem.reverse(u32, post.items);
+    return post.toOwnedSlice(gpa);
+}
+
+fn listOf(lists: anytype, i: u32) []const u32 {
+    const T = @TypeOf(lists);
+    if (T == []std.ArrayList(u32) or T == []const std.ArrayList(u32)) return lists[i].items;
+    return lists[i];
+}
+
+/// Immediate dominators (Cooper, Harvey and Kennedy), for nodes in `order`
+/// (reverse postorder from the root, which is `order[0]`). Unreached nodes get
+/// `none`; the root is its own dominator.
+fn dominators(gpa: std.mem.Allocator, n: u32, order: []const u32, preds: anytype) ![]u32 {
+    const idom = try gpa.alloc(u32, n);
+    errdefer gpa.free(idom);
+    @memset(idom, none);
+    const rank = try gpa.alloc(u32, n);
+    defer gpa.free(rank);
+    @memset(rank, none);
+    for (order, 0..) |b, i| rank[b] = @intCast(i);
+    if (order.len == 0) return idom;
+    idom[order[0]] = order[0];
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (order[1..]) |b| {
+            var new: u32 = none;
+            for (listOf(preds, b)) |p| {
+                if (idom[p] == none) continue;
+                new = if (new == none) p else intersect(idom, rank, p, new);
+            }
+            if (new != none and idom[b] != new) {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    return idom;
+}
+
+fn intersect(idom: []const u32, rank: []const u32, a0: u32, b0: u32) u32 {
+    var a = a0;
+    var b = b0;
+    while (a != b) {
+        while (rank[a] > rank[b]) a = idom[a];
+        while (rank[b] > rank[a]) b = idom[b];
+    }
+    return a;
+}
