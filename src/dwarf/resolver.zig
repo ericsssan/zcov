@@ -67,12 +67,18 @@ pub const Analysis = struct {
     /// in. This is a direct lookup of the block's own address, so callers can
     /// attribute exact block counts to files without any line inference.
     blocks: []ResolvedLocation,
+    /// One entry per line left out of `coverable` because the counters could
+    /// not settle whether it ran (an untested switch prong, code after a `try`
+    /// whose error path ran). Reported as a count, so the figures do not hide
+    /// how much they leave out.
+    unsettled: []ResolvedLocation = &.{},
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *Analysis) void {
         freeLocations(self.allocator, self.hits);
         freeLocations(self.allocator, self.coverable);
         freeLocations(self.allocator, self.blocks);
+        freeLocations(self.allocator, self.unsettled);
         self.* = undefined;
     }
 };
@@ -251,12 +257,20 @@ pub fn analyze(
     };
     errdefer freeLocations(allocator, hits);
 
-    coverable = try dropUnsettledRows(allocator, coverable, states, hits);
+    var unsettled: std.ArrayList(ResolvedLocation) = .empty;
+    errdefer {
+        for (unsettled.items) |loc| allocator.free(loc.file);
+        unsettled.deinit(allocator);
+    }
+    coverable = try dropUnsettledRows(allocator, coverable, states, hits, &unsettled);
+    var left_out = try unsettled.toOwnedSlice(allocator);
+    errdefer freeLocations(allocator, left_out);
     // Only now: `coverable` must stay parallel to `coverable_keys` and
     // `states` until the attribution above is done.
     hits = try dropPastEof(allocator, io, hits);
     coverable = try dropPastEof(allocator, io, coverable);
-    return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .allocator = allocator };
+    left_out = try dropPastEof(allocator, io, left_out);
+    return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .allocator = allocator };
 }
 
 // ---------------------------------------------------------------------------
@@ -594,12 +608,15 @@ fn attributeRows(
 /// Coverable rows that carry a verdict. Drops rows that start on a counter
 /// increment, and every row of a line that was not hit but has a row the
 /// control flow could not settle: such a line is neither proven to run nor
-/// proven not to, so reporting it either way would be a guess.
+/// proven not to, so reporting it either way would be a guess. Each line that
+/// disappears entirely is appended to `unsettled`, which takes ownership of
+/// one of its rows.
 fn dropUnsettledRows(
     allocator: std.mem.Allocator,
     coverable: []ResolvedLocation,
     states: []const RowState,
     hits: []const ResolvedLocation,
+    unsettled: *std.ArrayList(ResolvedLocation),
 ) ![]ResolvedLocation {
     var hit_lines: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
     defer hit_lines.deinit(allocator);
@@ -618,18 +635,39 @@ fn dropUnsettledRows(
 
     var kept: std.ArrayList(ResolvedLocation) = .empty;
     errdefer kept.deinit(allocator);
-    var dropped: std.ArrayList([]const u8) = .empty;
+    var dropped: std.ArrayList(ResolvedLocation) = .empty;
     defer dropped.deinit(allocator);
     for (coverable, states) |row, state| {
         if (state == .inherited or unknown.contains(.{ .file = row.file, .line = row.line })) {
-            try dropped.append(allocator, row.file);
+            try dropped.append(allocator, row);
         } else {
             try kept.append(allocator, row);
         }
     }
+
+    // Lines that lost every row. A line that keeps a row elsewhere, or that
+    // was hit, is still reported and so is not counted.
+    var kept_lines: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
+    defer kept_lines.deinit(allocator);
+    for (kept.items) |row| try kept_lines.put(allocator, .{ .file = row.file, .line = row.line }, {});
+    var gone: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
+    defer gone.deinit(allocator);
+    const keep_row = try allocator.alloc(bool, dropped.items.len);
+    defer allocator.free(keep_row);
+    @memset(keep_row, false);
+    for (dropped.items, 0..) |row, i| {
+        const k: LineKey = .{ .file = row.file, .line = row.line };
+        if (row.line == 0 or kept_lines.contains(k) or hit_lines.contains(k)) continue;
+        const gop = try gone.getOrPut(allocator, k);
+        if (!gop.found_existing) keep_row[i] = true;
+    }
+    try unsettled.ensureUnusedCapacity(allocator, gone.count());
     const out = try kept.toOwnedSlice(allocator);
-    // Free only once the lookups are done: the map's keys point at these.
-    for (dropped.items) |f| allocator.free(f);
+
+    // Nothing below can fail, so no row changes owner on an error path.
+    for (dropped.items, keep_row) |row, moved| {
+        if (moved) unsettled.appendAssumeCapacity(row) else allocator.free(row.file);
+    }
     allocator.free(coverable);
     return out;
 }

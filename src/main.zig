@@ -500,6 +500,10 @@ fn processZcovFile(
         if (!filter.accept(loc.file)) continue;
         try builder.recordHit(loc.file, loc.line);
     }
+    for (analysis.unsettled) |loc| {
+        if (!filter.accept(loc.file)) continue;
+        try builder.recordUnsettled(loc.file, loc.line);
+    }
 }
 
 // ---------------------------------------------------------------------------

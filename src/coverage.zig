@@ -48,6 +48,9 @@ pub const Summary = struct {
     /// 256 and do not cover every branch; see the README).
     blocks_found: u32 = 0,
     blocks_hit: u32 = 0,
+    /// Lines left out of `lines_found` because the counters could not settle
+    /// whether they ran (see the README's Limitations).
+    lines_unsettled: u32 = 0,
 
     pub fn blockPercent(s: Summary) f64 {
         if (s.blocks_found == 0) return 100.0;
@@ -92,12 +95,15 @@ pub const Builder = struct {
     /// well as address so that several test binaries, or repeated runs of one,
     /// merge into a union instead of being counted twice.
     block_map: std.StringHashMap(std.AutoHashMap(u64, bool)),
+    /// file_path → lines whose status could not be settled.
+    unsettled_map: std.StringHashMap(std.AutoHashMap(u32, void)),
 
     pub fn init(allocator: std.mem.Allocator) Builder {
         return .{
             .allocator = allocator,
             .file_map = std.StringHashMap(std.AutoHashMap(u32, u32)).init(allocator),
             .block_map = std.StringHashMap(std.AutoHashMap(u64, bool)).init(allocator),
+            .unsettled_map = std.StringHashMap(std.AutoHashMap(u32, void)).init(allocator),
         };
     }
 
@@ -115,6 +121,24 @@ pub const Builder = struct {
             entry.value_ptr.deinit();
         }
         self.block_map.deinit();
+
+        var uit = self.unsettled_map.iterator();
+        while (uit.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit();
+        }
+        self.unsettled_map.deinit();
+    }
+
+    /// Record that whether `line` in `file_path` ran could not be settled. It
+    /// is counted in `Summary.lines_unsettled` unless another run reports it.
+    pub fn recordUnsettled(self: *Builder, file_path: []const u8, line: u32) !void {
+        const gop = try self.unsettled_map.getOrPut(file_path);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try self.allocator.dupe(u8, file_path);
+            gop.value_ptr.* = std.AutoHashMap(u32, void).init(self.allocator);
+        }
+        try gop.value_ptr.put(line, {});
     }
 
     /// Record one instrumented block of `bin_path` at virtual address `vaddr`.
@@ -180,6 +204,16 @@ pub const Builder = struct {
             while (e.next()) |executed| {
                 summary.blocks_found += 1;
                 if (executed.*) summary.blocks_hit += 1;
+            }
+        }
+
+        var uit = self.unsettled_map.iterator();
+        while (uit.next()) |file_entry| {
+            const reported = self.file_map.getPtr(file_entry.key_ptr.*);
+            var lit = file_entry.value_ptr.keyIterator();
+            while (lit.next()) |line| {
+                if (reported) |r| if (r.contains(line.*)) continue;
+                summary.lines_unsettled += 1;
             }
         }
 
@@ -425,4 +459,18 @@ test "Builder block accounting is a union, not a sum" {
 test "Summary blockPercent with no blocks" {
     const s = Summary{ .lines_found = 0, .lines_hit = 0, .functions_found = 0, .functions_hit = 0 };
     try std.testing.expectApproxEqAbs(@as(f64, 100.0), s.blockPercent(), 0.001);
+}
+
+test "Builder counts unsettled lines that no run reported" {
+    var bldr = Builder.init(std.testing.allocator);
+    defer bldr.deinit();
+    try bldr.recordCoverable("a.zig", 1);
+    try bldr.recordUnsettled("a.zig", 1); // another run settled it
+    try bldr.recordUnsettled("a.zig", 2);
+    try bldr.recordUnsettled("a.zig", 2); // the same line twice
+    try bldr.recordUnsettled("b.zig", 7);
+    var cov = try bldr.build();
+    defer cov.deinit();
+    try std.testing.expectEqual(@as(u32, 2), cov.summary.lines_unsettled);
+    try std.testing.expectEqual(@as(u32, 1), cov.summary.lines_found);
 }

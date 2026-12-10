@@ -48,6 +48,8 @@ pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const covera
     try writer.print("    \"lines_found\": {d},\n", .{data.summary.lines_found});
     try writer.print("    \"lines_hit\": {d},\n", .{data.summary.lines_hit});
     try writer.print("    \"line_percent\": {d:.2},\n", .{data.summary.linePercent()});
+    // Lines left out of lines_found: the counters could not settle them.
+    try writer.print("    \"lines_unsettled\": {d},\n", .{data.summary.lines_unsettled});
     try writer.print("    \"functions_found\": {d},\n", .{data.summary.functions_found});
     try writer.print("    \"functions_hit\": {d},\n", .{data.summary.functions_hit});
     // zig-cov does not collect function data yet. With none found, null says
@@ -158,6 +160,7 @@ test "json output is valid and reports summary and per-line hits" {
     try std.testing.expectEqual(@as(i64, 3), summary.get("lines_found").?.integer);
     try std.testing.expectEqual(@as(i64, 2), summary.get("lines_hit").?.integer);
     try std.testing.expectApproxEqAbs(@as(f64, 66.67), summary.get("line_percent").?.float, 0.01);
+    try std.testing.expectEqual(@as(i64, 0), summary.get("lines_unsettled").?.integer);
     // No function data: not measured, not 100%.
     try std.testing.expect(summary.get("function_percent").? == .null);
 
