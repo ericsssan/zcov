@@ -113,6 +113,35 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     return .{ .regions = try regions.toOwnedSlice(gpa) };
 }
 
+/// Walks a function's instructions in address order. Bytes that do not decode
+/// right after an instruction control never falls past (a return, jump or
+/// trap) are data the compiler placed after the code, and end the walk.
+pub const Walker = struct {
+    arch: binary.Arch,
+    f: binary.Function,
+    off: usize = 0,
+    /// Address of the instruction `next` returned last.
+    pc: u64 = 0,
+    falls_through: bool = true,
+
+    pub fn next(w: *Walker) error{Undecodable}!?Insn {
+        if (w.off >= w.f.code.len) return null;
+        const insn = decodeAt(w.arch, w.f.code[w.off..], w.f.addr + w.off);
+        if (insn.kind == .invalid) {
+            if (w.falls_through or w.off == 0) return error.Undecodable;
+            w.off = w.f.code.len;
+            return null;
+        }
+        w.pc = w.f.addr + w.off;
+        w.off += insn.len;
+        w.falls_through = switch (insn.kind) {
+            .jump, .ret, .indirect_jump, .trap => false,
+            else => true,
+        };
+        return insn;
+    }
+};
+
 fn isCounterIncrement(arch: binary.Arch, code: []const u8) bool {
     return switch (arch) {
         .aarch64 => code.len >= 4 and aarch64.isByteAtomicAdd(std.mem.readInt(u32, code[0..4], .little)),
@@ -143,14 +172,12 @@ fn findReturningFunctions(gpa: std.mem.Allocator, image: binary.Image) std.mem.A
 
     for (fns, 0..) |f, fi| {
         returns[fi] = false;
-        var off: usize = 0;
-        while (off < f.code.len) {
-            const pc = f.addr + off;
-            const insn = decodeAt(image.arch, f.code[off..], pc);
-            if (insn.kind == .invalid) {
+        var walker: Walker = .{ .arch = image.arch, .f = f };
+        while (true) {
+            const insn = (walker.next() catch {
                 returns[fi] = true;
                 break;
-            }
+            }) orelse break;
             switch (insn.kind) {
                 .ret, .indirect_jump => returns[fi] = true,
                 .jump, .cond_jump => if (insn.target -% f.addr >= f.code.len) {
@@ -163,7 +190,6 @@ fn findReturningFunctions(gpa: std.mem.Allocator, image: binary.Image) std.mem.A
                 else => {},
             }
             if (returns[fi]) break;
-            off += insn.len;
         }
     }
 
@@ -227,15 +253,13 @@ const Cfg = struct {
         defer addrs.deinit(gpa);
         var insns: std.ArrayList(Insn) = .empty;
         defer insns.deinit(gpa);
-        var off: usize = 0;
-        while (off < f.code.len) {
-            const insn = decodeAt(arch, f.code[off..], f.addr + off);
-            if (insn.kind == .invalid) return error.Undecodable;
-            try addrs.append(gpa, f.addr + off);
+        var walker: Walker = .{ .arch = arch, .f = f };
+        while (try walker.next()) |insn| {
+            try addrs.append(gpa, walker.pc);
             try insns.append(gpa, insn);
-            off += insn.len;
         }
         const n = insns.items.len;
+        if (n == 0) return error.Undecodable;
 
         const noReturnCall = struct {
             fn check(all: []const binary.Function, ret: []const bool, target: u64) bool {
@@ -785,4 +809,33 @@ test "rows before the counter increment are flagged as inherited" {
     try testing.expectEqual(@as(u64, 0x14), arm.counter_end);
     const entry = result.regions[result.regionAt(0x00).?];
     try testing.expectEqual(entry.start, entry.counter_end); // an entry inherits nothing
+}
+
+test "decodes every function of the running test binary" {
+    const builtin = @import("builtin");
+    if (builtin.object_format != .elf and builtin.object_format != .macho) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const path = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 30));
+    defer gpa.free(bytes);
+
+    var image = (try binary.load(gpa, bytes)) orelse return error.TestUnexpectedResult;
+    defer image.deinit(gpa);
+    try testing.expectEqual(builtin.cpu.arch == .x86_64, image.arch == .x86_64);
+    try testing.expect(image.functions.len > 100);
+
+    // Built by LLVM (see build.zig), like every instrumented binary: all of
+    // its code must decode.
+    var bad: usize = 0;
+    for (image.functions) |f| {
+        var walker: Walker = .{ .arch = image.arch, .f = f };
+        while (walker.next() catch blk: {
+            if (bad < 5) std.debug.print("cannot decode {x} at {x}\n", .{ f.addr, f.addr + walker.off });
+            bad += 1;
+            break :blk null;
+        }) |_| {}
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
 }

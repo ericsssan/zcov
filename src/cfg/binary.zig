@@ -226,45 +226,6 @@ pub fn find(functions: []const Function, addr: u64) ?usize {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
-const builtin = @import("builtin");
-
-test "finds the functions of the running test binary, and decodes them" {
-    if (builtin.object_format != .elf and builtin.object_format != .macho) return error.SkipZigTest;
-    const io = testing.io;
-    const gpa = testing.allocator;
-    const path = try std.process.executablePathAlloc(io, gpa);
-    defer gpa.free(path);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 30));
-    defer gpa.free(bytes);
-
-    var image = (try load(gpa, bytes)) orelse return error.TestUnexpectedResult;
-    defer image.deinit(gpa);
-    try testing.expectEqual(builtin.cpu.arch == .x86_64, image.arch == .x86_64);
-    try testing.expect(image.functions.len > 100);
-
-    // Every byte of real code should decode. Allow a little slack for
-    // hand-written assembly or data the linker placed between functions.
-    const insn_mod = @import("insn.zig");
-    var bad: usize = 0;
-    for (image.functions) |f| {
-        var off: usize = 0;
-        while (off < f.code.len) {
-            const insn: insn_mod.Insn = switch (image.arch) {
-                .aarch64 => if (f.code.len - off < 4) .invalid else @import("aarch64.zig").decode(std.mem.readInt(u32, f.code[off..][0..4], .little), f.addr + off),
-                .x86_64 => @import("x86_64.zig").decode(f.code[off..], f.addr + off),
-            };
-            if (insn.kind == .invalid) {
-                bad += 1;
-                break;
-            }
-            off += insn.len;
-        }
-    }
-    testing.expect(bad * 100 <= image.functions.len) catch |e| {
-        std.debug.print("{d} of {d} functions did not decode\n", .{ bad, image.functions.len });
-        return e;
-    };
-}
 
 test "rejects what it does not understand" {
     try testing.expectEqual(@as(?Image, null), try load(testing.allocator, "not a binary at all, just text that is long enough to read a header from"));
