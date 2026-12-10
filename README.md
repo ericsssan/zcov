@@ -193,6 +193,7 @@ miss; lines with no generated code are absent.
   "tool": "zig-cov",
   "summary": {
     "lines_found": 819, "lines_hit": 301, "line_percent": 36.75,
+    "lines_unsettled": 12,
     "functions_found": 0, "functions_hit": 0, "function_percent": null,
     "blocks_found": 512, "blocks_hit": 190, "block_percent": 37.11
   },
@@ -209,7 +210,9 @@ miss; lines with no generated code are absent.
 
 `version` is the schema version, bumped on any incompatible change.
 zig-cov does not measure function coverage yet: `function_percent` is `null`
-and the `functions` arrays are empty.
+and the `functions` arrays are empty. `lines_unsettled` counts lines left out
+of `lines_found` because the counters could not settle whether they ran (see
+Limitations).
 
 ## Cobertura XML
 
@@ -334,6 +337,8 @@ zig build bench
 
   - Switch prongs. Zig gives them no counters, so with several prongs nothing says which ran.
   - Code after a `try` whose error path ran: the counters show the error path was taken, not whether the success path also was on some other call.
+
+  Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output, so a high percentage cannot hide a large unsettled part.
 
   Known errors that remain:
 

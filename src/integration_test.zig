@@ -438,6 +438,14 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
         defer a.deinit();
         for (a.coverable) |loc| if (loc.line != 0) try cov.recordCoverable(loc.file, loc.line);
         for (a.hits) |loc| if (loc.line != 0) try cov.recordHit(loc.file, loc.line);
+        for (a.unsettled) |loc| try cov.recordUnsettled(loc.file, loc.line);
+    }
+    {
+        // tryErr's lines after the failing `try` cannot be settled: they are
+        // left out, and counted as such rather than silently dropped.
+        var probe = try cov.build();
+        defer probe.deinit();
+        check(probe.summary.lines_unsettled > 0, "test/accuracy: no line was counted as not settled");
     }
 
     var judged: usize = 0;
