@@ -222,6 +222,7 @@ pub fn analyze(
     defer allocator.free(row_regions);
     const states = try attributeRows(allocator, exec_keys.items, block_keys.items, coverable_keys.items, flow_input, row_regions);
     defer allocator.free(states);
+    if (flow_input) |fl| try settleChoices(allocator, fl.result, coverable, states, row_regions);
 
     // The first line each counter block really executes, which tells which
     // conditional body the counter is the entry of.
@@ -458,6 +459,62 @@ fn findBodyEntries(
 }
 
 const FlowInput = struct { result: flow.Result, spans: []const Span };
+
+/// Marks as hit the lines that certainly ran although no single block of
+/// theirs did: for each set of regions at least one of which ran (see
+/// `flow.Choice`), a line with a row in every region of the set.
+fn settleChoices(
+    allocator: std.mem.Allocator,
+    result: flow.Result,
+    coverable: []const ResolvedLocation,
+    states: []RowState,
+    row_regions: []const u32,
+) !void {
+    if (result.choices.len == 0) return;
+
+    // Row indices grouped by region (a counting sort): the rows of region `r`
+    // are `order[first[r]..first[r + 1]]`.
+    const first = try allocator.alloc(u32, result.regions.len + 1);
+    defer allocator.free(first);
+    @memset(first, 0);
+    for (row_regions) |r| if (r != no_region) {
+        first[r + 1] += 1;
+    };
+    for (1..first.len) |i| first[i] += first[i - 1];
+    const order = try allocator.alloc(u32, first[first.len - 1]);
+    defer allocator.free(order);
+    const cursor = try allocator.dupe(u32, first[0 .. first.len - 1]);
+    defer allocator.free(cursor);
+    for (row_regions, 0..) |r, i| if (r != no_region) {
+        order[cursor[r]] = @intCast(i);
+        cursor[r] += 1;
+    };
+
+    for (0..result.choices.len) |c| {
+        const members = result.choiceRegions(c);
+        const lead = members[0];
+        for (order[first[lead]..first[lead + 1]]) |row| {
+            if (states[row] != .unknown) continue;
+            const key: LineKey = .{ .file = coverable[row].file, .line = coverable[row].line };
+            const in_all = for (members[1..]) |m| {
+                if (!regionHasLine(order[first[m]..first[m + 1]], coverable, states, key)) break false;
+            } else true;
+            if (!in_all) continue;
+            for (members) |m| for (order[first[m]..first[m + 1]]) |other| {
+                if (states[other] == .unknown and LineKey.Context.eql(.{}, key, .{ .file = coverable[other].file, .line = coverable[other].line }))
+                    states[other] = .hit;
+            };
+        }
+    }
+}
+
+fn regionHasLine(rows: []const u32, coverable: []const ResolvedLocation, states: []const RowState, key: LineKey) bool {
+    for (rows) |row| {
+        if (states[row] != .unknown and states[row] != .hit) continue;
+        if (LineKey.Context.eql(.{}, key, .{ .file = coverable[row].file, .line = coverable[row].line })) return true;
+    }
+    return false;
+}
 
 /// Decide, for every line-table row, whether its code ran.
 ///

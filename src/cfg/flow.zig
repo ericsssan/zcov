@@ -19,6 +19,13 @@
 //! (a panic) is presumed not to have run: had it run, the process would have
 //! died before writing its counters. Whatever the rules cannot settle stays
 //! `unknown`, and the caller reports those lines as neither hit nor missed.
+//!
+//! One more fact survives that a per-block status cannot hold: when a block
+//! ran and did not leave the function, at least one of its successors ran.
+//! Optimised builds copy a function's first statements into both arms of the
+//! fuzzer's stack-depth check, so neither copy is settled on its own, yet a
+//! line present in every arm certainly ran. `Result.choices` records those
+//! sets for the caller, which works in lines.
 
 const std = @import("std");
 const Insn = @import("insn.zig").Insn;
@@ -50,13 +57,28 @@ pub const Region = struct {
     counter_end: u64,
 };
 
+/// A set of regions, all `unknown`, at least one of which ran: the live
+/// successors of a block that ran. Indexes `Result.choice_regions`.
+pub const Choice = struct { first: u32, len: u32 };
+
 pub const Result = struct {
     /// Sorted by address. Only functions that were analysed have regions.
     regions: []Region,
+    choices: []Choice = &.{},
+    /// Region indices, grouped by `choices`.
+    choice_regions: []u32 = &.{},
 
     pub fn deinit(self: *Result, gpa: std.mem.Allocator) void {
         gpa.free(self.regions);
+        gpa.free(self.choices);
+        gpa.free(self.choice_regions);
         self.* = undefined;
+    }
+
+    /// The regions of choice `i`.
+    pub fn choiceRegions(self: Result, i: usize) []const u32 {
+        const c = self.choices[i];
+        return self.choice_regions[c.first..][0..c.len];
     }
 
     /// What is known about the instruction at `addr`, or null when `addr` is
@@ -87,6 +109,10 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
 
     var regions: std.ArrayList(Region) = .empty;
     errdefer regions.deinit(gpa);
+    var choices: std.ArrayList(Choice) = .empty;
+    errdefer choices.deinit(gpa);
+    var choice_regions: std.ArrayList(u32) = .empty;
+    errdefer choice_regions.deinit(gpa);
 
     // Graph scratch space, reused from one function to the next.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -105,12 +131,22 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
             error.Undecodable => continue,
         };
         try cfg.solve(arena);
+        const base: u32 = @intCast(regions.items.len);
         for (cfg.blocks.items, cfg.status.items) |b, s| {
             try regions.append(gpa, .{ .start = b.start, .end = b.end, .status = s, .counter_end = b.counter_end });
         }
+        try cfg.collectChoices(gpa, base, &choices, &choice_regions);
         p = q;
     }
-    return .{ .regions = try regions.toOwnedSlice(gpa) };
+    const owned_regions = try regions.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_regions);
+    const owned_choices = try choices.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_choices);
+    return .{
+        .regions = owned_regions,
+        .choices = owned_choices,
+        .choice_regions = try choice_regions.toOwnedSlice(gpa),
+    };
 }
 
 /// Walks a function's instructions in address order. Bytes that do not decode
@@ -385,6 +421,32 @@ const Cfg = struct {
     }
 
     /// Apply the inference rules until nothing changes.
+    /// Records, for each block that ran and stays in the function, the set of
+    /// its successors when two or more could have run and none is settled.
+    /// Blocks ending in an indirect jump are skipped: their successor lists are
+    /// a guess, so "one of them ran" would not follow.
+    fn collectChoices(
+        self: *const Cfg,
+        gpa: std.mem.Allocator,
+        base: u32,
+        choices: *std.ArrayList(Choice),
+        members: *std.ArrayList(u32),
+    ) std.mem.Allocator.Error!void {
+        const st = self.status.items;
+        outer: for (self.blocks.items, st, self.succs.items) |b, s, succs| {
+            if (s != .executed or b.exits or b.indirect or b.dead_end) continue;
+            var live: u32 = 0;
+            for (succs.items) |t| switch (st[t]) {
+                .not_executed => {},
+                .unknown => live += 1,
+                .executed => continue :outer, // already settled
+            };
+            if (live < 2) continue;
+            try choices.append(gpa, .{ .first = @intCast(members.items.len), .len = live });
+            for (succs.items) |t| if (st[t] == .unknown) try members.append(gpa, base + t);
+        }
+    }
+
     fn solve(self: *Cfg, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
         const nb: u32 = @intCast(self.blocks.items.len);
         const st = self.status.items;
@@ -759,6 +821,46 @@ test "arms without counters stay unknown" {
     try testing.expectEqual(@as(?Status, .unknown), got[0]);
     try testing.expectEqual(@as(?Status, .unknown), got[1]);
     try testing.expectEqual(@as(?Status, .executed), got[2]);
+}
+
+test "the unsettled successors of a block that ran are recorded as a choice" {
+    // The stack-depth check of an optimised build: both arms copy the same
+    // statements, then meet.
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.cbz(0x04, 0x10), // 0x04
+        a64.nop, //            0x08 arm A
+        a64.b(0x0c, 0x18), //  0x0c
+        a64.nop, //            0x10 arm B
+        a64.nop, //            0x14
+        a64.ret, //            0x18 merge
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{.{ .addr = 0x0, .executed = true }};
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), result.choices.len);
+    const members = result.choiceRegions(0);
+    try testing.expectEqual(@as(usize, 2), members.len);
+    var starts: [2]u64 = .{ result.regions[members[0]].start, result.regions[members[1]].start };
+    std.mem.sort(u64, &starts, {}, std.sort.asc(u64));
+    try testing.expectEqualSlices(u64, &.{ 0x08, 0x10 }, &starts);
+}
+
+test "a settled successor makes no choice" {
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.cbz(0x04, 0x10), // 0x04
+        a64.nop, //            0x08 arm A (counter: ran)
+        a64.b(0x0c, 0x14), //  0x0c
+        a64.nop, //            0x10 arm B
+        a64.ret, //            0x14 merge
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x08, .executed = true } };
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), result.choices.len);
 }
 
 test "a function with no counter is not analysed" {
