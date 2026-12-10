@@ -326,15 +326,61 @@ pub fn main(init: std.process.Init) !void {
         check(halve == 0, "zero-setup: halve() is never called and must be a miss");
         check(answer > 0, "zero-setup: answer() was tested and must be hit");
 
-        var dir = try std.Io.Dir.cwd().openDir(io, build_options.zero_setup_dir, .{ .iterate = true });
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            if (std.mem.startsWith(u8, entry.name, ".zig-cov-build-")) fail("zero-setup: the wrapper build script was left in the project");
-        }
+        check(!try wrapperPresent(io, build_options.zero_setup_dir), "zero-setup: the wrapper build script was left in the project");
     }
     step += 1;
     std.debug.print("PASS [{d}] a project with no build.zig setup is measured, both test binaries included\n", .{step});
+
+    // Step 16: a project directory zig-cov cannot write to gets no wrapper, and
+    // its own build.zig is run as before. A copy of the sample (which has the
+    // manual setup) is made read-only and must still be measured.
+    readonly: {
+        const ro_dir = try std.fs.path.join(gpa, &.{ zcov_dir, "readonly" });
+        defer gpa.free(ro_dir);
+        try copyProject(gpa, io, build_options.sample_dir, ro_dir, &.{ "build.zig", "src/math.zig", "src/root.zig" });
+        const cwd = std.Io.Dir.cwd();
+        var dir = try cwd.openDir(io, ro_dir, .{});
+        defer dir.close(io);
+        try dir.setPermissions(io, .fromMode(0o555));
+        // Writable again afterwards, so the scratch directory can be deleted.
+        defer dir.setPermissions(io, .fromMode(0o755)) catch {};
+
+        // Root ignores directory permissions; then there is nothing to test.
+        if (dir.createFile(io, "probe", .{})) |f| {
+            f.close(io);
+            dir.deleteFile(io, "probe") catch {};
+            std.debug.print("SKIP [{d}] read-only fallback: directory permissions are not enforced (running as root?)\n", .{step + 1});
+            break :readonly;
+        } else |_| {}
+
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "readonly.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, ro_dir, lcov_path);
+        check(code == 0, "zig-cov test on a read-only project with the manual setup exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const add = report.hits("src/math.zig", LINE_ADD) orelse fail("read-only: math.zig add() missing from the report");
+        check(add > 0, "read-only: add() was tested and must be hit");
+        step += 1;
+        std.debug.print("PASS [{d}] a read-only project with the manual setup falls back to its own build.zig\n", .{step});
+    }
+
+    // Step 17: Ctrl-C while the build runs must not leave the wrapper behind,
+    // and zig-cov must still die of SIGINT. The signal goes to the whole
+    // process group, as a terminal sends it.
+    {
+        const term = try interruptCli(gpa, io, init.environ_map, cli, build_options.zero_setup_dir, zcov_dir);
+        switch (term) {
+            .signal => |sig| check(sig == .INT, "an interrupted zig-cov must die of SIGINT"),
+            else => {
+                std.debug.print("interrupted zig-cov ended with {any}\n", .{term});
+                fail("an interrupted zig-cov must die of SIGINT");
+            },
+        }
+        check(!try wrapperPresent(io, build_options.zero_setup_dir), "Ctrl-C left the wrapper build script in the project");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] Ctrl-C removes the wrapper build script and still ends zig-cov with SIGINT\n", .{step});
 
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
@@ -371,16 +417,8 @@ fn runCli(
     const output_arg = try std.fmt.allocPrint(gpa, "--output={s}", .{lcov_path});
     defer gpa.free(output_arg);
 
-    // zig-cov finds zig on PATH; put the one running this build first.
-    var env = std.process.Environ.Map.init(gpa);
+    var env = try cliEnv(gpa, parent_env);
     defer env.deinit();
-    var it = parent_env.iterator();
-    while (it.next()) |entry| try env.put(entry.key_ptr.*, entry.value_ptr.*);
-    const zig_dir = std.fs.path.dirname(build_options.zig_exe) orelse ".";
-    const old_path = parent_env.get("PATH") orelse "";
-    const new_path = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ zig_dir, old_path });
-    defer gpa.free(new_path);
-    try env.put("PATH", new_path);
 
     std.debug.print("running: {s} test --format=lcov {s} {s}\n", .{ cli, project_arg, output_arg });
     const result = try std.process.run(gpa, io, .{
@@ -394,6 +432,89 @@ fn runCli(
         .exited => |code| code,
         else => fail("zig-cov terminated abnormally"),
     };
+}
+
+/// The parent environment with the zig running this build first on PATH, since
+/// zig-cov finds zig on PATH.
+fn cliEnv(gpa: std.mem.Allocator, parent_env: *std.process.Environ.Map) !std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(gpa);
+    errdefer env.deinit();
+    var it = parent_env.iterator();
+    while (it.next()) |entry| try env.put(entry.key_ptr.*, entry.value_ptr.*);
+    const zig_dir = std.fs.path.dirname(build_options.zig_exe) orelse ".";
+    const old_path = parent_env.get("PATH") orelse "";
+    const new_path = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ zig_dir, old_path });
+    defer gpa.free(new_path);
+    try env.put("PATH", new_path);
+    return env;
+}
+
+/// Start `zig-cov test` on `project_dir` in a process group of its own, wait
+/// until its wrapper build script exists and the build is under way, then send
+/// SIGINT to the group. Returns how zig-cov ended.
+fn interruptCli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    project_dir: []const u8,
+    scratch: []const u8,
+) !std.process.Child.Term {
+    var env = try cliEnv(gpa, parent_env);
+    defer env.deinit();
+    // zig-cov's own temp dir would outlive the interrupted run; keep it under
+    // the scratch directory, which is removed at the end.
+    try env.put("TMPDIR", scratch);
+    const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project_dir});
+    defer gpa.free(project_arg);
+
+    std.debug.print("running and interrupting: {s} test {s}\n", .{ cli, project_arg });
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ cli, "test", project_arg },
+        .environ_map = &env,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const pid = child.id.?;
+
+    // Up to a minute for the wrapper to appear.
+    var waited: usize = 0;
+    while (!try wrapperPresent(io, project_dir)) : (waited += 1) {
+        if (waited == 1200) {
+            child.kill(io);
+            fail("zig-cov never wrote its wrapper build script");
+        }
+        try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(50) }, io);
+    }
+    // Let `zig build` start before interrupting.
+    try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(500) }, io);
+    try std.posix.kill(-pid, .INT);
+    return child.wait(io);
+}
+
+/// Whether a `.zig-cov-build-*` file is in `dir_path`.
+fn wrapperPresent(io: std.Io, dir_path: []const u8) !bool {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, ".zig-cov-build-")) return true;
+    }
+    return false;
+}
+
+/// Copy `files` (paths relative to `src`) from `src` into a new directory `dest`.
+fn copyProject(gpa: std.mem.Allocator, io: std.Io, src: []const u8, dest: []const u8, files: []const []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    for (files) |f| {
+        const from = try std.fs.path.join(gpa, &.{ src, f });
+        defer gpa.free(from);
+        const to = try std.fs.path.join(gpa, &.{ dest, f });
+        defer gpa.free(to);
+        try cwd.createDirPath(io, std.fs.path.dirname(to).?);
+        try cwd.copyFile(from, cwd, to, io, .{});
+    }
 }
 
 /// The parts of an LCOV tracefile the checks above need.
