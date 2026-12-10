@@ -308,6 +308,34 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked ({s})\n", .{ step, marked, mode });
     }
 
+    // Step 15: a project with nothing added to its build.zig is measured by
+    // `zig-cov test` alone. It has two test binaries; both must be instrumented,
+    // and the wrapper build script zig-cov writes into the project must be gone
+    // afterwards.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "zero-setup.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.zero_setup_dir, lcov_path);
+        check(code == 0, "zig-cov test on the zero-setup project exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const double = report.hits("src/lib.zig", 2) orelse fail("zero-setup: lib.zig:2 (double) missing from the report");
+        const halve = report.hits("src/lib.zig", 6) orelse fail("zero-setup: lib.zig:6 (halve) missing from the report");
+        const answer = report.hits("src/app.zig", 2) orelse fail("zero-setup: app.zig:2 (answer) missing; second test binary not measured?");
+        check(double > 0, "zero-setup: double() was tested and must be hit");
+        check(halve == 0, "zero-setup: halve() is never called and must be a miss");
+        check(answer > 0, "zero-setup: answer() was tested and must be hit");
+
+        var dir = try std.Io.Dir.cwd().openDir(io, build_options.zero_setup_dir, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (std.mem.startsWith(u8, entry.name, ".zig-cov-build-")) fail("zero-setup: the wrapper build script was left in the project");
+        }
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a project with no build.zig setup is measured, both test binaries included\n", .{step});
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
 
