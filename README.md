@@ -72,7 +72,8 @@ Copy both to a directory on your `$PATH` (they must stay in the same directory).
 
 ## Setup
 
-None. Run `zig-cov test` in a project with a `build.zig` and a `test` step.
+None: nothing needs to be added to your `build.zig`. Run `zig-cov test` in a
+project that has a `build.zig` with a `test` step.
 
 `zig build` has no flag that reaches into a project's test compiles, so
 `zig-cov test` runs your build through a small wrapper build script instead:
@@ -86,8 +87,10 @@ None. Run `zig-cov test` in a project with a `build.zig` and a `test` step.
    below).
 3. It deletes the wrapper when the build ends, pass or fail.
 
-Your `build.zig` and the rest of the project are not modified. Arguments after
-`--` still go to `zig build`.
+Your `build.zig` and the rest of the project are not modified, but the project
+directory has to be writable. If zig-cov is killed before it can clean up, a
+`.zig-cov-build-*.zig` file can be left behind; it is safe to delete. Arguments
+after `--` still go to `zig build`.
 
 The wrapper applies these settings to each test compile step:
 
@@ -105,7 +108,7 @@ unit_tests.root_module.addObjectFile(.{ .cwd_relative = "<path to zig-cov-rt.o>"
 >
 > `zig-cov-rt.o` is a relocatable object, so the sancov symbols are force-included (a static archive gets dropped by `lld`).
 
-### Choosing what gets instrumented
+### Optional: choosing what gets instrumented
 
 Every step with `kind == .test` that any top-level step depends on is
 instrumented, including tests from dependencies that your steps pull in. If
@@ -126,8 +129,8 @@ if (coverage) {
 }
 ```
 
-This is the setup earlier versions of zig-cov required, so projects that have
-it keep working unchanged. zig-cov's own `build.zig` uses it, to keep the test
+This snippet is optional. Earlier versions of zig-cov required it, so projects
+that have it keep working unchanged. zig-cov's own `build.zig` uses it, to keep the test
 binary whose root module is the runtime itself uninstrumented.
 
 ## Usage
@@ -362,7 +365,7 @@ zig build bench
 
 ## Limitations
 
-- **Requires the LLVM backend.** `sanitize_coverage_trace_pc_guard` is only emitted by the LLVM backend. Zig increasingly defaults to the self-hosted backend (already the case for Debug on x86_64), which silently produces no instrumentation, so the setup snippet forces it with `use_llvm = true`. This also means `Debug` or `ReleaseSafe` only — `ReleaseFast`/`ReleaseSmall` are not supported. Coverage is inherently a debug-time activity, so this is not expected to be a practical constraint. Tracked upstream: [#23242](https://github.com/ziglang/zig/issues/23242).
+- **Requires the LLVM backend.** Coverage instrumentation is only emitted by the LLVM backend. Zig increasingly defaults to the self-hosted backend (already the case for Debug on x86_64), which silently produces no instrumentation, so zig-cov forces LLVM with `use_llvm = true` on every test step it instruments (and the optional snippet does the same). This also means `Debug` or `ReleaseSafe` only — `ReleaseFast`/`ReleaseSmall` are not supported. Coverage is inherently a debug-time activity, so this is not expected to be a practical constraint. Tracked upstream: [#23242](https://github.com/ziglang/zig/issues/23242).
 - **Line-level accuracy.** The fast mode reports line coverage, not branch/expression coverage. A line is marked hit if any control-flow edge on that line executed.
 - **Line coverage is inferred.** Coverage points are chosen by the Zig compiler, and it places them where *fuzzing* benefits rather than at every branch — `Sema.zig` marks error-handling branches as points of interest and explicitly declines others ("code coverage is not valuable on either branch", "not wanted for panic branches"). Most code therefore has no counter of its own, and whether it ran has to be worked out.
 

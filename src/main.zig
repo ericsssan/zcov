@@ -268,7 +268,12 @@ fn cmdTest(
                 std.debug.print("zig-cov: zig build test failed (exit code {d}) and left no coverage data\n", .{test_code});
                 break :code test_code;
             }
-            std.debug.print("zig-cov: no .zcov files found — did you add the build.zig integration?\n", .{});
+            std.debug.print(
+                "zig-cov: no .zcov files found. `zig build test` ran no instrumented test binary:\n" ++
+                    "         check that the `test` step runs your tests, and if build.zig declares\n" ++
+                    "         the coverage-rt option, that it instruments them (README, Setup).\n",
+                .{},
+            );
             break :code 1;
         }
 
