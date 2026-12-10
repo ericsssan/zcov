@@ -72,28 +72,63 @@ Copy both to a directory on your `$PATH` (they must stay in the same directory).
 
 ## Setup
 
-Add to your `build.zig`:
+None. Run `zig-cov test` in a project with a `build.zig` and a `test` step.
+
+`zig build` has no flag that reaches into a project's test compiles, so
+`zig-cov test` runs your build through a small wrapper build script instead:
+
+1. It writes `.zig-cov-build-<random>.zig` next to your `build.zig` (it has to
+   sit there: `zig build` treats the build file's directory as the build root,
+   and the wrapper imports your `build.zig`).
+2. It runs `zig build --build-file .zig-cov-build-<random>.zig test`. The
+   wrapper calls your `build` function unchanged, then walks every step your
+   build declared and instruments each test compile step it reaches (see
+   below).
+3. It deletes the wrapper when the build ends, pass or fail.
+
+Your `build.zig` and the rest of the project are not modified. Arguments after
+`--` still go to `zig build`.
+
+The wrapper applies these settings to each test compile step:
 
 ```zig
-const coverage = b.option(bool, "coverage", "Enable zig-cov") orelse false;
-const rt_path  = b.option([]const u8, "coverage-rt", "zig-cov-rt path") orelse null;
-
-if (coverage) {
-    unit_tests.use_llvm = true;                  // required (see note below)
-    unit_tests.root_module.fuzz = true;          // emits counters + PC table
-    unit_tests.root_module.link_libc = true;     // required (see note below)
-    if (rt_path) |p| unit_tests.root_module.addObjectFile(.{ .cwd_relative = p });
-}
+unit_tests.use_llvm = true;                  // required (see note below)
+unit_tests.root_module.fuzz = true;          // emits counters + PC table
+unit_tests.root_module.link_libc = true;     // required (see note below)
+unit_tests.root_module.addObjectFile(.{ .cwd_relative = "<path to zig-cov-rt.o>" });
 ```
-
-That's the only change needed. zig-cov passes the flags automatically when you use `zig-cov test`.
 
 > **Why these three?**
 > - `fuzz`: this is the switch that makes LLVM emit inline 8-bit counters and the table of block addresses they belong to (`__sancov_cntrs` / `__sancov_pcs1`), which is what the zig-cov runtime reads. It is the only coverage instrumentation Zig's build system exposes. Note it also makes the test binary require the build runner — `zig build test` is fine, but the binary can no longer be executed standalone.
 > - `use_llvm`: instrumentation is only emitted by the LLVM backend. The self-hosted backends emit **none**, silently, so forcing LLVM is required.
 > - `link_libc`: the runtime writes the `.zcov` from a libc `atexit` handler (and uses `fopen`). Without libc, `std.process.exit` exits via a raw syscall on Linux and the handler never runs.
 >
-> `rt_path` points at `zig-cov-rt.o` — a relocatable object, so the sancov symbols are force-included (a static archive gets dropped by `lld`).
+> `zig-cov-rt.o` is a relocatable object, so the sancov symbols are force-included (a static archive gets dropped by `lld`).
+
+### Choosing what gets instrumented
+
+Every step with `kind == .test` that any top-level step depends on is
+instrumented, including tests from dependencies that your steps pull in. If
+you want to choose for yourself (for instance to leave one test binary
+uninstrumented), declare the two options zig-cov passes and instrument the
+steps you want. When your `build.zig` declares `coverage-rt`, the wrapper leaves
+every step as your build function set it up:
+
+```zig
+const coverage = b.option(bool, "coverage", "Enable zig-cov") orelse false;
+const rt_path  = b.option([]const u8, "coverage-rt", "zig-cov-rt path") orelse null;
+
+if (coverage) {
+    unit_tests.use_llvm = true;
+    unit_tests.root_module.fuzz = true;
+    unit_tests.root_module.link_libc = true;
+    if (rt_path) |p| unit_tests.root_module.addObjectFile(.{ .cwd_relative = p });
+}
+```
+
+This is the setup earlier versions of zig-cov required, so projects that have
+it keep working unchanged. zig-cov's own `build.zig` uses it, to keep the test
+binary whose root module is the runtime itself uninstrumented.
 
 ## Usage
 

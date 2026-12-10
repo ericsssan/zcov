@@ -95,13 +95,10 @@ fn printUsage() void {
         \\By default only files under --project are reported (the Zig std library
         \\and out-of-tree files are hidden). Pass --include=<substr> to override.
         \\
-        \\Setup (add to your build.zig):
-        \\  const coverage = b.option(bool, "coverage", "Enable zig-cov") orelse false;
-        \\  const rt_path  = b.option([]const u8, "coverage-rt", "zig-cov-rt path") orelse null;
-        \\  if (coverage) {
-        \\      unit_tests.sanitize_coverage_trace_pc_guard = true;
-        \\      if (rt_path) |p| unit_tests.root_module.addObjectFile(.{ .cwd_relative = p });
-        \\  }
+        \\Setup: none. `zig-cov test` runs your build.zig through a wrapper that
+        \\instruments every test compile step reachable from your build steps.
+        \\A build.zig that declares the `coverage-rt` option keeps its own setup
+        \\(see the README).
         \\
     ;
     std.debug.print("{s}", .{text});
