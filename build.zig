@@ -102,6 +102,11 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
+        // One test decodes this binary's own code, and instrumented binaries
+        // always come from LLVM. Zig's own x86-64 backend, the Debug default
+        // there, places jump tables inside functions, which no linear decoder
+        // can tell from code.
+        .use_llvm = true,
     });
     if (coverage) instrument(cfg_tests, coverage_rt);
     test_step.dependOn(&b.addRunArtifact(cfg_tests).step);
