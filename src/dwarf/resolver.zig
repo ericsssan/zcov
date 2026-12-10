@@ -578,12 +578,23 @@ pub fn joinSourcePath(
     file: []const u8,
 ) error{OutOfMemory}![]u8 {
     const isAbs = std.fs.path.isAbsolute;
-    if (isAbs(file)) return allocator.dupe(u8, file);
-    if (dir.len > 0 and isAbs(dir)) return std.fs.path.join(allocator, &.{ dir, file });
-    if (comp_dir.len > 0 and dir.len > 0) return std.fs.path.join(allocator, &.{ comp_dir, dir, file });
-    if (comp_dir.len > 0) return std.fs.path.join(allocator, &.{ comp_dir, file });
-    if (dir.len > 0) return std.fs.path.join(allocator, &.{ dir, file });
-    return allocator.dupe(u8, file);
+    const joined = if (isAbs(file))
+        try allocator.dupe(u8, file)
+    else if (dir.len > 0 and isAbs(dir))
+        try std.fs.path.join(allocator, &.{ dir, file })
+    else if (comp_dir.len > 0 and dir.len > 0)
+        try std.fs.path.join(allocator, &.{ comp_dir, dir, file })
+    else if (comp_dir.len > 0)
+        try std.fs.path.join(allocator, &.{ comp_dir, file })
+    else if (dir.len > 0)
+        try std.fs.path.join(allocator, &.{ dir, file })
+    else
+        try allocator.dupe(u8, file);
+    if (!isAbs(joined)) return joined;
+    // Resolve `.` and `..` so the path names the file it really is: the
+    // project filter compares prefixes, and `<project>/../x` is not in it.
+    defer allocator.free(joined);
+    return std.fs.path.resolveAlloc(allocator, &.{joined});
 }
 
 /// Drop locations whose line lies past the end of their source file.
@@ -708,6 +719,13 @@ test "joinSourcePath with an empty directory entry uses comp_dir" {
     const q = try joinSourcePath(a, "", "", "build.zig");
     defer a.free(q);
     try std.testing.expectEqualStrings("build.zig", q);
+}
+
+test "joinSourcePath resolves . and .. in the result" {
+    const a = std.testing.allocator;
+    const p = try joinSourcePath(a, "/home/u/proj", "../other/./src", "x.zig");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/home/u/other/src/x.zig", p);
 }
 
 test "countLines counts a final line without a newline" {
