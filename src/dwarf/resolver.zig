@@ -135,7 +135,7 @@ pub fn analyze(
     // Best-effort: a malformed line program should not sink the whole report.
     var coverable_keys: std.ArrayList(AddrKey) = .empty;
     defer coverable_keys.deinit(allocator);
-    const coverable = enumerateCoverable(allocator, &info, &coverable_keys) catch
+    var coverable = enumerateCoverable(allocator, &info, &coverable_keys) catch
         try allocator.alloc(ResolvedLocation, 0);
     errdefer freeLocations(allocator, coverable);
 
@@ -149,7 +149,10 @@ pub fn analyze(
     if (block_pcs.len == 0 or coverable.len != coverable_keys.items.len) {
         // No instrumentation found, an object format we cannot decode, or the
         // enumeration bailed part way: mark just the lines the PCs resolved to.
-        const hits = try dupeLocations(allocator, hit_starts);
+        var hits = try dupeLocations(allocator, hit_starts);
+        errdefer freeLocations(allocator, hits);
+        hits = try dropPastEof(allocator, io, hits);
+        coverable = try dropPastEof(allocator, io, coverable);
         return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .allocator = allocator };
     }
 
@@ -167,7 +170,12 @@ pub fn analyze(
     }
 
     const raw_hits = try expandBlocks(allocator, exec_keys.items, block_keys.items, coverable, coverable_keys.items);
-    const hits = try dropUnprovenBranches(allocator, io, raw_hits, blocks, counts);
+    var hits = try dropUnprovenBranches(allocator, io, raw_hits, blocks, counts);
+    errdefer freeLocations(allocator, hits);
+    // Only now: `coverable` must stay parallel to `coverable_keys` until the
+    // expansion above is done.
+    hits = try dropPastEof(allocator, io, hits);
+    coverable = try dropPastEof(allocator, io, coverable);
     return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .allocator = allocator };
 }
 
@@ -578,6 +586,83 @@ pub fn joinSourcePath(
     return allocator.dupe(u8, file);
 }
 
+/// Drop locations whose line lies past the end of their source file.
+///
+/// Stop-gap for a Zig compiler bug, not a zcov one: in the LLVM backend,
+/// `genBodyDebugScope` (src/codegen/llvm/FuncGen.zig, around lines 644-717 at
+/// 99ab0934a) switches to an inline callee's file without updating
+/// `prev_dbg_line`/`prev_dbg_column`, and does not restore them on the way
+/// out. The line table then holds rows that pair one file with another file's
+/// line number, e.g. `src/root.zig:58` in a 28-line file (the 58 is
+/// `std/testing.zig:58`, inside `expectEqual`). Rows past the end of the file
+/// are certainly wrong, so they are dropped. Wrong rows that happen to land
+/// inside the file cannot be told apart and are kept.
+///
+/// A file that cannot be read keeps all its rows. On success `locs` is
+/// consumed and the surviving rows are returned; on error it is left untouched.
+fn dropPastEof(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    locs: []ResolvedLocation,
+) ![]ResolvedLocation {
+    // Line count per file, read once. null = unreadable, keep everything.
+    var line_counts = std.StringHashMap(?u32).init(allocator);
+    defer {
+        var it = line_counts.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        line_counts.deinit();
+    }
+
+    // Everything that can fail happens before `locs` is touched.
+    for (locs) |loc| {
+        if (loc.line == 0 or line_counts.contains(loc.file)) continue;
+        const count: ?u32 = if (std.Io.Dir.cwd().readFileAlloc(
+            io,
+            loc.file,
+            allocator,
+            std.Io.Limit.limited(64 * 1024 * 1024),
+        )) |src| c: {
+            defer allocator.free(src);
+            break :c countLines(src);
+        } else |_| null;
+        const key = try allocator.dupe(u8, loc.file);
+        line_counts.put(key, count) catch |e| {
+            allocator.free(key);
+            return e;
+        };
+    }
+    var keep: usize = 0;
+    for (locs) |loc| {
+        if (!pastEof(loc, &line_counts)) keep += 1;
+    }
+
+    const out = try allocator.alloc(ResolvedLocation, keep);
+    var n: usize = 0;
+    for (locs) |loc| {
+        if (pastEof(loc, &line_counts)) {
+            if (!std.mem.eql(u8, loc.file, "<unknown>")) allocator.free(loc.file);
+        } else {
+            out[n] = loc;
+            n += 1;
+        }
+    }
+    std.debug.assert(n == keep);
+    allocator.free(locs);
+    return out;
+}
+
+fn pastEof(loc: ResolvedLocation, line_counts: *const std.StringHashMap(?u32)) bool {
+    const count = line_counts.get(loc.file) orelse return false;
+    return loc.line > (count orelse return false);
+}
+
+/// Number of lines in `src`, counting a last line without a newline.
+fn countLines(src: []const u8) u32 {
+    var n: u32 = @intCast(std.mem.count(u8, src, "\n"));
+    if (src.len > 0 and src[src.len - 1] != '\n') n += 1;
+    return n;
+}
+
 fn freeLocations(allocator: std.mem.Allocator, locs: []ResolvedLocation) void {
     for (locs) |loc| {
         if (!std.mem.eql(u8, loc.file, "<unknown>")) allocator.free(loc.file);
@@ -623,4 +708,42 @@ test "joinSourcePath with an empty directory entry uses comp_dir" {
     const q = try joinSourcePath(a, "", "", "build.zig");
     defer a.free(q);
     try std.testing.expectEqualStrings("build.zig", q);
+}
+
+test "countLines counts a final line without a newline" {
+    try std.testing.expectEqual(@as(u32, 0), countLines(""));
+    try std.testing.expectEqual(@as(u32, 1), countLines("a"));
+    try std.testing.expectEqual(@as(u32, 1), countLines("a\n"));
+    try std.testing.expectEqual(@as(u32, 2), countLines("a\nb"));
+    try std.testing.expectEqual(@as(u32, 3), countLines("a\n\nb\n"));
+}
+
+test "dropPastEof drops rows past the end of the file and keeps the rest" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A three-line file, like test/sample's root.zig being given line 58.
+    try tmp.dir.writeFile(io, .{ .sub_path = "short.zig", .data = "const a = 1;\nconst b = 2;\nconst c = 3;\n" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const file = try std.fs.path.join(a, &.{ dir_path, "short.zig" });
+    defer a.free(file);
+
+    const locs = try a.alloc(ResolvedLocation, 5);
+    locs[0] = .{ .file = try a.dupe(u8, file), .line = 1, .column = 1 };
+    locs[1] = .{ .file = try a.dupe(u8, file), .line = 58, .column = 5 }; // past EOF
+    locs[2] = .{ .file = try a.dupe(u8, file), .line = 3, .column = 1 };
+    locs[3] = .{ .file = try a.dupe(u8, file), .line = 4, .column = 1 }; // past EOF
+    // An unreadable file keeps its rows: there is nothing to check against.
+    locs[4] = .{ .file = try a.dupe(u8, "/nonexistent/zcov/x.zig"), .line = 999, .column = 1 };
+
+    const kept = try dropPastEof(a, io, locs);
+    defer freeLocations(a, kept);
+
+    try std.testing.expectEqual(@as(usize, 3), kept.len);
+    try std.testing.expectEqual(@as(u32, 1), kept[0].line);
+    try std.testing.expectEqual(@as(u32, 3), kept[1].line);
+    try std.testing.expectEqual(@as(u32, 999), kept[2].line);
 }
