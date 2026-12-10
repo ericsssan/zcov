@@ -384,6 +384,24 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] Ctrl-C removes the wrapper build script and still ends zig-cov with SIGINT\n", .{step});
 
+    // Step 18: one test binary failing must not cost the coverage of another.
+    // Ordering the run steps in the build graph would skip every run after a
+    // failure ("transitive failure"); the runtime's lock does not.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "mixed.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.mixed_dir, lcov_path);
+        check(code != 0, "zig-cov test must exit non-zero when one test binary fails");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const failing = report.hits("src/fails.zig", 2) orelse fail("mixed: fails.zig is missing from the report");
+        const passing = report.hits("src/passes.zig", 2) orelse fail("mixed: passes.zig is missing; did the failure stop the other binary?");
+        check(failing > 0, "mixed: the failing binary's code ran and must be hit");
+        check(passing > 0, "mixed: the passing binary's code ran and must be hit");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a failing test binary does not stop another from being measured\n", .{step});
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
 
