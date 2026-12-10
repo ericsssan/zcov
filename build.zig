@@ -92,6 +92,9 @@ pub fn build(b: *std.Build) void {
     });
     if (coverage) instrument(report_tests, coverage_rt);
     const run_report_tests = b.addRunArtifact(report_tests);
+    // Two instrumented test binaries starting together race in Zig's fuzzer
+    // setup and one can die (see src/build_wrapper.zig), so run them in turn.
+    if (coverage) run_report_tests.step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_report_tests.step);
 
     // Control-flow analysis tests: machine-code decoding and the inference
