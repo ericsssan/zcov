@@ -7,6 +7,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const branches = @import("../branches.zig");
+const cfg_binary = @import("../cfg/binary.zig");
+const flow = @import("../cfg/flow.zig");
 
 pub const ResolvedLocation = struct {
     /// Absolute or relative path to the source file.
@@ -65,12 +67,18 @@ pub const Analysis = struct {
     /// in. This is a direct lookup of the block's own address, so callers can
     /// attribute exact block counts to files without any line inference.
     blocks: []ResolvedLocation,
+    /// One entry per line left out of `coverable` because the counters could
+    /// not settle whether it ran (an untested switch prong, code after a `try`
+    /// whose error path ran). Reported as a count, so the figures do not hide
+    /// how much they leave out.
+    unsettled: []ResolvedLocation = &.{},
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *Analysis) void {
         freeLocations(self.allocator, self.hits);
         freeLocations(self.allocator, self.coverable);
         freeLocations(self.allocator, self.blocks);
+        freeLocations(self.allocator, self.unsettled);
         self.* = undefined;
     }
 };
@@ -83,9 +91,17 @@ pub const Analysis = struct {
 /// object files touched by `pcs` are enumerated — i.e. coverable lines are
 /// reported for files that had at least one hit.
 /// `block_pcs` is every instrumented block's runtime address and `counts` its
-/// execution count, index for index — exactly what the runtime recorded. Blocks
-/// with a zero count are real misses, and the addresses double as block
-/// boundaries so an executed block can be expanded across the lines it spans.
+/// execution count, index for index — exactly what the runtime recorded.
+///
+/// Most code has no counter of its own, so whether a line ran is worked out
+/// from the machine code: each instrumented function is decoded into basic
+/// blocks, and the counters are propagated through its control flow (see
+/// `cfg/flow.zig`). A line is hit when one of its line-table rows starts in a
+/// block that ran, and missed when all of them start in blocks that did not.
+/// Lines the control flow cannot settle (an untested `switch` prong has no
+/// counter, for instance) are left out rather than guessed. Functions that
+/// cannot be decoded fall back to address order: a row counts as run when the
+/// last counter before it in memory fired.
 pub fn analyze(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -123,6 +139,30 @@ pub fn analyze(
         }
     }.f;
 
+    // Control flow of the instrumented functions, decoded from the machine
+    // code. Best effort: without it every line falls back to address order.
+    var image: ?cfg_binary.Image = if (block_pcs.len > 0 and block_pcs.len == counts.len)
+        cfg_binary.load(allocator, mappedBinary(&info)) catch null
+    else
+        null;
+    defer if (image) |*im| im.deinit(allocator);
+    var flow_result: ?flow.Result = null;
+    defer if (flow_result) |*r| r.deinit(allocator);
+    var flow_fns: std.ArrayList(u32) = .empty; // functions the flow analysis covered
+    defer flow_fns.deinit(allocator);
+    if (image) |im| {
+        const probes = try allocator.alloc(flow.Probe, block_pcs.len);
+        defer allocator.free(probes);
+        for (block_pcs, counts, probes) |pc, c, *pr| pr.* = .{ .addr = vaddrOf(pc, slide), .executed = c != 0 };
+        std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
+        flow_result = try flow.analyze(allocator, im, probes);
+        for (probes) |pr| {
+            const fi = cfg_binary.find(im.functions, pr.addr) orelse continue;
+            if (flow_fns.items.len > 0 and flow_fns.items[flow_fns.items.len - 1] == fi) continue;
+            try flow_fns.append(allocator, @intCast(fi));
+        }
+    }
+
     // Warm-up pass. On Mach-O, translating an address can load a new object
     // file into `mf.ofiles`, and that map's values move when it grows — which
     // would invalidate the `*Dwarf` pointers used below as object identity.
@@ -131,6 +171,9 @@ pub fn analyze(
     if (block_pcs.len > 0) {
         for (block_pcs) |pc| _ = translate(&info, allocator, io, vaddrOf(pc, slide));
     }
+    if (image) |im| for (flow_fns.items) |fi| {
+        _ = translate(&info, allocator, io, im.functions[fi].addr);
+    };
 
     // Best-effort: a malformed line program should not sink the whole report.
     var coverable_keys: std.ArrayList(AddrKey) = .empty;
@@ -169,14 +212,65 @@ pub fn analyze(
         if (translate(&info, allocator, io, vaddrOf(pc, slide))) |k| try block_keys.append(allocator, k);
     }
 
-    const raw_hits = try expandBlocks(allocator, exec_keys.items, block_keys.items, coverable, coverable_keys.items);
-    var hits = try dropUnprovenBranches(allocator, io, raw_hits, blocks, counts);
+    // Where each analysed function's code sits in DWARF address space, so a
+    // line-table row can be traced back to the machine code it describes.
+    var spans: std.ArrayList(Span) = .empty;
+    defer spans.deinit(allocator);
+    if (image) |im| for (flow_fns.items) |fi| {
+        const f = im.functions[fi];
+        const k = translate(&info, allocator, io, f.addr) orelse continue;
+        try spans.append(allocator, .{ .obj = k.obj, .addr = k.addr, .len = f.code.len, .vaddr = f.addr });
+    };
+    std.mem.sort(Span, spans.items, {}, Span.lessThan);
+
+    const flow_input: ?FlowInput = if (flow_result) |r| .{ .result = r, .spans = spans.items } else null;
+    const row_regions = try allocator.alloc(u32, coverable.len);
+    defer allocator.free(row_regions);
+    const states = try attributeRows(allocator, exec_keys.items, block_keys.items, coverable_keys.items, flow_input, row_regions);
+    defer allocator.free(states);
+    if (flow_input) |fl| try settleChoices(allocator, fl.result, coverable, states, row_regions);
+
+    // The first line each counter block really executes, which tells which
+    // conditional body the counter is the entry of.
+    var entries: std.ArrayList(BodyEntry) = .empty;
+    defer entries.deinit(allocator);
+    if (flow_input) |fl| try findBodyEntries(allocator, fl, coverable, coverable_keys.items, states, row_regions, &entries);
+
+    var hits = hits: {
+        var list: std.ArrayList(ResolvedLocation) = .empty;
+        var from_flow: std.ArrayList(bool) = .empty;
+        defer from_flow.deinit(allocator);
+        errdefer {
+            for (list.items) |loc| allocator.free(loc.file);
+            list.deinit(allocator);
+        }
+        for (coverable, states) |row, state| {
+            switch (state) {
+                .hit, .hit_by_order => {},
+                else => continue,
+            }
+            try list.append(allocator, .{ .file = try allocator.dupe(u8, row.file), .line = row.line, .column = row.column });
+            try from_flow.append(allocator, state == .hit);
+        }
+        const owned = try list.toOwnedSlice(allocator);
+        break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, blocks, counts, entries.items);
+    };
     errdefer freeLocations(allocator, hits);
-    // Only now: `coverable` must stay parallel to `coverable_keys` until the
-    // expansion above is done.
+
+    var unsettled: std.ArrayList(ResolvedLocation) = .empty;
+    errdefer {
+        for (unsettled.items) |loc| allocator.free(loc.file);
+        unsettled.deinit(allocator);
+    }
+    coverable = try dropUnsettledRows(allocator, coverable, states, hits, &unsettled);
+    var left_out = try unsettled.toOwnedSlice(allocator);
+    errdefer freeLocations(allocator, left_out);
+    // Only now: `coverable` must stay parallel to `coverable_keys` and
+    // `states` until the attribution above is done.
     hits = try dropPastEof(allocator, io, hits);
     coverable = try dropPastEof(allocator, io, coverable);
-    return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .allocator = allocator };
+    left_out = try dropPastEof(allocator, io, left_out);
+    return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .allocator = allocator };
 }
 
 // ---------------------------------------------------------------------------
@@ -297,23 +391,163 @@ fn translate(info: *std.debug.Info, gpa: std.mem.Allocator, io: std.Io, vaddr: u
     }
 }
 
-/// Expand executed blocks to every line they cover.
+/// A function's code: its address in DWARF space (`obj`, `addr`) and in the
+/// linked binary (`vaddr`). The two differ on Mach-O, where debug info stays in
+/// the object files.
+const Span = struct {
+    obj: usize,
+    addr: u64,
+    len: usize,
+    vaddr: u64,
+
+    fn lessThan(_: void, a: Span, b: Span) bool {
+        return if (a.obj != b.obj) a.obj < b.obj else a.addr < b.addr;
+    }
+
+    /// The linked address of DWARF address `k`, if an analysed function holds it.
+    fn vaddrOf(spans: []const Span, k: AddrKey) ?u64 {
+        const idx = std.sort.upperBound(Span, spans, k, struct {
+            fn order(ctx: AddrKey, s: Span) std.math.Order {
+                if (ctx.obj != s.obj) return std.math.order(ctx.obj, s.obj);
+                return std.math.order(ctx.addr, s.addr);
+            }
+        }.order);
+        if (idx == 0) return null;
+        const s = spans[idx - 1];
+        if (s.obj != k.obj or k.addr - s.addr >= s.len) return null;
+        return s.vaddr + (k.addr - s.addr);
+    }
+};
+
+const RowState = enum {
+    missed,
+    /// Ran, as shown by the control flow.
+    hit,
+    /// Ran, judged only by address order (the fallback).
+    hit_by_order,
+    /// The control flow cannot tell whether it ran.
+    unknown,
+    /// Starts on a counter increment, whose line is left over from whatever
+    /// the compiler generated before it: no evidence either way.
+    inherited,
+};
+
+const no_region = std.math.maxInt(u32);
+
+/// A counter block that opens a body, identified by the first line it runs.
+const BodyEntry = struct { file: []const u8, line: u32, column: u32, executed: bool };
+
+/// For every counter block (other than a function entry), the first row past
+/// the counter increment. The counter's own address often resolves to line 0
+/// or to a line from another branch, so this is what places it in the source.
+fn findBodyEntries(
+    allocator: std.mem.Allocator,
+    fl: FlowInput,
+    coverable: []const ResolvedLocation,
+    coverable_keys: []const AddrKey,
+    states: []const RowState,
+    row_regions: []const u32,
+    out: *std.ArrayList(BodyEntry),
+) !void {
+    // region -> (address, row) of its earliest own row.
+    const First = struct { va: u64, row: usize };
+    var first = std.AutoHashMap(u32, First).init(allocator);
+    defer first.deinit();
+    for (coverable, coverable_keys, states, row_regions, 0..) |row, key, state, ri, i| {
+        if (ri == no_region or state == .inherited or row.line == 0) continue;
+        const r = fl.result.regions[ri];
+        if (r.counter_end == r.start) continue; // no counter here
+        const va = Span.vaddrOf(fl.spans, key) orelse continue;
+        const gop = try first.getOrPut(ri);
+        if (!gop.found_existing or va < gop.value_ptr.va) gop.value_ptr.* = .{ .va = va, .row = i };
+    }
+    var it = first.iterator();
+    while (it.next()) |e| {
+        const row = coverable[e.value_ptr.row];
+        try out.append(allocator, .{
+            .file = row.file,
+            .line = row.line,
+            .column = row.column,
+            .executed = fl.result.regions[e.key_ptr.*].status == .executed,
+        });
+    }
+}
+
+const FlowInput = struct { result: flow.Result, spans: []const Span };
+
+/// Marks as hit the lines that certainly ran although no single block of
+/// theirs did: for each set of regions at least one of which ran (see
+/// `flow.Choice`), a line with a row in every region of the set.
+fn settleChoices(
+    allocator: std.mem.Allocator,
+    result: flow.Result,
+    coverable: []const ResolvedLocation,
+    states: []RowState,
+    row_regions: []const u32,
+) !void {
+    if (result.choices.len == 0) return;
+
+    // Row indices grouped by region (a counting sort): the rows of region `r`
+    // are `order[first[r]..first[r + 1]]`.
+    const first = try allocator.alloc(u32, result.regions.len + 1);
+    defer allocator.free(first);
+    @memset(first, 0);
+    for (row_regions) |r| if (r != no_region) {
+        first[r + 1] += 1;
+    };
+    for (1..first.len) |i| first[i] += first[i - 1];
+    const order = try allocator.alloc(u32, first[first.len - 1]);
+    defer allocator.free(order);
+    const cursor = try allocator.dupe(u32, first[0 .. first.len - 1]);
+    defer allocator.free(cursor);
+    for (row_regions, 0..) |r, i| if (r != no_region) {
+        order[cursor[r]] = @intCast(i);
+        cursor[r] += 1;
+    };
+
+    for (0..result.choices.len) |c| {
+        const members = result.choiceRegions(c);
+        const lead = members[0];
+        for (order[first[lead]..first[lead + 1]]) |row| {
+            if (states[row] != .unknown) continue;
+            const key: LineKey = .{ .file = coverable[row].file, .line = coverable[row].line };
+            const in_all = for (members[1..]) |m| {
+                if (!regionHasLine(order[first[m]..first[m + 1]], coverable, states, key)) break false;
+            } else true;
+            if (!in_all) continue;
+            for (members) |m| for (order[first[m]..first[m + 1]]) |other| {
+                if (states[other] == .unknown and LineKey.Context.eql(.{}, key, .{ .file = coverable[other].file, .line = coverable[other].line }))
+                    states[other] = .hit;
+            };
+        }
+    }
+}
+
+fn regionHasLine(rows: []const u32, coverable: []const ResolvedLocation, states: []const RowState, key: LineKey) bool {
+    for (rows) |row| {
+        if (states[row] != .unknown and states[row] != .hit) continue;
+        if (LineKey.Context.eql(.{}, key, .{ .file = coverable[row].file, .line = coverable[row].line })) return true;
+    }
+    return false;
+}
+
+/// Decide, for every line-table row, whether its code ran.
 ///
-/// Instrumentation marks block *starts*, so a recorded PC only identifies the
-/// first line of a run. A line's code belongs to the last block starting at or
-/// before its address; if that block executed, the line executed.
-///
-/// This must be done in address space, not line space: a Debug build emits
-/// panic/overflow handlers that carry the *same line* as the arithmetic they
-/// guard but live at distant addresses. Comparing by line lets an unexecuted
-/// panic handler shadow the very line it protects.
-fn expandBlocks(
+/// Rows inside a function whose control flow was analysed take the status of
+/// the basic block they start in. Anything else falls back to address order:
+/// a row belongs to the last block starting at or before its address, and ran
+/// if that block did. Address order must be compared in address space, not
+/// line space: a Debug build emits panic/overflow handlers that carry the
+/// *same line* as the arithmetic they guard but live at distant addresses.
+fn attributeRows(
     allocator: std.mem.Allocator,
     exec_keys: []const AddrKey,
     block_keys: []const AddrKey,
-    coverable: []const ResolvedLocation,
     coverable_keys: []const AddrKey,
-) ![]ResolvedLocation {
+    flow_input: ?FlowInput,
+    /// Out: per row, the index of its flow region, or `no_region`.
+    row_regions: []u32,
+) ![]RowState {
     // obj -> sorted block starts, flagged with whether they executed.
     var by_obj = std.AutoHashMap(usize, std.ArrayList(Block)).init(allocator);
     defer {
@@ -343,13 +577,22 @@ fn expandBlocks(
         if (idx < list.items.len and list.items[idx].addr == e.addr) list.items[idx].executed = true;
     }
 
-    var out: std.ArrayList(ResolvedLocation) = .empty;
-    errdefer {
-        for (out.items) |loc| allocator.free(loc.file);
-        out.deinit(allocator);
-    }
+    const states = try allocator.alloc(RowState, coverable_keys.len);
+    errdefer allocator.free(states);
 
-    for (coverable, coverable_keys) |row, key| {
+    for (coverable_keys, states, row_regions) |key, *state, *region| {
+        region.* = no_region;
+        if (flow_input) |fl| if (Span.vaddrOf(fl.spans, key)) |va| if (fl.result.regionAt(va)) |ri| {
+            const r = fl.result.regions[ri];
+            region.* = @intCast(ri);
+            state.* = if (va < r.counter_end) .inherited else switch (r.status) {
+                .executed => .hit,
+                .not_executed => .missed,
+                .unknown => .unknown,
+            };
+            continue;
+        };
+        state.* = .missed;
         const list = by_obj.get(key.obj) orelse continue;
         const idx = std.sort.upperBound(Block, list.items, key.addr, struct {
             fn order(ctx: u64, item: Block) std.math.Order {
@@ -357,15 +600,98 @@ fn expandBlocks(
             }
         }.order);
         if (idx == 0) continue; // before the first instrumented block
-        if (!list.items[idx - 1].executed) continue;
-        try out.append(allocator, .{
-            .file = try allocator.dupe(u8, row.file),
-            .line = row.line,
-            .column = row.column,
-        });
+        if (list.items[idx - 1].executed) state.* = .hit_by_order;
+    }
+    return states;
+}
+
+/// Coverable rows that carry a verdict. Drops rows that start on a counter
+/// increment, and every row of a line that was not hit but has a row the
+/// control flow could not settle: such a line is neither proven to run nor
+/// proven not to, so reporting it either way would be a guess. Each line that
+/// disappears entirely is appended to `unsettled`, which takes ownership of
+/// one of its rows.
+fn dropUnsettledRows(
+    allocator: std.mem.Allocator,
+    coverable: []ResolvedLocation,
+    states: []const RowState,
+    hits: []const ResolvedLocation,
+    unsettled: *std.ArrayList(ResolvedLocation),
+) ![]ResolvedLocation {
+    var hit_lines: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
+    defer hit_lines.deinit(allocator);
+    for (hits) |h| try hit_lines.put(allocator, .{ .file = h.file, .line = h.line }, {});
+
+    var unknown: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
+    defer unknown.deinit(allocator);
+    var any_inherited = false;
+    for (coverable, states) |row, state| {
+        if (state == .inherited) any_inherited = true;
+        if (state != .unknown) continue;
+        const k: LineKey = .{ .file = row.file, .line = row.line };
+        if (!hit_lines.contains(k)) try unknown.put(allocator, k, {});
+    }
+    if (unknown.count() == 0 and !any_inherited) return coverable;
+
+    var kept: std.ArrayList(ResolvedLocation) = .empty;
+    errdefer kept.deinit(allocator);
+    var dropped: std.ArrayList(ResolvedLocation) = .empty;
+    defer dropped.deinit(allocator);
+    for (coverable, states) |row, state| {
+        if (state == .inherited or unknown.contains(.{ .file = row.file, .line = row.line })) {
+            try dropped.append(allocator, row);
+        } else {
+            try kept.append(allocator, row);
+        }
     }
 
-    return out.toOwnedSlice(allocator);
+    // Lines that lost every row. A line that keeps a row elsewhere, or that
+    // was hit, is still reported and so is not counted.
+    var kept_lines: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
+    defer kept_lines.deinit(allocator);
+    for (kept.items) |row| try kept_lines.put(allocator, .{ .file = row.file, .line = row.line }, {});
+    var gone: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
+    defer gone.deinit(allocator);
+    const keep_row = try allocator.alloc(bool, dropped.items.len);
+    defer allocator.free(keep_row);
+    @memset(keep_row, false);
+    for (dropped.items, 0..) |row, i| {
+        const k: LineKey = .{ .file = row.file, .line = row.line };
+        if (row.line == 0 or kept_lines.contains(k) or hit_lines.contains(k)) continue;
+        const gop = try gone.getOrPut(allocator, k);
+        if (!gop.found_existing) keep_row[i] = true;
+    }
+    try unsettled.ensureUnusedCapacity(allocator, gone.count());
+    const out = try kept.toOwnedSlice(allocator);
+
+    // Nothing below can fail, so no row changes owner on an error path.
+    for (dropped.items, keep_row) |row, moved| {
+        if (moved) unsettled.appendAssumeCapacity(row) else allocator.free(row.file);
+    }
+    allocator.free(coverable);
+    return out;
+}
+
+const LineKey = struct {
+    file: []const u8,
+    line: u32,
+
+    const Context = struct {
+        pub fn hash(_: Context, k: LineKey) u64 {
+            return std.hash.Wyhash.hash(k.line, k.file);
+        }
+        pub fn eql(_: Context, a: LineKey, b: LineKey) bool {
+            return a.line == b.line and std.mem.eql(u8, a.file, b.file);
+        }
+    };
+};
+
+/// The executable's bytes, as already mapped by the debug-info loader.
+fn mappedBinary(info: *std.debug.Info) []const u8 {
+    return switch (info.impl) {
+        .elf => |*ef| ef.mapped_file,
+        .macho => |*mf| mf.mapped_memory,
+    };
 }
 
 /// Withdraw covered claims that the evidence does not actually reach.
@@ -382,10 +708,63 @@ fn dropUnprovenBranches(
     allocator: std.mem.Allocator,
     io: std.Io,
     hits: []ResolvedLocation,
+    /// Per hit: proven by control flow rather than inferred from address order.
+    from_flow: []const bool,
     blocks: []const ResolvedLocation,
     counts: []const u8,
+    entries: []const BodyEntry,
 ) ![]ResolvedLocation {
     if (blocks.len != counts.len or hits.len == 0) return hits;
+
+    // Body entries per file.
+    const Entry = struct { line: u32, column: u32, executed: bool };
+    var entry_map = std.StringHashMap(std.ArrayList(Entry)).init(allocator);
+    defer {
+        var it = entry_map.valueIterator();
+        while (it.next()) |v| v.deinit(allocator);
+        entry_map.deinit();
+    }
+    for (entries) |e| {
+        const gop = try entry_map.getOrPut(e.file);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(allocator, .{ .line = e.line, .column = e.column, .executed = e.executed });
+    }
+    // A counter inside a nested conditional of a body's statement (the early
+    // return of `if (len < 2) return -1;`, or a `try`'s error path) is not
+    // that body's entry. Drop those, reading each file once.
+    {
+        var it = entry_map.iterator();
+        while (it.next()) |fe| {
+            const list = fe.value_ptr;
+            const src = std.Io.Dir.cwd().readFileAllocOptions(
+                io,
+                fe.key_ptr.*,
+                allocator,
+                std.Io.Limit.limited(8 * 1024 * 1024),
+                .of(u8),
+                0,
+            ) catch continue; // unreadable: keep the entries as they are
+            defer allocator.free(src);
+            std.mem.sort(Entry, list.items, {}, struct {
+                fn lt(_: void, a: Entry, b: Entry) bool {
+                    return branches.Pos.lessThan({}, .{ .line = a.line, .column = a.column }, .{ .line = b.line, .column = b.column });
+                }
+            }.lt);
+            const pos = try allocator.alloc(branches.Pos, list.items.len);
+            defer allocator.free(pos);
+            const nested = try allocator.alloc(bool, list.items.len);
+            defer allocator.free(nested);
+            for (list.items, pos) |e, *p| p.* = .{ .line = e.line, .column = e.column };
+            branches.markNested(src, pos, nested);
+            var n: usize = 0;
+            for (list.items, nested) |e, skip| {
+                if (skip) continue;
+                list.items[n] = e;
+                n += 1;
+            }
+            list.shrinkRetainingCapacity(n);
+        }
+    }
 
     // Coverage points per file, with whether each one fired.
     const Point = struct { line: u32, executed: bool };
@@ -418,7 +797,7 @@ fn dropUnprovenBranches(
     var kept: std.ArrayList(ResolvedLocation) = .empty;
     errdefer kept.deinit(allocator);
 
-    for (hits) |loc| {
+    for (hits, from_flow) |loc, flow_proven| {
         const file_spans = blk: {
             if (spans.get(loc.file)) |s| break :blk s;
             // A source we cannot read or parse yields no spans, which simply
@@ -441,6 +820,25 @@ fn dropUnprovenBranches(
         };
 
         const keep = if (branches.innermost(file_spans, loc.line)) |body| inside: {
+            if (flow_proven) {
+                // The control flow says this row ran, but Zig sometimes stamps
+                // code after a body with the body's last line. If the body has
+                // an entry counter and none of its copies ran, the body never
+                // ran, and the row belongs to the code that follows it.
+                const es = entry_map.get(loc.file) orelse break :inside true;
+                var any = false;
+                for (es.items) |e| {
+                    const s = branches.innermost(file_spans, e.line) orelse continue;
+                    if (s.start_line != body.start_line or s.end_line != body.end_line) continue;
+                    // A body's entry counter sits on its first statement. One
+                    // further in belongs to code after an early exit, such as
+                    // the rest of a prong whose first statement is a guard.
+                    if (s.first_line != 0 and e.line > s.first_line) continue;
+                    if (e.executed) break :inside true;
+                    any = true;
+                }
+                break :inside !any;
+            }
             const pts = points.get(loc.file) orelse break :inside false;
 
             // The compiler puts a coverage point on the body's opening line that

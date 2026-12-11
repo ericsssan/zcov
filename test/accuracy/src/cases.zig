@@ -1,0 +1,181 @@
+// Accuracy cases. Every line marked //@H ran and must be reported hit; every
+// line marked //@M never ran and must not be. Unmarked lines are not judged.
+// The tests in root.zig decide what runs; keep the two files in step.
+
+fn mayFail(x: i32) !i32 {
+    if (x < 0) return error.Negative; //@H
+    return x + 1; //@H
+}
+
+// The success path after a `try` has no counter of its own and is laid out
+// after the error stub, which does: address order pins it to the stub.
+pub fn tryNoErr(x: i32) !i32 {
+    const a = try mayFail(x); //@H
+    const b = try mayFail(a); //@H
+    const c = a + b; //@H
+    return c; //@H
+}
+
+// The first `try` fails: nothing after it runs.
+pub fn tryErr(x: i32) !i32 {
+    const a = try mayFail(x); //@H
+    const b = try mayFail(a); //@M
+    return a + b; //@M
+}
+
+pub var counter: i32 = 0;
+
+// Success path: the errdefers never run.
+pub fn deferOk(fail: bool) !void {
+    defer counter += 1; //@H
+    errdefer counter += 100; //@M
+    errdefer {
+        counter += 1000; //@M
+    }
+    if (fail) return error.Boom; //@H
+    counter += 2; //@H
+}
+
+// Error path: the errdefers run, the code after the early return does not.
+pub fn deferErr(fail: bool) !void {
+    defer counter += 1; //@H
+    errdefer counter += 100; //@H
+    errdefer {
+        counter += 1000; //@H
+    }
+    if (fail) return error.Boom; //@H
+    counter += 2; //@M
+}
+
+pub fn early(x: i32) i32 {
+    if (x > 0) { //@H
+        return 1; //@H
+    }
+    const y = x * 2; //@M
+    return y; //@M
+}
+
+pub fn ifElse(x: i32) i32 {
+    var r: i32 = 0; //@H
+    if (x > 0) { //@H
+        r = x * 2; //@H
+        r += 1; //@H
+    } else {
+        r = -x; //@M
+        r -= 1; //@M
+    }
+    return r; //@H
+}
+
+pub fn braceless(x: i32) i32 {
+    var r: i32 = x; //@H
+    if (x == 12345) //@H
+        r = 99; //@M
+    return r; //@H
+}
+
+pub fn ifExpr(x: i32) i32 {
+    const v = if (x > 1000) //@H
+        x * 3 //@M
+    else
+        x * 4; //@H
+    return v; //@H
+}
+
+pub fn loopN(n: usize) usize {
+    var total: usize = 0; //@H
+    for (0..n) |j| { //@H
+        total += j * 2; //@H
+    }
+    return total; //@H
+}
+
+pub fn catchBlock(x: i32) i32 {
+    const v = mayFail(x) catch { //@H
+        counter += 7; //@M
+        return -1; //@M
+    };
+    return v; //@H
+}
+
+pub fn labeled(n: u32) u32 {
+    var i: u32 = 0; //@H
+    outer: while (i < n) : (i += 1) { //@H
+        if (i == 3) break :outer; //@H
+    }
+    return i; //@H
+}
+
+pub fn safeIndex(xs: []const u8, i: usize) u8 {
+    if (i >= xs.len) { //@H
+        @panic("out of range"); //@M
+    }
+    return xs[i]; //@H
+}
+
+pub var sink: u32 = 0;
+
+// Switch prongs have no counter of their own. When a prong's first statement
+// has one (the early-return guard below, or a `try`'s error stub) and it never
+// fired, that counter must not be taken as the prong's entry.
+pub fn prongGuard(op: u8, len: usize) i32 {
+    switch (op) {
+        0x70...0x7F => {
+            if (len < 2) return -1; //@H
+            sink +%= op; //@H
+            return 1; //@H
+        },
+        else => return 0,
+    }
+}
+
+pub fn prongTry(op: u8, x: i32) !i32 {
+    switch (op) {
+        0x70...0x7F => {
+            const a = try mayFail(x); //@H
+            sink +%= op; //@H
+            return a; //@H
+        },
+        // A panic path is presumed not taken, so the prong above is the one
+        // that ran.
+        else => unreachable,
+    }
+}
+
+// The same guard, taken: the guard line ran, the rest of the prong did not.
+pub fn prongGuardTaken(op: u8, len: usize) i32 {
+    switch (op) {
+        0x70...0x7F => {
+            if (len < 2) return -1; //@H
+            sink +%= op; //@M
+            return 1; //@M
+        },
+        else => return 0,
+    }
+}
+
+// A deferred statement first: its copy on the early-exit path has a counter
+// that never fired, which is not the prong's entry either.
+pub fn prongDefer(op: u8, len: usize) i32 {
+    switch (op) {
+        0x70...0x7F => {
+            defer sink +%= 1; //@H
+            if (len < 2) return -1; //@H
+            sink +%= op; //@H
+            return 1; //@H
+        },
+        else => return 0,
+    }
+}
+
+pub fn prongErrdefer(op: u8, x: i32) !i32 {
+    switch (op) {
+        0x70...0x7F => {
+            errdefer sink +%= 2; //@M
+            const a = try mayFail(x); //@H
+            sink +%= op; //@H
+            return a; //@H
+        },
+        else => unreachable,
+    }
+}
