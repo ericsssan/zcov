@@ -440,12 +440,14 @@ one thread while another thread's write is blocked (for example on a hung NFS
 mount) holds the process up for 5 s before it dies, and that run's `.zcov` is
 lost.
 
-Each `.zcov` is written as `coverage-<pid>.zcov.tmp` and moved to
-`coverage-<pid>.zcov` only once complete, so a partial file is never visible
-under the final name. A `.tmp` file left by a process killed mid-write is
-ignored by zig-cov (it reads only `*.zcov`) and is replaced by the next
-process with the same PID; it is safe to delete at any time
-(`rm coverage-*.zcov.tmp`).
+Each `.zcov` is written to a temporary name unique to that writer
+(`coverage-<pid>.zcov.<unique>.tmp`) and linked to `coverage-<pid>.zcov` only
+once complete, so a partial file is never visible under the final name, and
+two writers with the same PID (containers sharing an output directory) never
+touch each other's files: the first complete one wins. Leftover `*.zcov.*.tmp`
+files from writers that were killed mid-write are harmless (zig-cov reads only
+`*.zcov` and never reuses them) and can be removed at any time
+(`rm coverage-*.zcov.*.tmp`).
 
 ## Performance
 
