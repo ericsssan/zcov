@@ -141,3 +141,29 @@ pub fn prongTry(op: u8, x: i32) !i32 {
         else => unreachable,
     }
 }
+
+// A deferred statement first: its copy on the early-exit path has a counter
+// that never fired, which is not the prong's entry either.
+pub fn prongDefer(op: u8, len: usize) i32 {
+    switch (op) {
+        0x70...0x7F => {
+            defer sink +%= 1; //@H
+            if (len < 2) return -1; //@H
+            sink +%= op; //@H
+            return 1; //@H
+        },
+        else => return 0,
+    }
+}
+
+pub fn prongErrdefer(op: u8, x: i32) !i32 {
+    switch (op) {
+        0x70...0x7F => {
+            errdefer sink +%= 2; //@M
+            const a = try mayFail(x); //@H
+            sink +%= op; //@H
+            return a; //@H
+        },
+        else => unreachable,
+    }
+}
