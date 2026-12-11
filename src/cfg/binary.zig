@@ -253,6 +253,39 @@ fn craftedElf(shoff: u64) [128]u8 {
     return f;
 }
 
+test "only the first symbol table is read" {
+    // Section 1 is code; sections 2 and 3 both claim to be the symbol table,
+    // each naming a different function in it.
+    var f: [384]u8 = @splat(0);
+    @memcpy(f[0..6], &[_]u8{ 0x7f, 'E', 'L', 'F', 2, 1 });
+    std.mem.writeInt(u16, f[0x12..][0..2], 183, .little); // EM_AARCH64
+    std.mem.writeInt(u64, f[0x28..][0..8], 64, .little); // e_shoff
+    std.mem.writeInt(u16, f[0x3A..][0..2], 64, .little); // e_shentsize
+    std.mem.writeInt(u16, f[0x3C..][0..2], 4, .little); // e_shnum
+    const text = 64 + 64;
+    std.mem.writeInt(u32, f[text + 4 ..][0..4], 1, .little); // SHT_PROGBITS
+    std.mem.writeInt(u64, f[text + 8 ..][0..8], 0x6, .little); // alloc, exec
+    std.mem.writeInt(u64, f[text + 16 ..][0..8], 0x1000, .little); // sh_addr
+    std.mem.writeInt(u64, f[text + 24 ..][0..8], 320, .little); // sh_offset
+    std.mem.writeInt(u64, f[text + 32 ..][0..8], 16, .little); // sh_size
+    for ([_]u64{ 336, 360 }, 0..) |table, k| {
+        const h = 64 + 64 * (2 + k);
+        std.mem.writeInt(u32, f[h + 4 ..][0..4], 2, .little); // SHT_SYMTAB
+        std.mem.writeInt(u64, f[h + 24 ..][0..8], table, .little);
+        std.mem.writeInt(u64, f[h + 32 ..][0..8], 24, .little);
+        std.mem.writeInt(u64, f[h + 56 ..][0..8], 24, .little);
+        const sym = table;
+        f[sym + 4] = 0x12; // global function
+        std.mem.writeInt(u16, f[sym + 6 ..][0..2], 1, .little); // in section 1
+        std.mem.writeInt(u64, f[sym + 8 ..][0..8], 0x1000 + 8 * k, .little);
+        std.mem.writeInt(u64, f[sym + 16 ..][0..8], 8, .little);
+    }
+    var image = (try load(testing.allocator, &f)).?;
+    defer image.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), image.functions.len);
+    try testing.expectEqual(@as(u64, 0x1000), image.functions[0].addr);
+}
+
 test "a symbol table larger than the file is rejected, not walked" {
     // Used to loop over 2^48 bytes of symbols that are not there.
     var f = craftedElf(64);
