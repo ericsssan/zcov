@@ -112,8 +112,8 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
     // above; say how many, so the percentage does not hide them.
     if (data.summary.lines_unsettled > 0) {
         try writer.print(
-            "Not settled                             {d} lines (left out of Lines)\n",
-            .{data.summary.lines_unsettled},
+            "Not settled                             {d} {s} (left out of Lines)\n",
+            .{ data.summary.lines_unsettled, if (data.summary.lines_unsettled == 1) "line" else "lines" },
         );
     }
 
@@ -332,7 +332,7 @@ test "summary says how many lines were left out as not settled" {
     const alloc = std.testing.allocator;
     const lines = [_]coverage.LineCoverage{.{ .line = 1, .hit_count = 1 }};
     const fc = coverage.FileCoverage{ .path = "src/a.zig", .lines = @constCast(&lines), .functions = &.{} };
-    for ([_]u32{ 0, 3 }) |n| {
+    for ([_]u32{ 0, 1, 3 }) |n| {
         var buf = std.Io.Writer.Allocating.init(alloc);
         defer buf.deinit();
         const data = coverage.CoverageData{
@@ -343,6 +343,7 @@ test "summary says how many lines were left out as not settled" {
         _ = try write(&buf.writer, &data, .{ .color = false });
         const shown = std.mem.indexOf(u8, buf.written(), "Not settled") != null;
         try std.testing.expectEqual(n > 0, shown);
-        if (n > 0) try std.testing.expect(std.mem.indexOf(u8, buf.written(), "3 lines") != null);
+        if (n == 1) try std.testing.expect(std.mem.indexOf(u8, buf.written(), "1 line (") != null);
+        if (n == 3) try std.testing.expect(std.mem.indexOf(u8, buf.written(), "3 lines") != null);
     }
 }
