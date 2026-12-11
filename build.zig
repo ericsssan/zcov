@@ -128,6 +128,8 @@ pub fn build(b: *std.Build) void {
     itest_options.addOptionPathUntracked("lazy_import_dir", b.path("test/lazy-import"));
     // Tests built for the host and for a target that cannot run here.
     itest_options.addOptionPathUntracked("foreign_target_dir", b.path("test/foreign-target"));
+    itest_options.addOptionPathUntracked("import_cycle_dir", b.path("test/import-cycle"));
+    itest_options.addOptionPathUntracked("c_source_dir", b.path("test/c-source"));
     // The CLI itself, for end-to-end runs. The test copies it next to
     // zig-cov-rt.o, which is where it looks for the runtime.
     itest_options.addOptionPath("zig_cov_exe", exe.getEmittedBin());
