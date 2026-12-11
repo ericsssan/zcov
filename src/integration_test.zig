@@ -471,6 +471,51 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] SIGHUP ignored on entry stays ignored; the run reports and cleans up\n", .{step});
 
+    // Step 23: test root modules reached again through their own imports: a
+    // self-import, two modules importing each other (each a test root), and a
+    // third test whose root imports one of them. Each test copies the whole
+    // cycle, so no compile holds a file twice or links the runtime twice.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "import-cycle.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.import_cycle_dir, lcov_path);
+        check(code == 0, "zig-cov test on the import-cycle project exited non-zero (file exists in two modules?)");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const lines = [_]struct { []const u8, u32 }{
+            .{ "src/self.zig", 3 },
+            .{ "src/lib.zig", 3 },
+            .{ "src/lib.zig", 6 },
+            .{ "src/helper.zig", 3 },
+            .{ "src/app.zig", 3 },
+        };
+        for (lines) |l| {
+            const hits = report.hits(l[0], l[1]) orelse {
+                std.debug.print("import-cycle: {s}:{d} missing from the report\n", .{ l[0], l[1] });
+                fail("import-cycle: a tested line is missing from the report");
+            };
+            if (hits == 0) std.debug.print("import-cycle: {s}:{d} not hit\n", .{ l[0], l[1] });
+            check(hits > 0, "import-cycle: every tested line must be hit");
+        }
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] self-importing and cyclic test root modules are measured\n", .{step});
+
+    // Step 24: C sources in a test's root module and in a module it imports.
+    // The C is compiled without instrumentation; the Zig code is measured.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "c-source.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.c_source_dir, lcov_path);
+        check(code == 0, "zig-cov test on a project with C sources exited non-zero (undefined __sanitizer_cov_trace_*?)");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const hits = report.hits("src/root.zig", 4) orelse fail("c-source: root.zig:4 missing from the report");
+        check(hits > 0, "c-source: the Zig code calling C must be hit");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] C sources in a test's modules build and the Zig code is measured\n", .{step});
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
 
