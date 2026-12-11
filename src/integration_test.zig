@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
     defer std.Io.Dir.deleteTree(.cwd(), io, zcov_dir) catch {};
 
     // Step 1: build and run the sample project with coverage instrumentation.
-    try runWithCoverage(gpa, io, init.environ_map, build_options.sample_dir, zcov_dir, "1");
+    try runWithCoverage(gpa, io, init.environ_map, build_options.sample_dir, zcov_dir, "1", &.{});
 
     // Step 2: collect .zcov files.
     const zcov_files = try collectZcovFiles(gpa, io, zcov_dir);
@@ -144,7 +144,7 @@ pub fn main(init: std.process.Init) !void {
     // go through the build system too. It writes a new coverage-<pid>.zcov with
     // a different PID and (on macOS) a different ASLR slide; after merging both,
     // each function's hit count must be >= 2.
-    try runWithCoverage(gpa, io, init.environ_map, build_options.sample_dir, zcov_dir, "2");
+    try runWithCoverage(gpa, io, init.environ_map, build_options.sample_dir, zcov_dir, "2", &.{});
 
     const all_zcov = try collectZcovFiles(gpa, io, zcov_dir);
     defer {
@@ -300,10 +300,13 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] failing and panicking tests still produce a report and a non-zero exit\n", .{step});
 
-    // Step 15: every marked line in test/accuracy/ comes out as marked.
-    const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir);
-    step += 1;
-    std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked\n", .{ step, marked });
+    // Steps 15-16: every marked line in test/accuracy/ comes out as marked,
+    // in a Debug and in an optimised build.
+    for ([_][]const u8{ "Debug", "ReleaseSafe" }) |mode| {
+        const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir, mode);
+        step += 1;
+        std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked ({s})\n", .{ step, marked, mode });
+    }
 
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
@@ -414,14 +417,19 @@ fn lineCount(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !u32 {
 
 /// Build and run test/accuracy with coverage, report it the way `zig-cov`
 /// does, and compare every `//@H` / `//@M` line. Returns how many were judged.
-fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8) !usize {
-    const dir = try std.fs.path.join(gpa, &.{ parent_dir, "accuracy" });
+fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8, mode: []const u8) !usize {
+    const tag = try std.fmt.allocPrint(gpa, "accuracy-{s}", .{mode});
+    defer gpa.free(tag);
+    const optimize_arg = try std.fmt.allocPrint(gpa, "-Doptimize={s}", .{mode});
+    defer gpa.free(optimize_arg);
+    const dir = try std.fs.path.join(gpa, &.{ parent_dir, tag });
     defer gpa.free(dir);
     std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |e| switch (e) {
         error.PathAlreadyExists => {},
         else => return e,
     };
-    try runWithCoverage(gpa, io, env, build_options.accuracy_dir, dir, "accuracy");
+    std.debug.print("test/accuracy, {s}:\n", .{mode});
+    try runWithCoverage(gpa, io, env, build_options.accuracy_dir, dir, tag, &.{optimize_arg});
     const files = try collectZcovFiles(gpa, io, dir);
     defer {
         for (files) |f| gpa.free(f);
@@ -466,8 +474,13 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
             const want_hit = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@H");
             const want_miss = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@M");
             if (!want_hit and !want_miss) continue;
-            judged += 1;
             const hits = lines.get(n) orelse 0;
+            // An optimised build folds or drops some lines, and the analysis
+            // leaves out what it cannot settle; there only a wrong verdict
+            // counts. A Debug build must report every line that ran.
+            const absent = !lines.contains(n);
+            if (absent and !std.mem.eql(u8, mode, "Debug")) continue;
+            judged += 1;
             if (want_hit and hits == 0) {
                 std.debug.print("  {s}:{d} ran but is reported {s}: {s}\n", .{ rel, n, if (lines.contains(n)) "missed" else "absent", std.mem.trim(u8, text, " ") });
                 failures += 1;
@@ -510,6 +523,8 @@ fn runWithCoverage(
     project_dir: []const u8,
     zcov_dir: []const u8,
     tag: []const u8,
+    /// Extra `zig build` options, such as `-Doptimize=ReleaseSafe`.
+    extra: []const []const u8,
 ) !void {
     // Give the sample build its OWN throwaway local cache dir so `zig build test`
     // always recompiles AND re-runs the instrumented binary. With a warm cache the
@@ -542,10 +557,14 @@ fn runWithCoverage(
     const rt_arg = try std.fmt.allocPrint(gpa, "-Dcoverage-rt={s}", .{rt_abs});
     defer gpa.free(rt_arg);
 
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, &.{ build_options.zig_exe, "build", "test", "-Dcoverage=true", rt_arg });
+    try argv.appendSlice(gpa, extra);
     std.debug.print("running: {s} build test -Dcoverage=true {s}\n", .{ build_options.zig_exe, rt_arg });
 
     const result = std.process.run(gpa, io, .{
-        .argv = &.{ build_options.zig_exe, "build", "test", "-Dcoverage=true", rt_arg },
+        .argv = argv.items,
         .cwd = .{ .path = project_dir },
         .environ_map = &env,
     }) catch |e| {

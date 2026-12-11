@@ -142,6 +142,18 @@ pub fn prongTry(op: u8, x: i32) !i32 {
     }
 }
 
+// The same guard, taken: the guard line ran, the rest of the prong did not.
+pub fn prongGuardTaken(op: u8, len: usize) i32 {
+    switch (op) {
+        0x70...0x7F => {
+            if (len < 2) return -1; //@H
+            sink +%= op; //@M
+            return 1; //@M
+        },
+        else => return 0,
+    }
+}
+
 // A deferred statement first: its copy on the early-exit path has a counter
 // that never fired, which is not the prong's entry either.
 pub fn prongDefer(op: u8, len: usize) i32 {

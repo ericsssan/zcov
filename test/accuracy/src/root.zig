@@ -25,6 +25,7 @@ test "branches and loops" {
 test "switch prongs whose first statement has a counter" {
     try expectEqual(@as(i32, 1), cases.prongGuard(0x74, 5)); //@H
     try expectEqual(@as(i32, 2), try cases.prongTry(0x74, 1)); //@H
+    try expectEqual(@as(i32, -1), cases.prongGuardTaken(0x74, 1)); //@H
     try expectEqual(@as(i32, 1), cases.prongDefer(0x74, 5)); //@H
     try expectEqual(@as(i32, 2), try cases.prongErrdefer(0x74, 1)); //@H
 }
