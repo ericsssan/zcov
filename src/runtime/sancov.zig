@@ -136,8 +136,12 @@ fn prepare() void {
 }
 
 fn writeCoverageOnExit() callconv(.c) void {
-    writeCoverage() catch |err| {
-        std.debug.print("zig-cov: failed to write coverage: {}\n", .{err});
+    writeCoverage() catch |err| switch (err) {
+        error.FileExists => std.debug.print(
+            "zig-cov: not writing coverage: {s}/coverage-{d}.zcov already exists (zig-cov never replaces a .zcov)\n",
+            .{ prepared.outDir(), std.c.getpid() },
+        ),
+        else => std.debug.print("zig-cov: failed to write coverage: {}\n", .{err}),
     };
 }
 
@@ -192,13 +196,48 @@ fn writeRaw() !void {
 }
 
 const fatal_signals = [_]std.posix.SIG{ .ABRT, .TERM };
+
+/// Which fatal signal handler writes the .zcov: 0 = none yet, 1 = the first
+/// is writing, 2 = it is done. Never reset, so only the first fatal signal
+/// writes; a later one on another thread waits for that write to finish, so
+/// the process does not die half-way through it.
+var fatal_state = std.atomic.Value(u8).init(0);
+
+extern "c" fn sched_yield() c_int;
+
+/// Run `writeFn` for the first caller only. Later callers wait until it has
+/// returned. Same-thread nesting cannot happen: the handler blocks every
+/// fatal signal while it runs (see installSignalHandlers).
+fn fatalWriteOnce(writeFn: *const fn () void) void {
+    if (fatal_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        writeFn();
+        fatal_state.store(2, .release);
+        return;
+    }
+    while (fatal_state.load(.acquire) != 2) _ = sched_yield();
+}
+
+fn fatalWrite() void {
+    writeRaw() catch |err| {
+        // stdio is not safe here; write(2) a fixed message to stderr.
+        const msg = switch (err) {
+            error.FileExists => "zig-cov: not writing coverage: the .zcov already exists (zig-cov never replaces one)\n",
+            else => "zig-cov: failed to write coverage\n",
+        };
+        _ = std.c.write(2, msg.ptr, msg.len);
+    };
+}
 /// Install the handler only where the signal still has its default action. A
 /// signal the program ignores stays ignored, and a handler the program (or a
 /// library) set up first stays in charge.
 fn installSignalHandlers() void {
+    // Block every fatal signal while the handler runs, so a second one on
+    // the same thread waits until the first handler has finished.
+    var mask = std.posix.sigemptyset();
+    for (fatal_signals) |sig| std.posix.sigaddset(&mask, sig);
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = onFatalSignal },
-        .mask = std.posix.sigemptyset(),
+        .mask = mask,
         // A write interrupted by SIGTERM-and-continue elsewhere in the
         // program should not see EINTR because of us.
         .flags = std.posix.SA.RESTART,
@@ -226,7 +265,7 @@ fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
     const saved_errno = errno_ptr.*;
     defer errno_ptr.* = saved_errno;
 
-    writeRaw() catch {};
+    fatalWriteOnce(&fatalWrite);
     const dfl: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),
@@ -331,4 +370,27 @@ test "registerAtExit is idempotent" {
     try std.testing.expect(registered);
     registerAtExit(); // must not register a second handler
     try std.testing.expect(registered);
+}
+
+var fatal_test_writes = std.atomic.Value(u32).init(0);
+fn countingWrite() void {
+    _ = fatal_test_writes.fetchAdd(1, .monotonic);
+    // Long enough that the other thread arrives while this one is writing.
+    var i: u32 = 0;
+    while (i < 1000) : (i += 1) _ = sched_yield();
+}
+
+test "two overlapping fatal signals write the .zcov only once" {
+    const saved = fatal_state.load(.monotonic);
+    defer fatal_state.store(saved, .monotonic);
+    fatal_state.store(0, .monotonic);
+    fatal_test_writes.store(0, .monotonic);
+
+    const t = try std.Thread.spawn(.{}, fatalWriteOnce, .{&countingWrite});
+    fatalWriteOnce(&countingWrite);
+    // The second caller returns only after the write is finished.
+    try std.testing.expectEqual(@as(u8, 2), fatal_state.load(.acquire));
+    t.join();
+    fatalWriteOnce(&countingWrite); // a later signal does not write either
+    try std.testing.expectEqual(@as(u32, 1), fatal_test_writes.load(.monotonic));
 }

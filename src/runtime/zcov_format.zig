@@ -38,6 +38,8 @@ pub const Header = extern struct {
 pub const WriteError = error{
     BinPathTooLong,
     CountMismatch,
+    /// A file already exists at the path. The writer never replaces one.
+    FileExists,
     WriteError,
 } || std.mem.Allocator.Error;
 
@@ -60,6 +62,10 @@ extern "c" fn fread(ptr: *anyopaque, size: usize, count: usize, stream: *CFile) 
 /// O_NOFOLLOW: if `path` is a symlink the write fails rather than going
 /// wherever the link points, so a link planted under the expected name cannot
 /// be used to overwrite another file.
+///
+/// O_EXCL: the file is created, never reused. If anything already exists at
+/// `path` (another process's .zcov, a planted file) the write fails with
+/// error.FileExists and leaves it alone.
 pub fn write(
     path: [:0]const u8,
     slide: i64,
@@ -72,10 +78,13 @@ pub fn write(
 
     const fd = std.c.open(
         path.ptr,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true },
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
         @as(c_uint, 0o644),
     );
-    if (fd < 0) return error.WriteError;
+    if (fd < 0) return switch (std.posix.errno(fd)) {
+        .EXIST => error.FileExists,
+        else => error.WriteError,
+    };
     defer _ = std.c.close(fd);
 
     const hdr = Header{
@@ -202,6 +211,7 @@ test "zcov_format write produces valid header bytes" {
     const pcs = [_]u64{ 0x1000, 0x2000, 0x3000 };
     const counts = [_]u8{ 1, 0, 7 };
     const bin = "/usr/bin/test-bin";
+    _ = std.c.unlink(path.ptr);
     try write(path, -256, bin, &pcs, &counts);
 
     const f = fopen(path.ptr, "rb") orelse return error.TestFailed;
@@ -218,6 +228,7 @@ test "zcov_format write produces valid header bytes" {
 
 test "zcov_format write empty pcs produces zero num_pcs in header" {
     const path: [:0]const u8 = "/tmp/zcov-unit-empty.zcov";
+    _ = std.c.unlink(path.ptr);
     try write(path, 0, "/bin/empty", &.{}, &.{});
 
     const f = fopen(path.ptr, "rb") orelse return error.TestFailed;
@@ -249,6 +260,7 @@ test "zcov_format round-trip: read back matches what was written" {
     const bin_in = "/usr/bin/mytest";
     const slide_in: i64 = -4096;
 
+    _ = std.c.unlink(path.ptr);
     try write(path, slide_in, bin_in, &pcs_in, &counts_in);
 
     var data = try read(alloc, io, path);
@@ -322,6 +334,7 @@ test "zcov_format round-trip preserves per-block counts" {
     // A zero count is a real miss and must survive the round trip.
     const counts_in = [_]u8{ 5, 0, 0, 255 };
 
+    _ = std.c.unlink(path.ptr);
     try write(path, 0, "/bin/x", &pcs_in, &counts_in);
     var data = try read(alloc, io, path);
     defer data.deinit();
@@ -337,6 +350,7 @@ test "zcov_format hitPcs returns only the blocks that executed" {
     const pcs_in = [_]u64{ 0x10, 0x20, 0x30, 0x40 };
     const counts_in = [_]u8{ 1, 0, 9, 0 };
 
+    _ = std.c.unlink(path.ptr);
     try write(path, 0, "/bin/x", &pcs_in, &counts_in);
     var data = try read(alloc, io, path);
     defer data.deinit();
@@ -371,9 +385,30 @@ test "zcov_format write refuses to follow a symlink and leaves its target alone"
 
     const pcs = [_]u64{0x10};
     const counts = [_]u8{1};
-    try std.testing.expectError(error.WriteError, write(link_path, 0, "/bin/x", &pcs, &counts));
+    try std.testing.expectError(error.FileExists, write(link_path, 0, "/bin/x", &pcs, &counts));
 
     var buf: [64]u8 = undefined;
     const got = try tmp.dir.readFile(io, "target", &buf);
     try std.testing.expectEqualStrings(target_data, got);
+}
+
+test "zcov_format write refuses to replace an existing file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old = "an earlier .zcov\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "coverage-1.zcov", .data = old });
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/coverage-1.zcov", .{dir_path}, 0);
+
+    const pcs = [_]u64{0x10};
+    const counts = [_]u8{1};
+    try std.testing.expectError(error.FileExists, write(path, 0, "/bin/x", &pcs, &counts));
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(old, try tmp.dir.readFile(io, "coverage-1.zcov", &buf));
 }
