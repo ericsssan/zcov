@@ -243,7 +243,7 @@ extern "c" fn pthread_atfork(
 /// Worst case: a SIGTERM or SIGABRT on one thread while another thread's write
 /// is blocked (a hung NFS mount, say) holds the process up for the full 5 s
 /// before the signal's default action runs. The .zcov is then not written
-/// (only its `.tmp` file may remain; see `zcov.tmp_suffix`), never truncated.
+/// (only its temporary `*.tmp` file may remain; see `zcov.tmp_suffix`), never truncated.
 const fatal_wait_ns: u64 = 5 * std.time.ns_per_s;
 
 /// CLOCK_MONOTONIC in nanoseconds, or null if the clock cannot be read.
@@ -555,7 +555,9 @@ test "fork() runs the registered pthread_atfork handler in the child" {
     try std.testing.expect(pid >= 0);
     if (pid == 0) std.c._exit(@intFromBool(fatal_state.load(.monotonic) != 0));
     var status: c_int = 0;
-    while (std.c.waitpid(pid, &status, 0) < 0) {}
+    while (std.c.waitpid(pid, &status, 0) < 0) {
+        if (std.posix.errno(-1) != .INTR) return error.WaitpidFailed;
+    }
     const st: u32 = @bitCast(status);
     try std.testing.expect(std.posix.W.IFEXITED(st));
     try std.testing.expectEqual(@as(u32, 0), std.posix.W.EXITSTATUS(st));
