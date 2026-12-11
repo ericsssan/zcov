@@ -267,10 +267,17 @@ fn registerAtExit() callconv(.c) void {
 /// starts does not wait for it to finish.
 fn serialize() void {
     const path = std.c.getenv("ZIG_COV_LOCK") orelse return;
+    const debug = std.c.getenv("ZIG_COV_DEBUG") != null;
     const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
-    if (fd < 0) return;
+    if (fd < 0) {
+        if (debug) std.debug.print("zig-cov[debug]: cannot open ZIG_COV_LOCK {s}: {t}; not waiting for other test processes\n", .{ path, std.posix.errno(-1) });
+        return;
+    }
     while (std.c.flock(fd, std.c.LOCK.EX) != 0) {
-        if (std.posix.errno(-1) != .INTR) break;
+        const err = std.posix.errno(-1);
+        if (err == .INTR) continue;
+        if (debug) std.debug.print("zig-cov[debug]: cannot lock ZIG_COV_LOCK {s}: {t}; not waiting for other test processes\n", .{ path, err });
+        break;
     }
     _ = unsetenv("ZIG_COV_LOCK");
     // fd stays open: closing it would release the lock.
