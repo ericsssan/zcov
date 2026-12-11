@@ -1,0 +1,207 @@
+//! Build script that `zig-cov test` runs in place of the project's build.zig,
+//! so a project does not have to add anything to its build.zig to be measured.
+//!
+//! This file is not compiled as part of zig-cov. The orchestrator embeds it,
+//! writes it next to the project's build.zig under a temporary name, and runs
+//! `zig build --build-file <that name> test -Dcoverage=true -Dcoverage-rt=<path>`.
+//! It has to sit in the project directory: `zig build` takes the directory of
+//! the build file as the build root, and a file can only import files under its
+//! own directory.
+//!
+//! It runs the project's own build function unchanged, then walks every step the
+//! project declared and instruments each test compile step it finds, with the
+//! same settings the README's manual setup uses.
+//!
+//! A project that already has the manual setup keeps it. zig-cov runs such a
+//! build.zig directly, without this script; if it gets here anyway (the option
+//! is declared in a way zig-cov's scan of build.zig misses), its build function has
+//! already seen `-Dcoverage=true` and the runtime path and instrumented what it
+//! chose to, so this script changes nothing. A build.zig that calls
+//! `b.lazyImport` cannot run under this script at all: std compares the
+//! caller's `@This()` with the build script's root, which is now this file.
+
+const std = @import("std");
+const project = @import("build.zig");
+
+pub fn build(b: *std.Build) !void {
+    const result = project.build(b);
+    if (@typeInfo(@TypeOf(result)) == .error_union) try result;
+
+    const options = &b.package.available_options_map;
+    if (options.contains("coverage-rt")) return;
+
+    // Declare the two options ourselves so `zig build` accepts them.
+    if (!options.contains("coverage")) _ = b.option(bool, "coverage", "Enable zig-cov instrumentation");
+    const rt_path = b.option([]const u8, "coverage-rt", "Path to zig-cov-rt.o") orelse return;
+
+    var walk: Walk = .{ .rt_path = rt_path };
+    for (b.package.top_level_steps.values()) |tls| try instrumentTests(b, &tls.step, &walk);
+
+    if (walk.foreign.items.len != 0) {
+        const h = b.graph.host.result;
+        std.debug.print("zig-cov: not measuring {d} test compile(s) built for a target other than this machine's ({t}-{t}-{t}):\n", .{
+            walk.foreign.items.len, h.cpu.arch, h.os.tag, h.abi,
+        });
+        for (walk.foreign.items) |line| std.debug.print("           {s}\n", .{line});
+    }
+}
+
+const Walk = struct {
+    rt_path: []const u8,
+    seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty,
+    /// "name (target)" of each test compile left alone for its target.
+    foreign: std.ArrayList([]const u8) = .empty,
+};
+
+fn instrumentTests(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
+    if ((try walk.seen.getOrPut(b.allocator, step)).found_existing) return;
+    try instrument(b, step, walk);
+    for (step.dependencies.items) |dep| try instrumentTests(b, dep, walk);
+}
+
+fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
+    const compile = step.cast(std.Build.Step.Compile) orelse return;
+    if (compile.kind != .@"test") return;
+
+    // zig-cov-rt.o is built for the host, and only binaries that run here
+    // produce coverage. A test for another target (a cross-compiled test
+    // matrix) is left as it is; it fails to link with the object otherwise.
+    // That includes a test for this machine with another C ABI (musl on a
+    // glibc system), which could run here: the object is built against the
+    // host's libc. Each one skipped is listed, so none goes missing silently.
+    const resolved = compile.root_module.resolved_target orelse return;
+    const t = resolved.result;
+    const host = b.graph.host.result;
+    if (t.cpu.arch != host.cpu.arch or t.os.tag != host.os.tag or t.abi != host.abi) {
+        const line = try std.fmt.allocPrint(b.allocator, "{s} ({t}-{t}-{t})", .{ compile.name, t.cpu.arch, t.os.tag, t.abi });
+        try walk.foreign.append(b.allocator, line);
+        return;
+    }
+
+    // A copy of the root module, used by this test alone. The root module is
+    // often shared: in the `zig init` template the exe's tests use the exe's
+    // root module, which imports the library module that is the root of the
+    // library's tests. Changing a shared module would also change the exe,
+    // and the runtime object would reach the exe's tests twice (once through
+    // their root module, once through the imported one), which fails to link
+    // with a duplicate symbol. Modules the root imports are shared, except
+    // those in an import cycle with it (see `copyRoot`); they inherit `fuzz`
+    // from the root module, so they are instrumented too.
+    const root = copyRoot(b, compile.root_module);
+    compile.root_module = root;
+
+    // Instrumentation is only emitted by the LLVM backend.
+    compile.use_llvm = true;
+    // Inline 8-bit counters plus the table of block addresses they belong to,
+    // which is what the runtime reads.
+    root.fuzz = true;
+    // The runtime writes its .zcov from a libc atexit handler.
+    root.link_libc = true;
+    root.addObjectFile(.{ .cwd_relative = walk.rt_path });
+    excludeCSources(b, root);
+}
+
+/// Copy `orig` for one test compile, together with every module it imports
+/// that imports it back (its import cycle, or itself for a self-import).
+/// Copying the root alone would leave the original reachable through that
+/// cycle, and one compile cannot hold the same file in two modules. The copies
+/// import each other where the originals did, so no original in the cycle is
+/// left in this compile's graph. Modules outside the cycle cannot reach it
+/// (they would be in it otherwise), so they are shared as they are.
+fn copyRoot(b: *std.Build, orig: *std.Build.Module) *std.Build.Module {
+    const gpa = b.allocator;
+
+    // Of the modules the root reaches, the ones that lead back to it.
+    const reachable = importGraph(gpa, orig);
+    var cycle: std.AutoArrayHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty;
+    cycle.put(gpa, orig, undefined) catch @panic("OOM");
+    var grew = true;
+    while (grew) {
+        grew = false;
+        for (reachable.keys()) |m| {
+            if (cycle.contains(m)) continue;
+            for (m.import_table.values()) |dep| {
+                if (!cycle.contains(dep)) continue;
+                cycle.put(gpa, m, undefined) catch @panic("OOM");
+                grew = true;
+                break;
+            }
+        }
+    }
+
+    for (cycle.keys(), cycle.values()) |m, *copy| {
+        const c = gpa.create(std.Build.Module) catch @panic("OOM");
+        c.* = m.*;
+        c.import_table = m.import_table.clone(gpa) catch @panic("OOM");
+        c.link_objects = m.link_objects.clone(gpa) catch @panic("OOM");
+        c.cached_graph = .{ .modules = &.{}, .names = &.{} };
+        copy.* = c;
+    }
+    for (cycle.values()) |c| {
+        for (c.import_table.values()) |*dep| {
+            if (cycle.get(dep.*)) |dep_copy| dep.* = dep_copy;
+        }
+    }
+    return cycle.get(orig).?;
+}
+
+/// Compile the C and C++ sources in a test's modules without instrumentation.
+/// With `fuzz` on, clang gives C code counters but no table of the addresses
+/// they belong to; Zig's fuzzer runtime then panics at start ("pc counters
+/// length and pcs length do not match"), and the counters would no longer
+/// line up with the table zig-cov reads. Each module that holds C sources has
+/// them moved to a module of their own that it imports, with the same C
+/// settings and `fuzz = false`. The module itself is left as it was, so its
+/// Zig code, and the modules it imports (which inherit from the root, not from
+/// it), are still measured.
+fn excludeCSources(b: *std.Build, root: *std.Build.Module) void {
+    const gpa = b.allocator;
+    for (importGraph(gpa, root).keys()) |m| {
+        // A module already set to `fuzz = false` is not instrumented, its C
+        // sources included. That covers the C modules made here: modules
+        // other than the root are shared, so a later test reaches the same
+        // ones, already split.
+        if (m.fuzz == false) continue;
+        if (hasCSources(m)) splitCSources(gpa, m);
+    }
+}
+
+/// Move `m`'s C and C++ sources to a new module, uninstrumented, that `m`
+/// imports. For a module shared with an executable this changes nothing that
+/// matters: the sources are compiled with the same settings and linked into
+/// the same binary.
+fn splitCSources(gpa: std.mem.Allocator, m: *std.Build.Module) void {
+    const c_mod = gpa.create(std.Build.Module) catch @panic("OOM");
+    c_mod.* = m.*;
+    c_mod.root_source_file = null;
+    c_mod.import_table = .empty;
+    c_mod.link_objects = .empty;
+    c_mod.cached_graph = .{ .modules = &.{}, .names = &.{} };
+    c_mod.fuzz = false;
+    var kept: std.ArrayList(std.Build.Module.LinkObject) = .empty;
+    for (m.link_objects.items) |lo| switch (lo) {
+        .c_source_file, .c_source_files => c_mod.link_objects.append(gpa, lo) catch @panic("OOM"),
+        else => kept.append(gpa, lo) catch @panic("OOM"),
+    };
+    m.link_objects = kept;
+    m.addImport("zig-cov: C sources", c_mod);
+}
+
+fn hasCSources(m: *std.Build.Module) bool {
+    for (m.link_objects.items) |lo| switch (lo) {
+        .c_source_file, .c_source_files => return true,
+        else => {},
+    };
+    return false;
+}
+
+/// `root` and every module it imports, directly or not, `root` first.
+fn importGraph(gpa: std.mem.Allocator, root: *std.Build.Module) std.AutoArrayHashMapUnmanaged(*std.Build.Module, void) {
+    var graph: std.AutoArrayHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    graph.put(gpa, root, {}) catch @panic("OOM");
+    var i: usize = 0;
+    while (i < graph.count()) : (i += 1) {
+        for (graph.keys()[i].import_table.values()) |dep| graph.put(gpa, dep, {}) catch @panic("OOM");
+    }
+    return graph;
+}

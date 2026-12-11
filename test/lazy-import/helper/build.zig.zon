@@ -1,0 +1,6 @@
+.{
+    .name = .helper,
+    .version = "0.0.0",
+    .fingerprint = 0x87377bb0ea0ecd63,
+    .paths = .{""},
+}

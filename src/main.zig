@@ -95,13 +95,10 @@ fn printUsage() void {
         \\By default only files under --project are reported (the Zig std library
         \\and out-of-tree files are hidden). Pass --include=<substr> to override.
         \\
-        \\Setup (add to your build.zig):
-        \\  const coverage = b.option(bool, "coverage", "Enable zig-cov") orelse false;
-        \\  const rt_path  = b.option([]const u8, "coverage-rt", "zig-cov-rt path") orelse null;
-        \\  if (coverage) {
-        \\      unit_tests.sanitize_coverage_trace_pc_guard = true;
-        \\      if (rt_path) |p| unit_tests.root_module.addObjectFile(.{ .cwd_relative = p });
-        \\  }
+        \\Setup: none. `zig-cov test` runs your build.zig through a wrapper that
+        \\instruments every test compile step reachable from your build steps.
+        \\A build.zig that declares the `coverage-rt` option keeps its own setup
+        \\(see the README).
         \\
     ;
     std.debug.print("{s}", .{text});
@@ -256,13 +253,18 @@ fn cmdTest(
     // Scoped so the temp dir is removed before exiting: std.process.exit does
     // not run defers.
     const exit_code: u8 = code: {
-        var run_result = try orchestrator.run(.{
+        var run_result = orchestrator.run(.{
             .project_dir = opts.project,
             .extra_args = opts.extra_args.items,
             .allocator = gpa,
             .io = io,
             .parent_environ = parent_environ,
-        });
+        }) catch |e| switch (e) {
+            // The orchestrator has said what went wrong (no build.zig, an
+            // unreadable project directory).
+            error.WrapperFailed => break :code 1,
+            else => return e,
+        };
         defer run_result.deinit();
         const test_code = run_result.test_exit_code;
 
@@ -271,7 +273,12 @@ fn cmdTest(
                 std.debug.print("zig-cov: zig build test failed (exit code {d}) and left no coverage data\n", .{test_code});
                 break :code test_code;
             }
-            std.debug.print("zig-cov: no .zcov files found — did you add the build.zig integration?\n", .{});
+            std.debug.print(
+                "zig-cov: no .zcov files found. `zig build test` ran no instrumented test binary:\n" ++
+                    "         check that the `test` step runs your tests, and if build.zig declares\n" ++
+                    "         the coverage-rt option, that it instruments them (README, Setup).\n",
+                .{},
+            );
             break :code 1;
         }
 

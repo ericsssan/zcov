@@ -308,6 +308,229 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked ({s})\n", .{ step, marked, mode });
     }
 
+    // Step 17: a project with nothing added to its build.zig is measured by
+    // `zig-cov test` alone. It has two test binaries; both must be instrumented,
+    // and the wrapper build script zig-cov writes into the project must be gone
+    // afterwards.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "zero-setup.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.zero_setup_dir, lcov_path);
+        check(code == 0, "zig-cov test on the zero-setup project exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const double = report.hits("src/lib.zig", 2) orelse fail("zero-setup: lib.zig:2 (double) missing from the report");
+        const halve = report.hits("src/lib.zig", 6) orelse fail("zero-setup: lib.zig:6 (halve) missing from the report");
+        const answer = report.hits("src/app.zig", 2) orelse fail("zero-setup: app.zig:2 (answer) missing; second test binary not measured?");
+        check(double > 0, "zero-setup: double() was tested and must be hit");
+        check(halve == 0, "zero-setup: halve() is never called and must be a miss");
+        check(answer > 0, "zero-setup: answer() was tested and must be hit");
+
+        check(!try wrapperPresent(io, build_options.zero_setup_dir), "zero-setup: the wrapper build script was left in the project");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a project with no build.zig setup is measured, both test binaries included\n", .{step});
+
+    // Step 18: a project directory zig-cov cannot write to gets no wrapper, and
+    // its own build.zig is run as before. A copy of the sample (which has the
+    // manual setup) is made read-only and must still be measured.
+    readonly: {
+        const ro_dir = try std.fs.path.join(gpa, &.{ zcov_dir, "readonly" });
+        defer gpa.free(ro_dir);
+        try copyProject(gpa, io, build_options.sample_dir, ro_dir, &.{ "build.zig", "src/math.zig", "src/root.zig" });
+        const cwd = std.Io.Dir.cwd();
+        // Iterable, so Linux opens a real descriptor rather than an O_PATH one,
+        // which fchmod rejects.
+        var dir = try cwd.openDir(io, ro_dir, .{ .iterate = true });
+        defer dir.close(io);
+        try dir.setPermissions(io, .fromMode(0o555));
+        // Writable again afterwards, so the scratch directory can be deleted.
+        defer dir.setPermissions(io, .fromMode(0o755)) catch {};
+
+        // Root ignores directory permissions; then there is nothing to test.
+        if (dir.createFile(io, "probe", .{})) |f| {
+            f.close(io);
+            dir.deleteFile(io, "probe") catch {};
+            std.debug.print("SKIP [{d}] read-only fallback: directory permissions are not enforced (running as root?)\n", .{step + 1});
+            break :readonly;
+        } else |_| {}
+
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "readonly.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, ro_dir, lcov_path);
+        check(code == 0, "zig-cov test on a read-only project with the manual setup exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const add = report.hits("src/math.zig", LINE_ADD) orelse fail("read-only: math.zig add() missing from the report");
+        check(add > 0, "read-only: add() was tested and must be hit");
+        step += 1;
+        std.debug.print("PASS [{d}] a read-only project with the manual setup falls back to its own build.zig\n", .{step});
+    }
+
+    // Step 19: Ctrl-C while the build runs must not leave the wrapper behind,
+    // and zig-cov must still die of SIGINT. The signal goes to the whole
+    // process group, as a terminal sends it.
+    {
+        const term = try interruptCli(gpa, io, init.environ_map, cli, build_options.zero_setup_dir, zcov_dir);
+        switch (term) {
+            .signal => |sig| check(sig == .INT, "an interrupted zig-cov must die of SIGINT"),
+            else => {
+                std.debug.print("interrupted zig-cov ended with {any}\n", .{term});
+                fail("an interrupted zig-cov must die of SIGINT");
+            },
+        }
+        check(!try wrapperPresent(io, build_options.zero_setup_dir), "Ctrl-C left the wrapper build script in the project");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] Ctrl-C removes the wrapper build script and still ends zig-cov with SIGINT\n", .{step});
+
+    // Step 20: one test binary failing must not cost the coverage of another.
+    // Ordering the run steps in the build graph would skip every run after a
+    // failure ("transitive failure"); the runtime's lock does not.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "mixed.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.mixed_dir, lcov_path);
+        check(code != 0, "zig-cov test must exit non-zero when one test binary fails");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const failing = report.hits("src/fails.zig", 2) orelse fail("mixed: fails.zig is missing from the report");
+        const passing = report.hits("src/passes.zig", 2) orelse fail("mixed: passes.zig is missing; did the failure stop the other binary?");
+        check(failing > 0, "mixed: the failing binary's code ran and must be hit");
+        check(passing > 0, "mixed: the passing binary's code ran and must be hit");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a failing test binary does not stop another from being measured\n", .{step});
+
+    // Step 21: a module shared between an exe, the exe's tests and a library's
+    // tests (the `zig init` layout). Each test binary gets the runtime once,
+    // and the exe, built and run in the same `zig build`, is left alone.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "shared-module.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.shared_module_dir, lcov_path);
+        check(code == 0, "zig-cov test on the shared-module project exited non-zero (duplicate runtime symbols?)");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const add = report.hits("src/root.zig", 2) orelse fail("shared-module: root.zig:2 missing from the report");
+        const twice = report.hits("src/main.zig", 8) orelse fail("shared-module: main.zig:8 missing; exe tests not measured?");
+        check(add > 0 and twice > 0, "shared-module: both test binaries' code must be hit");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a module shared by an exe and two test binaries links once per test and leaves the exe alone\n", .{step});
+
+    // Step 22: a build.zig with the optional setup that calls b.lazyImport is
+    // run directly; under the wrapper it would not compile.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "lazy-import.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.lazy_import_dir, lcov_path);
+        check(code == 0, "zig-cov test on a project using b.lazyImport exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const hits = report.hits("src/root.zig", 4) orelse fail("lazy-import: root.zig:4 missing from the report");
+        check(hits > 0, "lazy-import: the tested function must be hit");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a build.zig using b.lazyImport with the optional setup is measured\n", .{step});
+
+    // Step 23: a test matrix with a target that cannot run here. Only the host
+    // build is instrumented; the foreign one still links and is skipped.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "foreign-target.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.foreign_target_dir, lcov_path);
+        check(code == 0, "zig-cov test on a project with a foreign-target test exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const hits = report.hits("src/root.zig", 2) orelse fail("foreign-target: root.zig:2 missing from the report");
+        check(hits > 0, "foreign-target: the native tests' code must be hit");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a foreign-target test is left uninstrumented and the native one is measured\n", .{step});
+
+    // Step 24: a SIGHUP that was ignored when zig-cov started (nohup) stays
+    // ignored: the run finishes, reports and removes its wrapper.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "hup.lcov" });
+        defer gpa.free(lcov_path);
+        const term = try hangUpCli(gpa, io, init.environ_map, cli, build_options.zero_setup_dir, lcov_path);
+        switch (term) {
+            .exited => |c| check(c == 0, "zig-cov with SIGHUP ignored must still succeed"),
+            else => {
+                std.debug.print("zig-cov with SIGHUP ignored ended with {any}\n", .{term});
+                fail("zig-cov with SIGHUP ignored must not be killed by SIGHUP");
+            },
+        }
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const hits = report.hits("src/lib.zig", 2) orelse fail("hup: lib.zig:2 missing from the report");
+        check(hits > 0, "hup: the tested function must be hit");
+        check(!try wrapperPresent(io, build_options.zero_setup_dir), "hup: the wrapper build script was left in the project");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] SIGHUP ignored on entry stays ignored; the run reports and cleans up\n", .{step});
+
+    // Step 25: test root modules reached again through their own imports: a
+    // self-import, two modules importing each other (each a test root), and a
+    // third test whose root imports one of them. Each test copies the whole
+    // cycle, so no compile holds a file twice or links the runtime twice.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "import-cycle.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.import_cycle_dir, lcov_path);
+        check(code == 0, "zig-cov test on the import-cycle project exited non-zero (file exists in two modules?)");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const lines = [_]struct { []const u8, u32 }{
+            .{ "src/self.zig", 3 },
+            .{ "src/lib.zig", 3 },
+            .{ "src/lib.zig", 6 },
+            .{ "src/helper.zig", 3 },
+            .{ "src/app.zig", 3 },
+        };
+        for (lines) |l| {
+            const hits = report.hits(l[0], l[1]) orelse {
+                std.debug.print("import-cycle: {s}:{d} missing from the report\n", .{ l[0], l[1] });
+                fail("import-cycle: a tested line is missing from the report");
+            };
+            if (hits == 0) std.debug.print("import-cycle: {s}:{d} not hit\n", .{ l[0], l[1] });
+            check(hits > 0, "import-cycle: every tested line must be hit");
+        }
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] self-importing and cyclic test root modules are measured\n", .{step});
+
+    // Step 26: C sources in a test's root module and in a module it imports,
+    // which imports a plain Zig module the root imports too. The C is
+    // compiled without instrumentation; every Zig module is measured, the
+    // plain one included (it used to inherit `fuzz = false` from the C
+    // module and drop out of the report). An exe importing the C module is
+    // built and run by the same test step, uninstrumented.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "c-source.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.c_source_dir, lcov_path);
+        check(code == 0, "zig-cov test on a project with C sources exited non-zero (undefined __sanitizer_cov_trace_*, or the exe failed?)");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const lines = [_]struct { []const u8, u32 }{
+            .{ "src/root.zig", 5 },
+            .{ "src/dep.zig", 4 },
+            .{ "src/plain.zig", 2 },
+        };
+        for (lines) |l| {
+            const hits = report.hits(l[0], l[1]) orelse {
+                std.debug.print("c-source: {s}:{d} missing from the report\n", .{ l[0], l[1] });
+                fail("c-source: a Zig line run by the test is missing from the report");
+            };
+            if (hits == 0) std.debug.print("c-source: {s}:{d} not hit\n", .{ l[0], l[1] });
+            check(hits > 0, "c-source: every Zig line run by the test must be hit");
+        }
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] C sources build uninstrumented and every Zig module around them is measured\n", .{step});
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
 
@@ -343,16 +566,8 @@ fn runCli(
     const output_arg = try std.fmt.allocPrint(gpa, "--output={s}", .{lcov_path});
     defer gpa.free(output_arg);
 
-    // zig-cov finds zig on PATH; put the one running this build first.
-    var env = std.process.Environ.Map.init(gpa);
+    var env = try cliEnv(gpa, parent_env);
     defer env.deinit();
-    var it = parent_env.iterator();
-    while (it.next()) |entry| try env.put(entry.key_ptr.*, entry.value_ptr.*);
-    const zig_dir = std.fs.path.dirname(build_options.zig_exe) orelse ".";
-    const old_path = parent_env.get("PATH") orelse "";
-    const new_path = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ zig_dir, old_path });
-    defer gpa.free(new_path);
-    try env.put("PATH", new_path);
 
     std.debug.print("running: {s} test --format=lcov {s} {s}\n", .{ cli, project_arg, output_arg });
     const result = try std.process.run(gpa, io, .{
@@ -366,6 +581,141 @@ fn runCli(
         .exited => |code| code,
         else => fail("zig-cov terminated abnormally"),
     };
+}
+
+/// The parent environment with the zig running this build first on PATH, since
+/// zig-cov finds zig on PATH.
+fn cliEnv(gpa: std.mem.Allocator, parent_env: *std.process.Environ.Map) !std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(gpa);
+    errdefer env.deinit();
+    var it = parent_env.iterator();
+    while (it.next()) |entry| try env.put(entry.key_ptr.*, entry.value_ptr.*);
+    const zig_dir = std.fs.path.dirname(build_options.zig_exe) orelse ".";
+    const old_path = parent_env.get("PATH") orelse "";
+    const new_path = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ zig_dir, old_path });
+    defer gpa.free(new_path);
+    try env.put("PATH", new_path);
+    return env;
+}
+
+/// Start `zig-cov test` on `project_dir` in a process group of its own, wait
+/// until its wrapper build script exists and the build is under way, then send
+/// SIGINT to the group. Returns how zig-cov ended.
+fn interruptCli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    project_dir: []const u8,
+    scratch: []const u8,
+) !std.process.Child.Term {
+    var env = try cliEnv(gpa, parent_env);
+    defer env.deinit();
+    // zig-cov's own temp dir would outlive the interrupted run; keep it under
+    // the scratch directory, which is removed at the end.
+    try env.put("TMPDIR", scratch);
+    const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project_dir});
+    defer gpa.free(project_arg);
+
+    std.debug.print("running and interrupting: {s} test {s}\n", .{ cli, project_arg });
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ cli, "test", project_arg },
+        .environ_map = &env,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const pid = child.id.?;
+
+    // Up to a minute for the wrapper to appear.
+    var waited: usize = 0;
+    while (!try wrapperPresent(io, project_dir)) : (waited += 1) {
+        if (waited == 1200) {
+            child.kill(io);
+            fail("zig-cov never wrote its wrapper build script");
+        }
+        try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(50) }, io);
+    }
+    // Let `zig build` start before interrupting.
+    try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(500) }, io);
+    try std.posix.kill(-pid, .INT);
+    return child.wait(io);
+}
+
+/// Start `zig-cov test --format=lcov` on `project_dir` with SIGHUP ignored, as
+/// `nohup` starts it, send it SIGHUP once the build is under way, and return
+/// how it ended.
+fn hangUpCli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    project_dir: []const u8,
+    lcov_path: []const u8,
+) !std.process.Child.Term {
+    var env = try cliEnv(gpa, parent_env);
+    defer env.deinit();
+    const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project_dir});
+    defer gpa.free(project_arg);
+    const output_arg = try std.fmt.allocPrint(gpa, "--output={s}", .{lcov_path});
+    defer gpa.free(output_arg);
+
+    // An ignored disposition survives exec, so ignoring SIGHUP here while
+    // spawning hands it to zig-cov ignored.
+    const ign: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var prev: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.HUP, &ign, &prev);
+    std.debug.print("running with SIGHUP ignored, then sending it: {s} test --format=lcov {s} {s}\n", .{ cli, project_arg, output_arg });
+    var child = std.process.spawn(io, .{
+        .argv = &.{ cli, "test", "--format=lcov", project_arg, output_arg },
+        .environ_map = &env,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch |e| {
+        std.posix.sigaction(.HUP, &prev, null);
+        return e;
+    };
+    std.posix.sigaction(.HUP, &prev, null);
+
+    var waited: usize = 0;
+    while (!try wrapperPresent(io, project_dir)) : (waited += 1) {
+        if (waited == 1200) {
+            child.kill(io);
+            fail("zig-cov never wrote its wrapper build script");
+        }
+        try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(50) }, io);
+    }
+    try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(500) }, io);
+    try std.posix.kill(child.id.?, .HUP);
+    return child.wait(io);
+}
+
+/// Whether a `.zig-cov-build-*` file is in `dir_path`.
+fn wrapperPresent(io: std.Io, dir_path: []const u8) !bool {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, ".zig-cov-build-")) return true;
+    }
+    return false;
+}
+
+/// Copy `files` (paths relative to `src`) from `src` into a new directory `dest`.
+fn copyProject(gpa: std.mem.Allocator, io: std.Io, src: []const u8, dest: []const u8, files: []const []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    for (files) |f| {
+        const from = try std.fs.path.join(gpa, &.{ src, f });
+        defer gpa.free(from);
+        const to = try std.fs.path.join(gpa, &.{ dest, f });
+        defer gpa.free(to);
+        try cwd.createDirPath(io, std.fs.path.dirname(to).?);
+        try cwd.copyFile(from, cwd, to, io, .{});
+    }
 }
 
 /// The parts of an LCOV tracefile the checks above need.
