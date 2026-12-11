@@ -501,20 +501,35 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] self-importing and cyclic test root modules are measured\n", .{step});
 
-    // Step 26: C sources in a test's root module and in a module it imports.
-    // The C is compiled without instrumentation; the Zig code is measured.
+    // Step 26: C sources in a test's root module and in a module it imports,
+    // which imports a plain Zig module the root imports too. The C is
+    // compiled without instrumentation; every Zig module is measured, the
+    // plain one included (it used to inherit `fuzz = false` from the C
+    // module and drop out of the report). An exe importing the C module is
+    // built and run by the same test step, uninstrumented.
     {
         const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "c-source.lcov" });
         defer gpa.free(lcov_path);
         const code = try runCli(gpa, io, init.environ_map, cli, build_options.c_source_dir, lcov_path);
-        check(code == 0, "zig-cov test on a project with C sources exited non-zero (undefined __sanitizer_cov_trace_*?)");
+        check(code == 0, "zig-cov test on a project with C sources exited non-zero (undefined __sanitizer_cov_trace_*, or the exe failed?)");
         var report = try Lcov.load(gpa, io, lcov_path);
         defer report.deinit();
-        const hits = report.hits("src/root.zig", 4) orelse fail("c-source: root.zig:4 missing from the report");
-        check(hits > 0, "c-source: the Zig code calling C must be hit");
+        const lines = [_]struct { []const u8, u32 }{
+            .{ "src/root.zig", 5 },
+            .{ "src/dep.zig", 4 },
+            .{ "src/plain.zig", 2 },
+        };
+        for (lines) |l| {
+            const hits = report.hits(l[0], l[1]) orelse {
+                std.debug.print("c-source: {s}:{d} missing from the report\n", .{ l[0], l[1] });
+                fail("c-source: a Zig line run by the test is missing from the report");
+            };
+            if (hits == 0) std.debug.print("c-source: {s}:{d} not hit\n", .{ l[0], l[1] });
+            check(hits > 0, "c-source: every Zig line run by the test must be hit");
+        }
     }
     step += 1;
-    std.debug.print("PASS [{d}] C sources in a test's modules build and the Zig code is measured\n", .{step});
+    std.debug.print("PASS [{d}] C sources build uninstrumented and every Zig module around them is measured\n", .{step});
 
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
