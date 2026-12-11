@@ -87,6 +87,8 @@ project that has a `build.zig` with a `test` step.
    below).
 3. It deletes the wrapper when the build ends, pass or fail, and also when
    zig-cov is interrupted with Ctrl-C, SIGTERM (a cancelled CI job) or SIGHUP.
+   A signal that was ignored when zig-cov started (`nohup`, `trap '' HUP`)
+   stays ignored, and the run carries on.
 
 Your `build.zig` and the rest of the project are not modified. A process
 killed with SIGKILL, or a crash, can still leave the wrapper behind; it is safe
@@ -97,9 +99,18 @@ to delete, and you can keep it out of version control with this line in
 .zig-cov-build-*.zig
 ```
 
-If the project directory is not writable, zig-cov says so and runs
+zig-cov skips the wrapper and runs
 `zig build test -Dcoverage=true -Dcoverage-rt=<path>` on your own `build.zig`
-instead, which works when it has the optional setup below.
+in three cases:
+
+- Your `build.zig` declares the `coverage-rt` option (the optional setup
+  below). It then decides what gets instrumented, as before.
+- Your `build.zig` calls `b.lazyImport`. That call only compiles when your
+  `build.zig` is the build script `zig build` runs, so it cannot work under the
+  wrapper. Such a project needs the optional setup; without it, the run fails
+  with `invalid option: "coverage"`, after a note saying why.
+- The project directory is not writable. zig-cov says so; this, too, works
+  when the project has the optional setup.
 
 Instrumented test binaries take turns: two of them starting together race in
 Zig's fuzzer setup on macOS, and one dies with "failed to create file
@@ -112,7 +123,14 @@ for it.
 
 Arguments after `--` still go to `zig build`.
 
-The wrapper applies these settings to each test compile step:
+The wrapper applies these settings to each test compile step built for the
+machine zig-cov runs on (same CPU architecture, OS and ABI). Tests for other
+targets, as in a cross-compiled test matrix, are left as they are: the runtime
+object is built for the host, and they could not run here to produce coverage
+anyway. Each instrumented test gets its own copy of its root module, so a
+module it shares with an executable or with other tests (as in the `zig init`
+template, where the exe's tests use the exe's root module) is not changed:
+the executable is built as usual, and each test binary links the runtime once.
 
 ```zig
 unit_tests.use_llvm = true;                  // required (see note below)
@@ -150,7 +168,14 @@ if (coverage) {
 ```
 
 This snippet is optional. Earlier versions of zig-cov required it, so projects
-that have it keep working unchanged. zig-cov's own `build.zig` uses it, to keep the test
+that have it keep working unchanged.
+
+If you instrument an executable this way that starts instrumented children,
+note `ZIG_COV_LOCK`: the runtime takes the lock in a constructor before `main`
+and then removes the variable, so children started afterwards do not wait for
+it. A process that copied its environment before that constructor ran, and
+passes the copy to an instrumented child, would make the child wait for the
+parent to exit: a deadlock if the parent waits for the child. zig-cov's own `build.zig` uses it, to keep the test
 binary whose root module is the runtime itself uninstrumented.
 
 ## Usage
