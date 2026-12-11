@@ -261,7 +261,14 @@ fn setUpWrapper(
     switch (scanBuildZig(build_zig)) {
         .wrap => {},
         // The optional setup (README, Setup): build.zig instruments its tests itself.
-        .manual_setup => return null,
+        .manual_setup => {
+            std.debug.print(
+                "zig-cov: build.zig declares the coverage-rt option; running it directly, so it chooses\n" ++
+                    "         which tests are instrumented (README, Setup)\n",
+                .{},
+            );
+            return null;
+        },
         .lazy_import => {
             std.debug.print(
                 "zig-cov: build.zig uses b.lazyImport, which cannot run under zig-cov's wrapper build\n" ++
