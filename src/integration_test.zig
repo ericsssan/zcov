@@ -402,6 +402,75 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] a failing test binary does not stop another from being measured\n", .{step});
 
+    // Step 19: a module shared between an exe, the exe's tests and a library's
+    // tests (the `zig init` layout). Each test binary gets the runtime once,
+    // and the exe, built and run in the same `zig build`, is left alone.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "shared-module.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.shared_module_dir, lcov_path);
+        check(code == 0, "zig-cov test on the shared-module project exited non-zero (duplicate runtime symbols?)");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const add = report.hits("src/root.zig", 2) orelse fail("shared-module: root.zig:2 missing from the report");
+        const twice = report.hits("src/main.zig", 8) orelse fail("shared-module: main.zig:8 missing; exe tests not measured?");
+        check(add > 0 and twice > 0, "shared-module: both test binaries' code must be hit");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a module shared by an exe and two test binaries links once per test and leaves the exe alone\n", .{step});
+
+    // Step 20: a build.zig with the optional setup that calls b.lazyImport is
+    // run directly; under the wrapper it would not compile.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "lazy-import.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.lazy_import_dir, lcov_path);
+        check(code == 0, "zig-cov test on a project using b.lazyImport exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const hits = report.hits("src/root.zig", 4) orelse fail("lazy-import: root.zig:4 missing from the report");
+        check(hits > 0, "lazy-import: the tested function must be hit");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a build.zig using b.lazyImport with the optional setup is measured\n", .{step});
+
+    // Step 21: a test matrix with a target that cannot run here. Only the host
+    // build is instrumented; the foreign one still links and is skipped.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "foreign-target.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.foreign_target_dir, lcov_path);
+        check(code == 0, "zig-cov test on a project with a foreign-target test exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const hits = report.hits("src/root.zig", 2) orelse fail("foreign-target: root.zig:2 missing from the report");
+        check(hits > 0, "foreign-target: the native tests' code must be hit");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] a foreign-target test is left uninstrumented and the native one is measured\n", .{step});
+
+    // Step 22: a SIGHUP that was ignored when zig-cov started (nohup) stays
+    // ignored: the run finishes, reports and removes its wrapper.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "hup.lcov" });
+        defer gpa.free(lcov_path);
+        const term = try hangUpCli(gpa, io, init.environ_map, cli, build_options.zero_setup_dir, lcov_path);
+        switch (term) {
+            .exited => |c| check(c == 0, "zig-cov with SIGHUP ignored must still succeed"),
+            else => {
+                std.debug.print("zig-cov with SIGHUP ignored ended with {any}\n", .{term});
+                fail("zig-cov with SIGHUP ignored must not be killed by SIGHUP");
+            },
+        }
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        const hits = report.hits("src/lib.zig", 2) orelse fail("hup: lib.zig:2 missing from the report");
+        check(hits > 0, "hup: the tested function must be hit");
+        check(!try wrapperPresent(io, build_options.zero_setup_dir), "hup: the wrapper build script was left in the project");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] SIGHUP ignored on entry stays ignored; the run reports and cleans up\n", .{step});
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
 
@@ -510,6 +579,58 @@ fn interruptCli(
     // Let `zig build` start before interrupting.
     try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(500) }, io);
     try std.posix.kill(-pid, .INT);
+    return child.wait(io);
+}
+
+/// Start `zig-cov test --format=lcov` on `project_dir` with SIGHUP ignored, as
+/// `nohup` starts it, send it SIGHUP once the build is under way, and return
+/// how it ended.
+fn hangUpCli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    project_dir: []const u8,
+    lcov_path: []const u8,
+) !std.process.Child.Term {
+    var env = try cliEnv(gpa, parent_env);
+    defer env.deinit();
+    const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project_dir});
+    defer gpa.free(project_arg);
+    const output_arg = try std.fmt.allocPrint(gpa, "--output={s}", .{lcov_path});
+    defer gpa.free(output_arg);
+
+    // An ignored disposition survives exec, so ignoring SIGHUP here while
+    // spawning hands it to zig-cov ignored.
+    const ign: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var prev: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.HUP, &ign, &prev);
+    std.debug.print("running with SIGHUP ignored, then sending it: {s} test --format=lcov {s} {s}\n", .{ cli, project_arg, output_arg });
+    var child = std.process.spawn(io, .{
+        .argv = &.{ cli, "test", "--format=lcov", project_arg, output_arg },
+        .environ_map = &env,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch |e| {
+        std.posix.sigaction(.HUP, &prev, null);
+        return e;
+    };
+    std.posix.sigaction(.HUP, &prev, null);
+
+    var waited: usize = 0;
+    while (!try wrapperPresent(io, project_dir)) : (waited += 1) {
+        if (waited == 1200) {
+            child.kill(io);
+            fail("zig-cov never wrote its wrapper build script");
+        }
+        try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(50) }, io);
+    }
+    try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(500) }, io);
+    try std.posix.kill(child.id.?, .HUP);
     return child.wait(io);
 }
 
