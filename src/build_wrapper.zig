@@ -149,35 +149,42 @@ fn copyRoot(b: *std.Build, orig: *std.Build.Module) *std.Build.Module {
 /// With `fuzz` on, clang gives C code counters but no table of the addresses
 /// they belong to; Zig's fuzzer runtime then panics at start ("pc counters
 /// length and pcs length do not match"), and the counters would no longer
-/// line up with the table zig-cov reads. A module that holds C sources is set
-/// to `fuzz = false`: its C code and its own Zig code are not measured, the
-/// rest is. The root module cannot be turned off without turning off every
-/// module that inherits from it, so its C sources are moved to a module of
-/// their own that it imports, with the same C settings and `fuzz = false`.
+/// line up with the table zig-cov reads. Each module that holds C sources has
+/// them moved to a module of their own that it imports, with the same C
+/// settings and `fuzz = false`. The module itself is left as it was, so its
+/// Zig code, and the modules it imports (which inherit from the root, not from
+/// it), are still measured.
 fn excludeCSources(b: *std.Build, root: *std.Build.Module) void {
     const gpa = b.allocator;
-    // Modules other than the root are shared with other compiles. Setting
-    // `fuzz = false` on one changes nothing for a compile that is not
-    // instrumented, and every instrumented one needs it too.
-    for (importGraph(gpa, root).keys()[1..]) |m| {
-        if (hasCSources(m)) m.fuzz = false;
+    for (importGraph(gpa, root).keys()) |m| {
+        // A module already set to `fuzz = false` is not instrumented, its C
+        // sources included. That covers the C modules made here: modules
+        // other than the root are shared, so a later test reaches the same
+        // ones, already split.
+        if (m.fuzz == false) continue;
+        if (hasCSources(m)) splitCSources(gpa, m);
     }
-    if (!hasCSources(root)) return;
+}
 
+/// Move `m`'s C and C++ sources to a new module, uninstrumented, that `m`
+/// imports. For a module shared with an executable this changes nothing that
+/// matters: the sources are compiled with the same settings and linked into
+/// the same binary.
+fn splitCSources(gpa: std.mem.Allocator, m: *std.Build.Module) void {
     const c_mod = gpa.create(std.Build.Module) catch @panic("OOM");
-    c_mod.* = root.*;
+    c_mod.* = m.*;
     c_mod.root_source_file = null;
     c_mod.import_table = .empty;
     c_mod.link_objects = .empty;
     c_mod.cached_graph = .{ .modules = &.{}, .names = &.{} };
     c_mod.fuzz = false;
     var kept: std.ArrayList(std.Build.Module.LinkObject) = .empty;
-    for (root.link_objects.items) |lo| switch (lo) {
+    for (m.link_objects.items) |lo| switch (lo) {
         .c_source_file, .c_source_files => c_mod.link_objects.append(gpa, lo) catch @panic("OOM"),
         else => kept.append(gpa, lo) catch @panic("OOM"),
     };
-    root.link_objects = kept;
-    root.addImport("zig-cov: C sources", c_mod);
+    m.link_objects = kept;
+    m.addImport("zig-cov: C sources", c_mod);
 }
 
 fn hasCSources(m: *std.Build.Module) bool {
