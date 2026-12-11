@@ -308,7 +308,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked ({s})\n", .{ step, marked, mode });
     }
 
-    // Step 15: a project with nothing added to its build.zig is measured by
+    // Step 17: a project with nothing added to its build.zig is measured by
     // `zig-cov test` alone. It has two test binaries; both must be instrumented,
     // and the wrapper build script zig-cov writes into the project must be gone
     // afterwards.
@@ -331,7 +331,7 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] a project with no build.zig setup is measured, both test binaries included\n", .{step});
 
-    // Step 16: a project directory zig-cov cannot write to gets no wrapper, and
+    // Step 18: a project directory zig-cov cannot write to gets no wrapper, and
     // its own build.zig is run as before. A copy of the sample (which has the
     // manual setup) is made read-only and must still be measured.
     readonly: {
@@ -367,7 +367,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PASS [{d}] a read-only project with the manual setup falls back to its own build.zig\n", .{step});
     }
 
-    // Step 17: Ctrl-C while the build runs must not leave the wrapper behind,
+    // Step 19: Ctrl-C while the build runs must not leave the wrapper behind,
     // and zig-cov must still die of SIGINT. The signal goes to the whole
     // process group, as a terminal sends it.
     {
@@ -384,7 +384,7 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] Ctrl-C removes the wrapper build script and still ends zig-cov with SIGINT\n", .{step});
 
-    // Step 18: one test binary failing must not cost the coverage of another.
+    // Step 20: one test binary failing must not cost the coverage of another.
     // Ordering the run steps in the build graph would skip every run after a
     // failure ("transitive failure"); the runtime's lock does not.
     {
@@ -402,7 +402,7 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] a failing test binary does not stop another from being measured\n", .{step});
 
-    // Step 19: a module shared between an exe, the exe's tests and a library's
+    // Step 21: a module shared between an exe, the exe's tests and a library's
     // tests (the `zig init` layout). Each test binary gets the runtime once,
     // and the exe, built and run in the same `zig build`, is left alone.
     {
@@ -419,7 +419,7 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] a module shared by an exe and two test binaries links once per test and leaves the exe alone\n", .{step});
 
-    // Step 20: a build.zig with the optional setup that calls b.lazyImport is
+    // Step 22: a build.zig with the optional setup that calls b.lazyImport is
     // run directly; under the wrapper it would not compile.
     {
         const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "lazy-import.lcov" });
@@ -434,7 +434,7 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] a build.zig using b.lazyImport with the optional setup is measured\n", .{step});
 
-    // Step 21: a test matrix with a target that cannot run here. Only the host
+    // Step 23: a test matrix with a target that cannot run here. Only the host
     // build is instrumented; the foreign one still links and is skipped.
     {
         const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "foreign-target.lcov" });
@@ -449,7 +449,7 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] a foreign-target test is left uninstrumented and the native one is measured\n", .{step});
 
-    // Step 22: a SIGHUP that was ignored when zig-cov started (nohup) stays
+    // Step 24: a SIGHUP that was ignored when zig-cov started (nohup) stays
     // ignored: the run finishes, reports and removes its wrapper.
     {
         const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "hup.lcov" });
@@ -471,7 +471,7 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] SIGHUP ignored on entry stays ignored; the run reports and cleans up\n", .{step});
 
-    // Step 23: test root modules reached again through their own imports: a
+    // Step 25: test root modules reached again through their own imports: a
     // self-import, two modules importing each other (each a test root), and a
     // third test whose root imports one of them. Each test copies the whole
     // cycle, so no compile holds a file twice or links the runtime twice.
@@ -501,7 +501,7 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] self-importing and cyclic test root modules are measured\n", .{step});
 
-    // Step 24: C sources in a test's root module and in a module it imports.
+    // Step 26: C sources in a test's root module and in a module it imports.
     // The C is compiled without instrumentation; the Zig code is measured.
     {
         const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "c-source.lcov" });
