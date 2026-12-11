@@ -101,16 +101,20 @@ to delete, and you can keep it out of version control with this line in
 
 zig-cov skips the wrapper and runs
 `zig build test -Dcoverage=true -Dcoverage-rt=<path>` on your own `build.zig`
-in three cases:
+in these cases:
 
 - Your `build.zig` declares the `coverage-rt` option (the optional setup
-  below). It then decides what gets instrumented, as before.
+  below): zig-cov looks for the string literal `"coverage-rt"` outside
+  comments. Your build then decides what gets instrumented, as before.
 - Your `build.zig` calls `b.lazyImport`. That call only compiles when your
   `build.zig` is the build script `zig build` runs, so it cannot work under the
   wrapper. Such a project needs the optional setup; without it, the run fails
   with `invalid option: "coverage"`, after a note saying why.
-- The project directory is not writable. zig-cov says so; this, too, works
-  when the project has the optional setup.
+- The project directory is not writable, or zig-cov cannot open it to clean
+  up after a signal. zig-cov says so; this, too, works when the project has
+  the optional setup.
+- Your `build.zig` is over 16 MiB, too large for zig-cov to check. zig-cov
+  says so.
 
 Instrumented test binaries take turns: two of them starting together race in
 Zig's fuzzer setup on macOS, and one dies with "failed to create file
@@ -127,10 +131,16 @@ The wrapper applies these settings to each test compile step built for the
 machine zig-cov runs on (same CPU architecture, OS and ABI). Tests for other
 targets, as in a cross-compiled test matrix, are left as they are: the runtime
 object is built for the host, and they could not run here to produce coverage
-anyway. Each instrumented test gets its own copy of its root module, so a
+anyway. zig-cov lists the ones it leaves out. That includes a test for this
+machine built for another C ABI (`-Dtarget=native-native-musl` on a glibc
+system), which could run here but would link the runtime against the wrong
+libc. Each instrumented test gets its own copy of its root module, so a
 module it shares with an executable or with other tests (as in the `zig init`
 template, where the exe's tests use the exe's root module) is not changed:
 the executable is built as usual, and each test binary links the runtime once.
+If the root module imports itself, or sits in an import cycle, the modules in
+that cycle are copied with it. C and C++ sources are compiled without
+instrumentation (see Limitations).
 
 ```zig
 unit_tests.use_llvm = true;                  // required (see note below)
@@ -433,6 +443,7 @@ zig build bench
 
   On a hand-labelled fixture of 164 lines (Debug, identical on macOS and Linux, AArch64 and x86-64), zig-cov misreports one line, a loop body that ran exactly 256 times, and leaves out 16 it cannot settle, 13 of them in switch prongs. Address order alone misreported 34, 7 of them untested lines reported as covered. The integration test pins these cases (`test/accuracy`).
 - **No function coverage.** The Functions column reads "not measured".
+- **C and C++ sources are not measured.** With `fuzz` on, C code fails to link (`undefined symbol: __sanitizer_cov_trace_const_cmp4`). Supplying those callbacks does not help: clang gives C code counters but no table of the addresses they belong to, and Zig's fuzzer runtime stops the test at start ("pc counters length and pcs length do not match"). zig-cov therefore sets `fuzz = false` on each module that has C sources (and moves a test root module's C sources to a module of their own), so the test builds and runs: its Zig code is measured, except the Zig code of a non-root module that has C sources. With the optional setup you do this yourself: set `fuzz = false` on modules with C sources, and keep C sources out of an instrumented root module.
 - **No Windows support yet.** Three concrete gaps need fixing before Windows works:
   1. `std.debug.Info.load` only handles `.elf` and `.macho` — `.coff` (Windows PE) hits an `UnsupportedDebugInfo` error at runtime (`src/dwarf/resolver.zig`)
   2. The per-run temp directory is created with POSIX permissions (0700) under `$TMPDIR` or `/tmp` (`src/build_orchestrator.zig:201`)
