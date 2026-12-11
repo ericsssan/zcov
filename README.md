@@ -70,6 +70,20 @@ zig build -Doptimize=ReleaseSafe
 
 Copy both to a directory on your `$PATH` (they must stay in the same directory).
 
+To see what it produces before setting up your own project, run the demo from
+the checkout:
+
+```sh
+scripts/demo.sh
+```
+
+It builds zig-cov, runs the sample project's tests (`test/sample`) under
+coverage, and prints the summary table, part of the JSON, the lines LCOV
+records as missed, and where the HTML page is. It also shows `--fail-under`
+failing the run. The reports are written to `zig-out/demo/`. Each step reruns
+the sample's tests, so it takes a minute or two. Arguments are passed to
+`zig build`, e.g. `scripts/demo.sh -j4`.
+
 ## Setup
 
 Add to your `build.zig`:
