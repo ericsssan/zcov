@@ -109,10 +109,6 @@ const Prepared = struct {
 };
 var prepared: Prepared = .{};
 
-/// Set while a .zcov is being written, so a signal that arrives during the
-/// exit-time write does not start a second writer on the same file.
-var writing = std.atomic.Value(bool).init(false);
-
 fn prepare() void {
     // Nothing to record in an uninstrumented binary; leave the process alone.
     if (counters().len == 0) return;
@@ -136,9 +132,28 @@ fn prepare() void {
 }
 
 fn writeCoverageOnExit() callconv(.c) void {
+    exitWrite(&exitWriteReport);
+}
+
+/// The exit-time write goes through the same once-only gate as the fatal
+/// signal handler, so a SIGTERM/SIGABRT that arrives on another thread while
+/// it runs waits for the .zcov to be complete before the process dies, and
+/// does not write a second one. Fatal signals are blocked on this thread for
+/// the duration, so one aimed at this thread is held until the write is done
+/// and is then delivered (the handler sees the write finished and re-raises).
+fn exitWrite(writeFn: *const fn () void) void {
+    var mask = std.posix.sigemptyset();
+    for (fatal_signals) |sig| std.posix.sigaddset(&mask, sig);
+    var old = std.posix.sigemptyset();
+    _ = std.c.pthread_sigmask(std.posix.SIG.BLOCK, &mask, &old);
+    defer _ = std.c.pthread_sigmask(std.posix.SIG.SETMASK, &old, &old);
+    _ = fatalWriteOnce(writeFn, fatal_wait_yields);
+}
+
+fn exitWriteReport() void {
     writeCoverage() catch |err| switch (err) {
         error.FileExists => std.debug.print(
-            "zig-cov: not writing coverage: {s}/coverage-{d}.zcov already exists (zig-cov never replaces a .zcov)\n",
+            "zig-cov: not writing coverage: {s}/coverage-{d}.zcov already exists (zig-cov never replaces a .zcov; delete it or use a clean directory)\n",
             .{ prepared.outDir(), std.c.getpid() },
         ),
         else => std.debug.print("zig-cov: failed to write coverage: {}\n", .{err}),
@@ -178,8 +193,6 @@ fn writeRaw() !void {
     const cntrs = counters();
     const pcs = blockPcs();
     if (cntrs.len == 0 or cntrs.len != pcs.len) return;
-    if (writing.swap(true, .acquire)) return; // another writer is running
-    defer writing.store(false, .release);
 
     // The PID is taken now, not at startup, so a forked child that exits
     // writes its own file instead of overwriting its parent's.
@@ -197,31 +210,42 @@ fn writeRaw() !void {
 
 const fatal_signals = [_]std.posix.SIG{ .ABRT, .TERM };
 
-/// Which fatal signal handler writes the .zcov: 0 = none yet, 1 = the first
-/// is writing, 2 = it is done. Never reset, so only the first fatal signal
-/// writes; a later one on another thread waits for that write to finish, so
-/// the process does not die half-way through it.
+/// Who writes the .zcov: 0 = nobody yet, 1 = the first writer (the exit path
+/// or a fatal signal handler) is writing, 2 = it is done. Never reset, so the
+/// file is written once; a later fatal signal on another thread waits for
+/// that write to finish, so the process does not die half-way through it.
 var fatal_state = std.atomic.Value(u8).init(0);
 
 extern "c" fn sched_yield() c_int;
 
+/// How many times a later caller yields while waiting for the writer before it
+/// gives up. Bounded so a writer that is stuck, or one this thread interrupted
+/// (abort() raised from inside the write re-enters the handler on the same
+/// thread), turns into a crash, not a hang.
+const fatal_wait_yields: u32 = 1 << 20;
+
 /// Run `writeFn` for the first caller only. Later callers wait until it has
-/// returned. Same-thread nesting cannot happen: the handler blocks every
-/// fatal signal while it runs (see installSignalHandlers).
-fn fatalWriteOnce(writeFn: *const fn () void) void {
+/// returned, or until `max_yields` yields have passed. Returns whether the
+/// write is known to be finished.
+fn fatalWriteOnce(writeFn: *const fn () void, max_yields: u32) bool {
     if (fatal_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
         writeFn();
         fatal_state.store(2, .release);
-        return;
+        return true;
     }
-    while (fatal_state.load(.acquire) != 2) _ = sched_yield();
+    var i: u32 = 0;
+    while (fatal_state.load(.acquire) != 2) : (i += 1) {
+        if (i >= max_yields) return false;
+        _ = sched_yield();
+    }
+    return true;
 }
 
 fn fatalWrite() void {
     writeRaw() catch |err| {
         // stdio is not safe here; write(2) a fixed message to stderr.
         const msg = switch (err) {
-            error.FileExists => "zig-cov: not writing coverage: the .zcov already exists (zig-cov never replaces one)\n",
+            error.FileExists => "zig-cov: not writing coverage: the .zcov already exists (zig-cov never replaces one; delete it or use a clean directory)\n",
             else => "zig-cov: failed to write coverage\n",
         };
         _ = std.c.write(2, msg.ptr, msg.len);
@@ -265,7 +289,7 @@ fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
     const saved_errno = errno_ptr.*;
     defer errno_ptr.* = saved_errno;
 
-    fatalWriteOnce(&fatalWrite);
+    _ = fatalWriteOnce(&fatalWrite, fatal_wait_yields);
     const dfl: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),
@@ -386,11 +410,49 @@ test "two overlapping fatal signals write the .zcov only once" {
     fatal_state.store(0, .monotonic);
     fatal_test_writes.store(0, .monotonic);
 
-    const t = try std.Thread.spawn(.{}, fatalWriteOnce, .{&countingWrite});
-    fatalWriteOnce(&countingWrite);
+    const t = try std.Thread.spawn(.{}, signalWhileWriting, .{});
+    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_yields));
     // The second caller returns only after the write is finished.
     try std.testing.expectEqual(@as(u8, 2), fatal_state.load(.acquire));
     t.join();
-    fatalWriteOnce(&countingWrite); // a later signal does not write either
+    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_yields)); // a later signal does not write either
     try std.testing.expectEqual(@as(u32, 1), fatal_test_writes.load(.monotonic));
+}
+
+fn signalWhileWriting() void {
+    _ = fatalWriteOnce(&countingWrite, fatal_wait_yields);
+}
+
+test "a fatal signal during the exit-time write waits for it and does not write again" {
+    const saved = fatal_state.load(.monotonic);
+    defer fatal_state.store(saved, .monotonic);
+    fatal_state.store(0, .monotonic);
+    fatal_test_writes.store(0, .monotonic);
+
+    // The exit path takes the gate first; the "signal handler" on another
+    // thread starts while the exit write is still yielding.
+    exitWrite(&countingWrite);
+    const t = try std.Thread.spawn(.{}, signalWhileWriting, .{});
+    t.join();
+    try std.testing.expectEqual(@as(u8, 2), fatal_state.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), fatal_test_writes.load(.monotonic));
+
+    // And the other order: the handler waits on an exit write in progress.
+    fatal_state.store(0, .monotonic);
+    fatal_test_writes.store(0, .monotonic);
+    const w = try std.Thread.spawn(.{}, exitWrite, .{&countingWrite});
+    while (fatal_state.load(.acquire) == 0) _ = sched_yield();
+    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_yields));
+    try std.testing.expectEqual(@as(u8, 2), fatal_state.load(.acquire));
+    w.join();
+    try std.testing.expectEqual(@as(u32, 1), fatal_test_writes.load(.monotonic));
+}
+
+test "the fatal-handler wait gives up on a writer that never finishes" {
+    const saved = fatal_state.load(.monotonic);
+    defer fatal_state.store(saved, .monotonic);
+    fatal_state.store(1, .monotonic); // a writer that is stuck (or this thread, re-entered)
+    fatal_test_writes.store(0, .monotonic);
+    try std.testing.expect(!fatalWriteOnce(&countingWrite, 100));
+    try std.testing.expectEqual(@as(u32, 0), fatal_test_writes.load(.monotonic));
 }
