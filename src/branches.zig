@@ -125,6 +125,8 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []bool) voi
     var depth: u32 = 0; // ( and [ nesting
     var cond_depth: ?u32 = null; // depth at the `(` of an if/while/for condition
     var await_cond = false; // just saw if/while/for, expecting `(`
+    var bdepth: u32 = 0; // { nesting
+    var defer_level: ?u32 = null; // brace depth of a `defer`/`errdefer` statement in progress
 
     while (next < positions.len) {
         const t = tok.next();
@@ -143,9 +145,21 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []bool) voi
         switch (t.tag) {
             .eof => break,
             .semicolon, .l_brace, .r_brace, .equal_angle_bracket_right => {
-                nested = false;
+                if (t.tag == .l_brace) bdepth += 1;
+                if (t.tag == .r_brace) bdepth -|= 1;
                 cond_depth = null;
                 await_cond = false;
+                if (defer_level) |lvl| {
+                    // Inside a deferred expression or block: still nested.
+                    const ends = (t.tag == .semicolon and bdepth == lvl) or (t.tag == .r_brace and bdepth == lvl);
+                    if (!ends) continue;
+                    defer_level = null;
+                }
+                nested = false;
+            },
+            .keyword_defer, .keyword_errdefer => {
+                nested = true;
+                defer_level = bdepth;
             },
             .comma => if (depth == 0) {
                 nested = false;
@@ -340,4 +354,32 @@ test "markNested: guards and trys inside a statement are nested" {
     var got: [ps.len]bool = undefined;
     markNested(src, &ps, &got);
     try std.testing.expectEqualSlices(bool, &.{ false, true, false, true, false, false, true, false }, &got);
+}
+
+test "markNested: a deferred statement is nested until it ends" {
+    const src =
+        \\fn f(op: u8, len: usize) !i32 {
+        \\    switch (op) {
+        \\        1 => {
+        \\            defer sink += 1;
+        \\            errdefer {
+        \\                sink += 2;
+        \\            }
+        \\            if (len < 2) return -1;
+        \\            return 1;
+        \\        },
+        \\        else => return 0,
+        \\    }
+        \\}
+    ;
+    const ps = [_]Pos{
+        .{ .line = 4, .column = 13 }, // `defer`
+        .{ .line = 4, .column = 19 }, // the deferred expression
+        .{ .line = 6, .column = 17 }, // inside the errdefer block
+        .{ .line = 8, .column = 13 }, // the guard after both: a statement again
+        .{ .line = 9, .column = 13 }, // `return 1`
+    };
+    var got: [ps.len]bool = undefined;
+    markNested(src, &ps, &got);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true, false, false }, &got);
 }
