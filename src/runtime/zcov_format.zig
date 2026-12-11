@@ -18,6 +18,7 @@
 //! block boundaries so an executed block can be expanded across its lines.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const magic: [4]u8 = "ZCOV".*;
 pub const version: u32 = 2;
@@ -50,22 +51,63 @@ extern "c" fn fclose(stream: *CFile) c_int;
 extern "c" fn fwrite(ptr: *const anyopaque, size: usize, count: usize, stream: *CFile) usize;
 extern "c" fn fread(ptr: *anyopaque, size: usize, count: usize, stream: *CFile) usize;
 
+/// Suffix of the temporary file a .zcov is written to before it is moved into
+/// place: `coverage-<pid>.zcov` is first written as
+/// `coverage-<pid>.zcov.<unique>.tmp`, where `<unique>` is the monotonic clock
+/// in hex (plus a retry count), so two writers with the same PID (containers in
+/// different PID namespaces sharing one output directory) never share a
+/// temporary file. The name does not end in `.zcov`, so directory scans that
+/// collect `*.zcov` never pick up a file that is still being written, or one
+/// left behind by a process that was killed mid-write (SIGKILL, or a writer
+/// stuck past the fatal-signal deadline). Such a leftover is harmless: nothing
+/// reads it and no writer ever touches another writer's temporary file. It can
+/// be deleted at any time with `rm coverage-*.zcov.*.tmp`.
+pub const tmp_suffix = ".tmp";
+
 /// Write a .zcov file to `path`. `pcs` are the runtime (slid) addresses of every
 /// instrumented block and `counts` their execution counts, index for index.
 /// `slide` is the ASLR slide for the current process.
 /// `bin_path` is the absolute path to the test binary.
 /// Note: path must be null-terminated (caller provides a buf with room for sentinel).
 ///
-/// Uses only open(2), write(2) and close(2), with no allocation and no stdio
+/// Uses only open(2), write(2), close(2), fstat(2)/fstatat(2) (statx(2) on
+/// Linux), link(2), unlink(2), faccessat(2), clock_gettime(2) and
+/// renameat2(2) / renamex_np(2) / rename(2), with no allocation and no stdio
 /// buffering, so the runtime can call it from a signal handler.
 ///
-/// O_NOFOLLOW: if `path` is a symlink the write fails rather than going
-/// wherever the link points, so a link planted under the expected name cannot
-/// be used to overwrite another file.
+/// The data goes to a temporary name unique to this writer (see `tmp_suffix`)
+/// and is moved to `path` only once complete, so a partial file is never
+/// visible under the final name. The temporary file is created with O_EXCL and
+/// a name already in use is never removed: the writer picks another name.
 ///
-/// O_EXCL: the file is created, never reused. If anything already exists at
-/// `path` (another process's .zcov, a planted file) the write fails with
-/// error.FileExists and leaves it alone.
+/// O_NOFOLLOW: if the temporary name is a symlink the write fails rather than
+/// going wherever the link points.
+///
+/// Before the move, the file at the temporary name is checked (by device and
+/// inode, without following symlinks) to be the one this writer opened; if it
+/// was replaced, nothing is published. This narrows but does not close the
+/// window between the check and link(2): someone with write access to the
+/// directory could still swap the temporary name in between. The same holds
+/// for the unlink in abort and the unlink of the temporary name after a
+/// successful link. On Linux the check uses statx(2) and falls back to
+/// fstat(2)/fstatat(2) where statx fails with ENOSYS or EPERM (kernels before
+/// 4.11, older container seccomp profiles).
+///
+/// Never replaces: if anything already exists at `path` (another process's
+/// .zcov, a planted file or symlink) the write fails with error.FileExists and
+/// leaves it alone. The move is link(2), which fails rather than replace. On a
+/// filesystem without hard links it falls back to a rename that refuses to
+/// replace (renameat2(RENAME_NOREPLACE) on Linux, renamex_np(RENAME_EXCL) on
+/// macOS); only where that is unsupported too (ENOSYS, EINVAL, ENOTSUP) does
+/// it check, without following symlinks, that `path` does not exist and then
+/// rename(2). That last fallback is racy: a file created at `path` between the
+/// check and the rename is replaced.
+///
+/// The early check for an existing `path` at the start is only an
+/// optimisation and treats any error other than "exists" as absent (musl's
+/// faccessat(AT_SYMLINK_NOFOLLOW) returns EINVAL on kernels before 5.8); link
+/// and the no-replace rename are what decide. Only the racy last fallback
+/// fails closed when it cannot tell whether `path` exists.
 pub fn write(
     path: [:0]const u8,
     slide: i64,
@@ -76,35 +118,298 @@ pub fn write(
     if (bin_path.len > std.math.maxInt(u16)) return error.BinPathTooLong;
     if (pcs.len != counts.len) return error.CountMismatch;
 
-    const fd = std.c.open(
-        path.ptr,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
-        @as(c_uint, 0o644),
-    );
-    if (fd < 0) return switch (std.posix.errno(fd)) {
-        .EXIST => error.FileExists,
-        else => error.WriteError,
-    };
-    errdefer {
-        // Leave no truncated .zcov behind; close and unlink are both
-        // async-signal-safe. The file is ours: O_EXCL just created it.
-        _ = std.c.close(fd);
-        _ = std.c.unlink(path.ptr);
+    // Refuse early, before writing anything, if the final name is taken.
+    // Best effort only: on any error carry on, publish decides.
+    if (existsNoFollow(path) catch false) return error.FileExists;
+
+    var tmp = try TmpFile.create(path);
+    errdefer tmp.abort();
+    try tmp.writeBody(slide, bin_path, pcs, counts);
+    try tmp.commit(path);
+}
+
+/// A temporary file owned by one writer, from creation to publication.
+const TmpFile = struct {
+    buf: [std.fs.max_path_bytes + 40]u8,
+    len: usize,
+    fd: std.c.fd_t,
+    /// Whether the temporary name still names this writer's file (false once
+    /// it has been moved into place, or found to have been replaced).
+    owns_name: bool,
+
+    /// Names tried before giving up when every one is taken.
+    const max_attempts = 64;
+
+    fn name(self: *const TmpFile) [:0]const u8 {
+        return self.buf[0..self.len :0];
     }
 
-    const hdr = Header{
-        .magic = magic,
-        .version = version,
-        .slide = slide,
-        .num_pcs = @intCast(pcs.len),
-        .bin_path_len = @intCast(bin_path.len),
-    };
+    fn create(path: [:0]const u8) WriteError!TmpFile {
+        var self: TmpFile = undefined;
+        // path ++ "." ++ up to 16 hex digits ++ "." ++ up to 2 hex digits ++ ".tmp" ++ NUL
+        if (path.len + 1 + 16 + 1 + 2 + tmp_suffix.len + 1 > self.buf.len) return error.WriteError;
+        const flags: std.c.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true };
+        const base = uniqueSeed();
+        var attempt: u64 = 0;
+        while (attempt < max_attempts) : (attempt += 1) {
+            var n: usize = 0;
+            @memcpy(self.buf[0..path.len], path);
+            n = path.len;
+            self.buf[n] = '.';
+            n += 1;
+            n += writeHex(self.buf[n..], base);
+            self.buf[n] = '.';
+            n += 1;
+            n += writeHex(self.buf[n..], attempt);
+            @memcpy(self.buf[n..][0..tmp_suffix.len], tmp_suffix);
+            n += tmp_suffix.len;
+            self.buf[n] = 0;
+            self.len = n;
+            const fd = std.c.open(self.name().ptr, flags, @as(c_uint, 0o644));
+            if (fd >= 0) {
+                self.fd = fd;
+                self.owns_name = true;
+                return self;
+            }
+            // The name belongs to someone else (another writer, a leftover,
+            // or a planted file): never remove it, try another name.
+            if (std.posix.errno(fd) != .EXIST) return error.WriteError;
+        }
+        return error.WriteError;
+    }
 
-    try writeAll(fd, std.mem.asBytes(&hdr));
-    try writeAll(fd, bin_path);
-    try writeAll(fd, std.mem.sliceAsBytes(pcs));
-    try writeAll(fd, counts);
-    _ = std.c.close(fd);
+    fn writeBody(self: *TmpFile, slide: i64, bin_path: []const u8, pcs: []const u64, counts: []const u8) WriteError!void {
+        const hdr = Header{
+            .magic = magic,
+            .version = version,
+            .slide = slide,
+            .num_pcs = @intCast(pcs.len),
+            .bin_path_len = @intCast(bin_path.len),
+        };
+        try writeAll(self.fd, std.mem.asBytes(&hdr));
+        try writeAll(self.fd, bin_path);
+        try writeAll(self.fd, std.mem.sliceAsBytes(pcs));
+        try writeAll(self.fd, counts);
+    }
+
+    /// Move the complete file to `path` without replacing anything there.
+    fn commit(self: *TmpFile, path: [:0]const u8) WriteError!void {
+        if (!self.nameIsOurs()) {
+            // Someone replaced our temporary name; do not publish it, and do
+            // not unlink what is there now.
+            self.owns_name = false;
+            return error.WriteError;
+        }
+        try publish(self.name(), path);
+        self.owns_name = false;
+        // The file is published: a close error can no longer be reported as
+        // a failed write (all data went through write(2) already).
+        _ = std.c.close(self.fd);
+        self.fd = -1;
+    }
+
+    /// Close the file and remove this writer's own temporary name, never one
+    /// that now names another file. close and unlink are async-signal-safe.
+    fn abort(self: *TmpFile) void {
+        if (self.owns_name and self.nameIsOurs()) _ = std.c.unlink(self.name().ptr);
+        self.owns_name = false;
+        if (self.fd >= 0) _ = std.c.close(self.fd);
+        self.fd = -1;
+    }
+
+    fn nameIsOurs(self: *const TmpFile) bool {
+        const a = fdId(self.fd) orelse return false;
+        const b = pathIdNoFollow(self.name()) orelse return false;
+        return a.dev == b.dev and a.ino == b.ino;
+    }
+};
+
+/// A seed for temporary names: CLOCK_MONOTONIC in nanoseconds. If the clock
+/// cannot be read, a per-writer value instead (pid, plus the address of a
+/// stack variable, which differs per thread), so leftovers from earlier runs
+/// do not all collide with the names this writer tries.
+fn uniqueSeed() u64 {
+    var ts: std.c.timespec = undefined;
+    if (!(builtin.is_test and test_hooks.clock_fails) and
+        std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0)
+        return @as(u64, @intCast(ts.sec)) *% std.time.ns_per_s +% @as(u64, @intCast(ts.nsec));
+    return fallbackSeed(&ts);
+}
+
+fn fallbackSeed(stack_addr: *const anyopaque) u64 {
+    const pid: u64 = @intCast(std.c.getpid());
+    var x = (pid << 40) ^ @as(u64, @intFromPtr(stack_addr));
+    // splitmix64 finaliser
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+    return x ^ (x >> 31);
+}
+
+/// Errors forced in tests to exercise the fallbacks.
+const test_hooks = struct {
+    var statx_errno: ?linux.E = null;
+    var faccessat_errno: ?std.posix.E = null;
+    var clock_fails: bool = false;
+};
+
+/// Lowercase hex of `v` into `out`, no leading zeros; returns the length.
+fn writeHex(out: []u8, v: u64) usize {
+    var tmp: [16]u8 = undefined;
+    var x = v;
+    var n: usize = 0;
+    while (true) {
+        tmp[n] = "0123456789abcdef"[@intCast(x & 0xf)];
+        n += 1;
+        x >>= 4;
+        if (x == 0) break;
+    }
+    for (0..n) |i| out[i] = tmp[n - 1 - i];
+    return n;
+}
+
+const FileId = struct { dev: u64, ino: u64 };
+const linux = std.os.linux;
+
+fn fdId(fd: std.c.fd_t) ?FileId {
+    if (fd < 0) return null;
+    return statId(fd, "", true).ok() catch null;
+}
+
+fn pathIdNoFollow(path: [:0]const u8) ?FileId {
+    return statId(std.c.AT.FDCWD, path.ptr, false).ok() catch null;
+}
+
+/// Device and inode of `fd` (when `of_fd`) or of `path` relative to `dirfd`
+/// without following a final symlink, or the errno on failure.
+const StatResult = union(enum) {
+    id: FileId,
+    err: std.posix.E,
+    fn ok(self: StatResult) error{Failed}!FileId {
+        return switch (self) {
+            .id => |id| id,
+            .err => error.Failed,
+        };
+    }
+};
+
+fn statId(dirfd: std.c.fd_t, path: [*:0]const u8, of_fd: bool) StatResult {
+    if (builtin.os.tag == .linux) {
+        const flags: u32 = if (of_fd) linux.AT.EMPTY_PATH else linux.AT.SYMLINK_NOFOLLOW;
+        var stx: linux.Statx = undefined;
+        const e: linux.E = if (builtin.is_test and test_hooks.statx_errno != null)
+            test_hooks.statx_errno.?
+        else
+            linux.errno(linux.statx(dirfd, path, flags, .{ .INO = true }, &stx));
+        switch (e) {
+            .SUCCESS => return .{ .id = .{ .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor, .ino = stx.ino } },
+            // No statx (kernel before 4.11) or blocked by seccomp: use fstat.
+            .NOSYS, .PERM => {},
+            else => return .{ .err = @fromBackingInt(@intCast(@backingInt(e))) },
+        }
+        return newfstatatId(dirfd, if (of_fd) "" else path, flags);
+    }
+    var st: std.c.Stat = undefined;
+    const rc = if (of_fd) std.c.fstat(dirfd, &st) else std.c.fstatat(dirfd, path, &st, std.c.AT.SYMLINK_NOFOLLOW);
+    if (rc != 0) return .{ .err = std.posix.errno(rc) };
+    return .{ .id = .{ .dev = @bitCast(@as(i64, @intCast(st.dev))), .ino = @intCast(st.ino) } };
+}
+
+/// The pre-statx fallback on Linux: the raw newfstatat(2) syscall (fstatat on
+/// the generic syscall table), async-signal-safe. On every 64-bit Linux ABI the
+/// kernel's struct stat starts with st_dev and st_ino as two 64-bit words, so
+/// only those are read. 32-bit targets have no fallback.
+fn newfstatatId(dirfd: std.c.fd_t, path: [*:0]const u8, flags: u32) StatResult {
+    if (@sizeOf(usize) != 8) return .{ .err = .NOSYS };
+    const nr = if (@hasField(linux.SYS, "newfstatat")) linux.SYS.newfstatat else linux.SYS.fstatat;
+    // Larger than struct stat on every 64-bit ABI (at most 144 bytes).
+    var buf: [32]u64 align(8) = undefined;
+    const rc = linux.syscall4(nr, @bitCast(@as(isize, dirfd)), @intFromPtr(path), @intFromPtr(&buf), flags);
+    const e = linux.errno(rc);
+    if (e != .SUCCESS) return .{ .err = @fromBackingInt(@intCast(@backingInt(e))) };
+    // Same dev encoding as the statx path: major << 32 | minor.
+    const d = buf[0];
+    const major = ((d >> 8) & 0xfff) | ((d >> 32) & ~@as(u64, 0xfff));
+    const minor = (d & 0xff) | ((d >> 12) & ~@as(u64, 0xff));
+    return .{ .id = .{ .dev = (major << 32) | (minor & 0xffffffff), .ino = buf[1] } };
+}
+
+extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+extern "c" fn renamex_np(old: [*:0]const u8, new: [*:0]const u8, flags: c_uint) c_int;
+extern "c" fn faccessat(dirfd: std.c.fd_t, path: [*:0]const u8, mode: c_int, flags: c_int) c_int;
+const darwin_rename_excl: c_uint = 0x00000004;
+
+/// Whether anything (including a dangling symlink) exists at `path`, via
+/// faccessat(AT_SYMLINK_NOFOLLOW). Only ENOENT counts as absent; any other
+/// failure is an error. Used only for the early best-effort check.
+fn existsNoFollow(path: [:0]const u8) WriteError!bool {
+    const e: std.posix.E = if (builtin.is_test and test_hooks.faccessat_errno != null)
+        test_hooks.faccessat_errno.?
+    else if (faccessat(std.c.AT.FDCWD, path.ptr, std.c.F_OK, std.c.AT.SYMLINK_NOFOLLOW) == 0)
+        .SUCCESS
+    else
+        std.posix.errno(-1);
+    return switch (e) {
+        .SUCCESS => true,
+        .NOENT => false,
+        else => error.WriteError,
+    };
+}
+
+/// Like existsNoFollow but via statx/fstatat(AT_SYMLINK_NOFOLLOW), which work
+/// where faccessat's flag does not. Fails closed: only ENOENT is absent.
+fn existsNoFollowStat(path: [:0]const u8) WriteError!bool {
+    return switch (statId(std.c.AT.FDCWD, path.ptr, false)) {
+        .id => true,
+        .err => |e| if (e == .NOENT) false else error.WriteError,
+    };
+}
+
+/// ENOTSUP and EOPNOTSUPP are distinct on macOS and equal on Linux.
+fn isNotSupported(e: std.posix.E) bool {
+    if (e == .OPNOTSUPP) return true;
+    if (@hasField(std.posix.E, "NOTSUP")) return e == @field(std.posix.E, "NOTSUP");
+    return false;
+}
+
+/// Move the complete temporary file to its final name without replacing
+/// anything there. The caller removes `tmp_path` on failure.
+fn publish(tmp_path: [:0]const u8, path: [:0]const u8) WriteError!void {
+    if (std.c.link(tmp_path.ptr, path.ptr) == 0) {
+        _ = std.c.unlink(tmp_path.ptr);
+        return;
+    }
+    const link_err = std.posix.errno(-1);
+    switch (link_err) {
+        .EXIST => return error.FileExists,
+        // No hard links on this filesystem (FAT, some network shares).
+        .PERM, .NOSYS, .MLINK => {},
+        else => if (!isNotSupported(link_err)) return error.WriteError,
+    }
+    switch (renameNoReplace(tmp_path, path)) {
+        .SUCCESS => return,
+        .EXIST => return error.FileExists,
+        .NOSYS, .INVAL => {},
+        else => |e| if (!isNotSupported(e)) return error.WriteError,
+    }
+    // No atomic no-replace rename either: check, then rename (racy).
+    if (try existsNoFollowStat(path)) return error.FileExists;
+    if (rename(tmp_path.ptr, path.ptr) != 0) return error.WriteError;
+}
+
+/// rename(2) that fails with EEXIST rather than replace; ENOSYS where the
+/// platform has no such call.
+fn renameNoReplace(old: [:0]const u8, new: [:0]const u8) std.posix.E {
+    switch (builtin.os.tag) {
+        .linux => {
+            const rc = linux.renameat2(linux.AT.FDCWD, old.ptr, linux.AT.FDCWD, new.ptr, .{ .NOREPLACE = true });
+            return @fromBackingInt(@intCast(@backingInt(linux.errno(rc))));
+        },
+        .macos, .ios, .tvos, .watchos, .visionos => {
+            if (renamex_np(old.ptr, new.ptr, darwin_rename_excl) == 0) return .SUCCESS;
+            return std.posix.errno(-1);
+        },
+        else => return .NOSYS,
+    }
 }
 
 fn writeAll(fd: std.c.fd_t, bytes: []const u8) error{WriteError}!void {
@@ -450,6 +755,19 @@ test "zcov_format write refuses to replace an existing file" {
     try std.testing.expectEqualStrings(old, try tmp.dir.readFile(io, "coverage-1.zcov", &buf));
 }
 
+/// How many temporary files (`*.tmp`) are in `tmp`.
+fn countTmpFiles(tmp: *std.testing.TmpDir) !usize {
+    const io = std.testing.io;
+    var dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, tmp_suffix)) n += 1;
+    }
+    return n;
+}
+
 test "zcov_format write removes the partial file when a write fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -468,4 +786,186 @@ test "zcov_format write removes the partial file when a write fails" {
     const counts = [_]u8{1};
     try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &pcs, &counts));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "coverage-1.zcov", .{}));
+    try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
+}
+
+test "zcov_format write leaves another writer's temp file alone and leaves none of its own" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A partial file from a killed process that had the same PID.
+    try tmp.dir.writeFile(io, .{ .sub_path = "coverage-1.zcov.0.0" ++ tmp_suffix, .data = "ZCO" });
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+
+    const pcs = [_]u64{ 0x10, 0x20 };
+    const counts = [_]u8{ 1, 0 };
+    try write(path, 0, "/bin/x", &pcs, &counts);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("ZCO", try tmp.dir.readFile(io, "coverage-1.zcov.0.0" ++ tmp_suffix, &buf));
+    try std.testing.expectEqual(@as(usize, 1), try countTmpFiles(&tmp));
+    var data = try read(std.testing.allocator, io, path);
+    defer data.deinit();
+    try std.testing.expectEqualSlices(u64, &pcs, data.pcs);
+}
+
+test "zcov_format two writers with the same pid: the first complete file wins, the other gets FileExists" {
+    const io = std.testing.io;
+    // Both orders: the writer that started first commits first, and last.
+    for ([_]bool{ false, true }) |second_commits_first| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+
+        const pcs_a = [_]u64{ 0xa0, 0xa8 };
+        const pcs_b = [_]u64{ 0xb0, 0xb8, 0xc0 };
+        var a = try TmpFile.create(path);
+        defer a.abort();
+        var b = try TmpFile.create(path);
+        defer b.abort();
+        try std.testing.expect(!std.mem.eql(u8, a.name(), b.name()));
+        // Neither creation removed the other's file.
+        try std.testing.expect(a.nameIsOurs());
+        try std.testing.expect(b.nameIsOurs());
+        try a.writeBody(1, "/bin/a", &pcs_a, &[_]u8{ 1, 1 });
+        try b.writeBody(2, "/bin/b", &pcs_b, &[_]u8{ 1, 1, 1 });
+
+        const first = if (second_commits_first) &b else &a;
+        const second = if (second_commits_first) &a else &b;
+        try first.commit(path);
+        try std.testing.expectError(error.FileExists, second.commit(path));
+        second.abort();
+
+        var data = try read(std.testing.allocator, io, path);
+        defer data.deinit();
+        try std.testing.expectEqualSlices(u64, if (second_commits_first) &pcs_b else &pcs_a, data.pcs);
+        try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
+    }
+}
+
+test "zcov_format a writer killed mid-write is never published" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+
+    // Writer A (same PID, other namespace) gets as far as a partial header
+    // and is killed: its file is closed and never committed.
+    var a = try TmpFile.create(path);
+    try writeAll(a.fd, "ZCOV");
+    _ = std.c.close(a.fd);
+
+    // Writer B then writes its whole file and publishes it.
+    const pcs = [_]u64{ 0x10, 0x20 };
+    try write(path, 0, "/bin/b", &pcs, &[_]u8{ 1, 0 });
+    var data = try read(std.testing.allocator, io, path);
+    defer data.deinit();
+    try std.testing.expectEqualSlices(u64, &pcs, data.pcs);
+    // A's partial file is still there, untouched, under its own name only.
+    try std.testing.expectEqual(@as(usize, 1), try countTmpFiles(&tmp));
+    try std.testing.expect(pathIdNoFollow(a.name()) != null);
+}
+
+test "zcov_format commit refuses to publish a temp file that was replaced" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+
+    var a = try TmpFile.create(path);
+    defer a.abort();
+    try a.writeBody(0, "/bin/a", &[_]u64{0x10}, &[_]u8{1});
+    // Another file takes over A's temporary name.
+    var other_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const other = try tmpPath(&tmp, &other_buf, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = "not ours" });
+    try std.testing.expectEqual(@as(c_int, 0), rename(other.ptr, a.name().ptr));
+
+    try std.testing.expectError(error.WriteError, a.commit(path));
+    a.abort();
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "coverage-1.zcov", .{}));
+    // The replacement was not unlinked by the failed writer.
+    try std.testing.expect(pathIdNoFollow(a.name()) != null);
+}
+
+test "zcov_format renameNoReplace refuses to replace" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "x", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "y", .data = "y" });
+    var xb: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var yb: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const x = try tmpPath(&tmp, &xb, "x");
+    const y = try tmpPath(&tmp, &yb, "y");
+    const e = renameNoReplace(x, y);
+    if (e != .NOSYS and e != .INVAL and !isNotSupported(e)) try std.testing.expectEqual(std.posix.E.EXIST, e);
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("y", try tmp.dir.readFile(io, "y", &buf));
+}
+
+test "zcov_format write works when statx is unavailable (ENOSYS/EPERM) and faccessat fails" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    defer test_hooks.statx_errno = null;
+    defer test_hooks.faccessat_errno = null;
+    for ([_]linux.E{ .NOSYS, .PERM }) |se| {
+        for ([_]?std.posix.E{ null, .INVAL, .PERM }) |fe| {
+            test_hooks.statx_errno = se;
+            test_hooks.faccessat_errno = fe;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+            const pcs = [_]u64{ 0x10, 0x20 };
+            try write(path, 0, "/bin/x", &pcs, &[_]u8{ 1, 0 });
+            // link refuses to replace even though the early check could not run.
+            try std.testing.expectError(error.FileExists, write(path, 0, "/bin/y", &pcs, &[_]u8{ 0, 0 }));
+            try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
+            // The fstatat fallback still sees through to the right answer.
+            try std.testing.expect(try existsNoFollowStat(path));
+            var data = try read(std.testing.allocator, io, path);
+            defer data.deinit();
+            try std.testing.expectEqualStrings("/bin/x", data.bin_path);
+        }
+    }
+    // The fallback reports the same device and inode as statx.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "f");
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "x" });
+    test_hooks.statx_errno = null;
+    const via_statx = pathIdNoFollow(path).?;
+    test_hooks.statx_errno = .NOSYS;
+    const via_fstatat = pathIdNoFollow(path).?;
+    try std.testing.expectEqual(via_statx, via_fstatat);
+}
+
+test "zcov_format existsNoFollowStat fails closed on errors other than ENOENT" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const missing = try tmpPath(&tmp, &path_buf, "missing");
+    try std.testing.expect(!try existsNoFollowStat(missing));
+    if (builtin.os.tag == .linux) {
+        defer test_hooks.statx_errno = null;
+        test_hooks.statx_errno = .IO;
+        try std.testing.expectError(error.WriteError, existsNoFollowStat(missing));
+    }
+}
+
+test "zcov_format names stay per-writer when the clock cannot be read" {
+    defer test_hooks.clock_fails = false;
+    test_hooks.clock_fails = true;
+    try std.testing.expect(uniqueSeed() != 0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1});
+    try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }

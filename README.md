@@ -435,7 +435,19 @@ writes nothing.
 The runtime creates each `.zcov` with `O_EXCL`: if a file already exists at
 that path it prints an error and leaves it alone rather than replacing it. When
 two fatal signals overlap, only the first writes; the second waits for that
-write to finish.
+write to finish, for at most 5 s. So in the worst case, a SIGTERM or SIGABRT on
+one thread while another thread's write is blocked (for example on a hung NFS
+mount) holds the process up for 5 s before it dies, and that run's `.zcov` is
+lost.
+
+Each `.zcov` is written to a temporary name unique to that writer
+(`coverage-<pid>.zcov.<unique>.tmp`) and linked to `coverage-<pid>.zcov` only
+once complete, so a partial file is never visible under the final name, and
+two writers with the same PID (containers sharing an output directory) never
+touch each other's files: the first complete one wins. Leftover `*.zcov.*.tmp`
+files from writers that were killed mid-write are harmless (zig-cov reads only
+`*.zcov` and never reuses them) and can be removed at any time
+(`rm coverage-*.zcov.*.tmp`).
 
 ## Performance
 
