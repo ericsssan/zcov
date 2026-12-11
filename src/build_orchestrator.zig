@@ -93,11 +93,10 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
 
     // The wrapper build script, removed again once the build is over, or by a
     // signal handler if zig-cov is interrupted (Ctrl-C, a cancelled CI job).
-    // null when the project directory is not writable: then the project's own
-    // build.zig is run as before, which works when it has the manual setup.
+    // null when the project's own build.zig is run as before instead: when it
+    // has the manual setup, uses b.lazyImport, or the directory is read-only.
     var wrapper_name_buf: [64]u8 = undefined;
-    const wrapper_name = try writeWrapper(io, opts.project_dir, &wrapper_name_buf);
-    if (wrapper_name) |name| armWrapperCleanup(allocator, opts.project_dir, name);
+    const wrapper_name = try setUpWrapper(allocator, io, opts.project_dir, &wrapper_name_buf);
     // Declared before the removal so it runs after it: the handler stays armed
     // until the file is gone.
     defer if (wrapper_name != null) disarmWrapperCleanup();
@@ -215,11 +214,24 @@ fn findRuntime(
 /// The build script `zig-cov test` runs in place of the project's build.zig.
 const wrapper_source = @embedFile("build_wrapper.zig");
 
-/// Write the wrapper next to the project's build.zig under a name of its own
+/// Decide whether to run the project through the wrapper and, if so, write it
+/// next to the project's build.zig under a name of its own
 /// (`.zig-cov-build-<random>.zig`), so two runs on one project do not remove
-/// each other's file. Returns the file name, relative to `project_dir`, or null
-/// when the file cannot be written (a read-only checkout, for instance).
-fn writeWrapper(io: std.Io, project_dir: []const u8, buf: []u8) OrchestratorError!?[]const u8 {
+/// each other's file. The interrupt handler is armed before the file exists,
+/// so no signal can leave it behind. Returns the file name, relative to
+/// `project_dir`, or null when the project's build.zig is to be run directly:
+///
+///  * it declares the `coverage-rt` option (the manual setup), so it decides
+///    what gets instrumented, as before;
+///  * it calls `b.lazyImport`, which only compiles when the project's own
+///    build.zig is the build script `zig build` runs;
+///  * the wrapper cannot be written (a read-only checkout, a full disk).
+fn setUpWrapper(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    buf: []u8,
+) OrchestratorError!?[]const u8 {
     var dir = std.Io.Dir.cwd().openDir(io, project_dir, .{}) catch |e| {
         std.debug.print("zig-cov: cannot open the project directory {s}: {t}\n", .{ project_dir, e });
         return error.WrapperFailed;
@@ -227,15 +239,37 @@ fn writeWrapper(io: std.Io, project_dir: []const u8, buf: []u8) OrchestratorErro
     defer dir.close(io);
     // The wrapper imports build.zig; without one the build would fail with a
     // compile error about the wrapper, which says nothing useful.
-    dir.access(io, "build.zig", .{}) catch {
-        std.debug.print("zig-cov: no build.zig in {s} (use --project=<dir>)\n", .{project_dir});
-        return error.WrapperFailed;
+    const build_zig = dir.readFileAlloc(io, "build.zig", allocator, .limited(16 << 20)) catch |e| switch (e) {
+        error.FileNotFound => {
+            std.debug.print("zig-cov: no build.zig in {s} (use --project=<dir>)\n", .{project_dir});
+            return error.WrapperFailed;
+        },
+        else => {
+            std.debug.print("zig-cov: cannot read {s}/build.zig: {t}\n", .{ project_dir, e });
+            return error.WrapperFailed;
+        },
     };
+    defer allocator.free(build_zig);
+    if (std.mem.indexOf(u8, build_zig, "\"coverage-rt\"") != null) return null;
+    if (std.mem.indexOf(u8, build_zig, "lazyImport(") != null) {
+        std.debug.print(
+            "zig-cov: build.zig uses b.lazyImport, which cannot run under zig-cov's wrapper build\n" ++
+                "         script; running build.zig directly, which needs the optional setup (README, Setup)\n",
+            .{},
+        );
+        return null;
+    }
+
     var raw: [8]u8 = undefined;
     io.random(&raw);
     const hex = std.fmt.bytesToHex(raw, .lower);
     const name = std.fmt.bufPrint(buf, ".zig-cov-build-{s}.zig", .{&hex}) catch return error.WrapperFailed;
+    armWrapperCleanup(allocator, project_dir, name);
     dir.writeFile(io, .{ .sub_path = name, .data = wrapper_source, .flags = .{ .exclusive = true } }) catch |e| {
+        disarmWrapperCleanup();
+        // A partial file from a failed write (a full disk) is ours to remove;
+        // one that already existed is not.
+        if (e != error.PathAlreadyExists) dir.deleteFile(io, name) catch {};
         std.debug.print(
             "zig-cov: cannot write {s} in {s} ({t}); running the project's build.zig directly,\n" ++
                 "         which only works if it declares the coverage options (README, Setup)\n",
@@ -251,11 +285,16 @@ fn writeWrapper(io: std.Io, project_dir: []const u8, buf: []u8) OrchestratorErro
 // CI job leaves .zig-cov-build-<hex>.zig in the user's project. Everything the
 // handler needs is prepared beforehand (an open directory descriptor and the
 // name in a static buffer), so it only calls unlinkat, sigaction and raise,
-// which are async-signal-safe. It then re-raises the signal with the default
-// action, so the exit status is still the one the signal gives (130, 143).
+// which are async-signal-safe. It then restores the disposition it replaced
+// and re-raises the signal, so the exit status is still the one the signal
+// gives (130, 143). A signal that was ignored when zig-cov started (nohup,
+// `trap '' HUP`) is left ignored: the caller asked for the run to survive it.
 var cleanup_dir_fd: std.c.fd_t = -1;
 var cleanup_name: [64:0]u8 = @splat(0);
 const cleanup_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
+/// The disposition each signal had before arming, and whether we replaced it.
+var cleanup_prev: [cleanup_signals.len]std.posix.Sigaction = undefined;
+var cleanup_installed: [cleanup_signals.len]bool = @splat(false);
 
 fn armWrapperCleanup(allocator: std.mem.Allocator, project_dir: []const u8, name: []const u8) void {
     if (name.len >= cleanup_name.len) return;
@@ -271,28 +310,32 @@ fn armWrapperCleanup(allocator: std.mem.Allocator, project_dir: []const u8, name
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    for (cleanup_signals) |sig| std.posix.sigaction(sig, &act, null);
+    for (cleanup_signals, 0..) |sig, i| {
+        std.posix.sigaction(sig, null, &cleanup_prev[i]);
+        if (cleanup_prev[i].handler.handler == std.posix.SIG.IGN) continue;
+        std.posix.sigaction(sig, &act, null);
+        cleanup_installed[i] = true;
+    }
 }
 
 fn disarmWrapperCleanup() void {
-    const dfl: std.posix.Sigaction = .{
-        .handler = .{ .handler = std.posix.SIG.DFL },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    for (cleanup_signals) |sig| std.posix.sigaction(sig, &dfl, null);
-    if (cleanup_dir_fd >= 0) _ = std.c.close(cleanup_dir_fd);
+    for (cleanup_signals, 0..) |sig, i| {
+        if (!cleanup_installed[i]) continue;
+        std.posix.sigaction(sig, &cleanup_prev[i], null);
+        cleanup_installed[i] = false;
+    }
+    // Clear it before closing, so a signal arriving in between does not use a
+    // closed (or reused) descriptor.
+    const fd = cleanup_dir_fd;
     cleanup_dir_fd = -1;
+    if (fd >= 0) _ = std.c.close(fd);
 }
 
 fn onCleanupSignal(sig: std.posix.SIG) callconv(.c) void {
     if (cleanup_dir_fd >= 0) _ = std.c.unlinkat(cleanup_dir_fd, &cleanup_name, 0);
-    const dfl: std.posix.Sigaction = .{
-        .handler = .{ .handler = std.posix.SIG.DFL },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(sig, &dfl, null);
+    for (cleanup_signals, 0..) |s, i| {
+        if (s == sig) std.posix.sigaction(sig, &cleanup_prev[i], null);
+    }
     _ = std.c.raise(sig);
 }
 
