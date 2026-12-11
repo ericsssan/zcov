@@ -147,7 +147,7 @@ fn exitWrite(writeFn: *const fn () void) void {
     var old = std.posix.sigemptyset();
     _ = std.c.pthread_sigmask(std.posix.SIG.BLOCK, &mask, &old);
     defer _ = std.c.pthread_sigmask(std.posix.SIG.SETMASK, &old, &old);
-    _ = fatalWriteOnce(writeFn, fatal_wait_yields);
+    _ = fatalWriteOnce(writeFn, fatal_wait_ns);
 }
 
 fn exitWriteReport() void {
@@ -211,34 +211,64 @@ fn writeRaw() !void {
 const fatal_signals = [_]std.posix.SIG{ .ABRT, .TERM };
 
 /// Who writes the .zcov: 0 = nobody yet, 1 = the first writer (the exit path
-/// or a fatal signal handler) is writing, 2 = it is done. Never reset, so the
-/// file is written once; a later fatal signal on another thread waits for
-/// that write to finish, so the process does not die half-way through it.
+/// or a fatal signal handler) is writing, 2 = it is done. Never reset within a
+/// process, so the file is written once; a later fatal signal on another
+/// thread waits for that write to finish, so the process does not die
+/// half-way through it. A forked child starts again at 0 (see
+/// `resetFatalStateInChild`): it writes its own coverage-<pid>.zcov.
 var fatal_state = std.atomic.Value(u8).init(0);
 
+/// pthread_self() of the thread that took the gate (0 until it is recorded).
+/// A fatal signal handled on that same thread while it writes (abort() from
+/// inside the write) must not wait for itself.
+var fatal_writer = std.atomic.Value(usize).init(0);
+
 extern "c" fn sched_yield() c_int;
+extern "c" fn pthread_self() usize;
+extern "c" fn pthread_atfork(
+    prepare: ?*const fn () callconv(.c) void,
+    parent: ?*const fn () callconv(.c) void,
+    child: ?*const fn () callconv(.c) void,
+) c_int;
 
-/// How many times a later caller yields while waiting for the writer before it
-/// gives up. Bounded so a writer that is stuck, or one this thread interrupted
-/// (abort() raised from inside the write re-enters the handler on the same
-/// thread), turns into a crash, not a hang.
-const fatal_wait_yields: u32 = 1 << 20;
+/// How long a fatal signal handler on another thread waits for the writer
+/// before it gives up. Long enough for a large .zcov on a slow disk or NFS;
+/// bounded so a writer that is stuck turns into a crash, not a hang.
+const fatal_wait_ns: u64 = 5 * std.time.ns_per_s;
 
-/// Run `writeFn` for the first caller only. Later callers wait until it has
-/// returned, or until `max_yields` yields have passed. Returns whether the
-/// write is known to be finished.
-fn fatalWriteOnce(writeFn: *const fn () void, max_yields: u32) bool {
+/// CLOCK_MONOTONIC in nanoseconds. clock_gettime is async-signal-safe.
+fn monotonicNs() u64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Run `writeFn` for the first caller only. A later caller on the writing
+/// thread (re-entered from inside the write) returns at once; one on another
+/// thread waits until the write has returned or `max_wait_ns` has passed.
+/// Returns whether the write is known to be finished.
+fn fatalWriteOnce(writeFn: *const fn () void, max_wait_ns: u64) bool {
+    const self = pthread_self();
     if (fatal_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        fatal_writer.store(self, .release);
         writeFn();
         fatal_state.store(2, .release);
         return true;
     }
-    var i: u32 = 0;
-    while (fatal_state.load(.acquire) != 2) : (i += 1) {
-        if (i >= max_yields) return false;
+    const start = monotonicNs();
+    while (fatal_state.load(.acquire) != 2) {
+        if (fatal_writer.load(.acquire) == self) return false; // re-entered on the writing thread
+        if (monotonicNs() -% start >= max_wait_ns) return false;
         _ = sched_yield();
     }
     return true;
+}
+
+/// pthread_atfork child handler: only the forking thread survives a fork, so
+/// a write another thread had in progress will never finish in the child.
+fn resetFatalStateInChild() callconv(.c) void {
+    fatal_state.store(0, .monotonic);
+    fatal_writer.store(0, .monotonic);
 }
 
 fn fatalWrite() void {
@@ -289,7 +319,7 @@ fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
     const saved_errno = errno_ptr.*;
     defer errno_ptr.* = saved_errno;
 
-    _ = fatalWriteOnce(&fatalWrite, fatal_wait_yields);
+    _ = fatalWriteOnce(&fatalWrite, fatal_wait_ns);
     const dfl: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),
@@ -312,6 +342,7 @@ fn registerAtExit() callconv(.c) void {
     if (counters().len != 0) serialize();
     prepare();
     _ = atexit(&writeCoverageOnExit);
+    _ = pthread_atfork(null, null, &resetFatalStateInChild);
 }
 
 /// Wait until no other instrumented process of this `zig-cov test` run is
@@ -411,16 +442,16 @@ test "two overlapping fatal signals write the .zcov only once" {
     fatal_test_writes.store(0, .monotonic);
 
     const t = try std.Thread.spawn(.{}, signalWhileWriting, .{});
-    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_yields));
+    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_ns));
     // The second caller returns only after the write is finished.
     try std.testing.expectEqual(@as(u8, 2), fatal_state.load(.acquire));
     t.join();
-    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_yields)); // a later signal does not write either
+    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_ns)); // a later signal does not write either
     try std.testing.expectEqual(@as(u32, 1), fatal_test_writes.load(.monotonic));
 }
 
 fn signalWhileWriting() void {
-    _ = fatalWriteOnce(&countingWrite, fatal_wait_yields);
+    _ = fatalWriteOnce(&countingWrite, fatal_wait_ns);
 }
 
 test "a fatal signal during the exit-time write waits for it and does not write again" {
@@ -442,7 +473,7 @@ test "a fatal signal during the exit-time write waits for it and does not write 
     fatal_test_writes.store(0, .monotonic);
     const w = try std.Thread.spawn(.{}, exitWrite, .{&countingWrite});
     while (fatal_state.load(.acquire) == 0) _ = sched_yield();
-    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_yields));
+    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_ns));
     try std.testing.expectEqual(@as(u8, 2), fatal_state.load(.acquire));
     w.join();
     try std.testing.expectEqual(@as(u32, 1), fatal_test_writes.load(.monotonic));
@@ -451,8 +482,56 @@ test "a fatal signal during the exit-time write waits for it and does not write 
 test "the fatal-handler wait gives up on a writer that never finishes" {
     const saved = fatal_state.load(.monotonic);
     defer fatal_state.store(saved, .monotonic);
-    fatal_state.store(1, .monotonic); // a writer that is stuck (or this thread, re-entered)
+    fatal_state.store(1, .monotonic); // a writer on another thread that is stuck
+    fatal_writer.store(0, .monotonic);
     fatal_test_writes.store(0, .monotonic);
-    try std.testing.expect(!fatalWriteOnce(&countingWrite, 100));
+    try std.testing.expect(!fatalWriteOnce(&countingWrite, 10 * std.time.ns_per_ms));
     try std.testing.expectEqual(@as(u32, 0), fatal_test_writes.load(.monotonic));
+}
+
+test "a fatal signal re-entered on the writing thread does not wait" {
+    const saved = fatal_state.load(.monotonic);
+    defer fatal_state.store(saved, .monotonic);
+    fatal_state.store(1, .monotonic); // this thread is mid-write
+    fatal_writer.store(pthread_self(), .monotonic);
+    fatal_test_writes.store(0, .monotonic);
+    const t0 = monotonicNs();
+    // With a one-minute budget, only the same-thread check can return quickly.
+    try std.testing.expect(!fatalWriteOnce(&countingWrite, 60 * std.time.ns_per_s));
+    try std.testing.expect(monotonicNs() - t0 < std.time.ns_per_s);
+    try std.testing.expectEqual(@as(u32, 0), fatal_test_writes.load(.monotonic));
+}
+
+fn slowWrite() void {
+    _ = fatal_test_writes.fetchAdd(1, .monotonic);
+    const t0 = monotonicNs(); // longer than the old ~0.1 s yield bound
+    while (monotonicNs() - t0 < 200 * std.time.ns_per_ms) _ = sched_yield();
+}
+
+test "a fatal signal on another thread waits for a slow write to finish" {
+    const saved = fatal_state.load(.monotonic);
+    defer fatal_state.store(saved, .monotonic);
+    fatal_state.store(0, .monotonic);
+    fatal_writer.store(0, .monotonic);
+    fatal_test_writes.store(0, .monotonic);
+    const w = try std.Thread.spawn(.{}, fatalWriteOnceIgnore, .{&slowWrite});
+    while (fatal_state.load(.acquire) == 0) _ = sched_yield();
+    try std.testing.expect(fatalWriteOnce(&countingWrite, fatal_wait_ns));
+    try std.testing.expectEqual(@as(u8, 2), fatal_state.load(.acquire));
+    w.join();
+    try std.testing.expectEqual(@as(u32, 1), fatal_test_writes.load(.monotonic));
+}
+
+fn fatalWriteOnceIgnore(writeFn: *const fn () void) void {
+    _ = fatalWriteOnce(writeFn, fatal_wait_ns);
+}
+
+test "a forked child resets the write gate" {
+    const saved = fatal_state.load(.monotonic);
+    defer fatal_state.store(saved, .monotonic);
+    fatal_state.store(1, .monotonic);
+    fatal_writer.store(1, .monotonic);
+    resetFatalStateInChild();
+    try std.testing.expectEqual(@as(u8, 0), fatal_state.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), fatal_writer.load(.monotonic));
 }
