@@ -50,22 +50,37 @@ extern "c" fn fclose(stream: *CFile) c_int;
 extern "c" fn fwrite(ptr: *const anyopaque, size: usize, count: usize, stream: *CFile) usize;
 extern "c" fn fread(ptr: *anyopaque, size: usize, count: usize, stream: *CFile) usize;
 
+/// Suffix of the temporary file a .zcov is written to before it is moved into
+/// place: `coverage-<pid>.zcov` is first written as `coverage-<pid>.zcov.tmp`.
+/// The name does not end in `.zcov`, so directory scans that collect `*.zcov`
+/// never pick up a file that is still being written, or one left behind by a
+/// process that was killed mid-write (SIGKILL, or a writer stuck past the
+/// fatal-signal deadline). Such a leftover is harmless: nothing reads it, and
+/// the next process that gets the same PID removes it before writing. It can
+/// be deleted at any time with `rm coverage-*.zcov.tmp`.
+pub const tmp_suffix = ".tmp";
+
 /// Write a .zcov file to `path`. `pcs` are the runtime (slid) addresses of every
 /// instrumented block and `counts` their execution counts, index for index.
 /// `slide` is the ASLR slide for the current process.
 /// `bin_path` is the absolute path to the test binary.
 /// Note: path must be null-terminated (caller provides a buf with room for sentinel).
 ///
-/// Uses only open(2), write(2) and close(2), with no allocation and no stdio
-/// buffering, so the runtime can call it from a signal handler.
+/// Uses only open(2), write(2), close(2), link(2), unlink(2), faccessat(2) and
+/// rename(2), with no allocation and no stdio buffering, so the runtime can
+/// call it from a signal handler.
 ///
-/// O_NOFOLLOW: if `path` is a symlink the write fails rather than going
-/// wherever the link points, so a link planted under the expected name cannot
-/// be used to overwrite another file.
+/// The data goes to `path` ++ `tmp_suffix` first and is moved to `path` only
+/// once complete, so a partial file is never visible under the final name.
 ///
-/// O_EXCL: the file is created, never reused. If anything already exists at
-/// `path` (another process's .zcov, a planted file) the write fails with
-/// error.FileExists and leaves it alone.
+/// O_NOFOLLOW: if the temporary name is a symlink the write fails rather than
+/// going wherever the link points.
+///
+/// Never replaces: if anything already exists at `path` (another process's
+/// .zcov, a planted file or symlink) the write fails with error.FileExists and
+/// leaves it alone. The move is link(2), which fails rather than replace; on a
+/// filesystem without hard links it falls back to rename(2) after checking,
+/// without following symlinks, that `path` does not exist.
 pub fn write(
     path: [:0]const u8,
     slide: i64,
@@ -76,20 +91,35 @@ pub fn write(
     if (bin_path.len > std.math.maxInt(u16)) return error.BinPathTooLong;
     if (pcs.len != counts.len) return error.CountMismatch;
 
-    const fd = std.c.open(
-        path.ptr,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
-        @as(c_uint, 0o644),
-    );
+    var tmp_buf: [std.fs.max_path_bytes + tmp_suffix.len + 1]u8 = undefined;
+    if (path.len + tmp_suffix.len >= tmp_buf.len) return error.WriteError;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..tmp_suffix.len], tmp_suffix);
+    tmp_buf[path.len + tmp_suffix.len] = 0;
+    const tmp_path: [:0]const u8 = tmp_buf[0 .. path.len + tmp_suffix.len :0];
+
+    // Refuse early, before writing anything, if the final name is taken.
+    if (existsNoFollow(path)) return error.FileExists;
+
+    const flags: std.c.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true };
+    var fd = std.c.open(tmp_path.ptr, flags, @as(c_uint, 0o644));
+    if (fd < 0 and std.posix.errno(fd) == .EXIST) {
+        // A leftover from an earlier process with this PID that was killed
+        // mid-write (only one live process has this PID, and it writes once).
+        // unlink removes a symlink itself, never its target.
+        _ = std.c.unlink(tmp_path.ptr);
+        fd = std.c.open(tmp_path.ptr, flags, @as(c_uint, 0o644));
+    }
     if (fd < 0) return switch (std.posix.errno(fd)) {
         .EXIST => error.FileExists,
         else => error.WriteError,
     };
+    var fd_open = true;
     errdefer {
-        // Leave no truncated .zcov behind; close and unlink are both
+        // Leave no partial file behind; close and unlink are both
         // async-signal-safe. The file is ours: O_EXCL just created it.
-        _ = std.c.close(fd);
-        _ = std.c.unlink(path.ptr);
+        if (fd_open) _ = std.c.close(fd);
+        _ = std.c.unlink(tmp_path.ptr);
     }
 
     const hdr = Header{
@@ -104,7 +134,35 @@ pub fn write(
     try writeAll(fd, bin_path);
     try writeAll(fd, std.mem.sliceAsBytes(pcs));
     try writeAll(fd, counts);
-    _ = std.c.close(fd);
+    fd_open = false;
+    if (std.c.close(fd) != 0) return error.WriteError;
+
+    try publish(tmp_path, path);
+}
+
+extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+extern "c" fn faccessat(dirfd: std.c.fd_t, path: [*:0]const u8, mode: c_int, flags: c_int) c_int;
+
+/// Whether anything (including a dangling symlink) exists at `path`.
+fn existsNoFollow(path: [:0]const u8) bool {
+    return faccessat(std.c.AT.FDCWD, path.ptr, std.c.F_OK, std.c.AT.SYMLINK_NOFOLLOW) == 0;
+}
+
+/// Move the complete temporary file to its final name without replacing
+/// anything there. The caller's errdefer removes `tmp_path` on failure.
+fn publish(tmp_path: [:0]const u8, path: [:0]const u8) WriteError!void {
+    if (std.c.link(tmp_path.ptr, path.ptr) == 0) {
+        _ = std.c.unlink(tmp_path.ptr);
+        return;
+    }
+    switch (std.posix.errno(-1)) {
+        .EXIST => return error.FileExists,
+        // No hard links on this filesystem (FAT, some network shares).
+        .PERM, .OPNOTSUPP, .NOSYS, .MLINK => {},
+        else => return error.WriteError,
+    }
+    if (existsNoFollow(path)) return error.FileExists;
+    if (rename(tmp_path.ptr, path.ptr) != 0) return error.WriteError;
 }
 
 fn writeAll(fd: std.c.fd_t, bytes: []const u8) error{WriteError}!void {
@@ -468,4 +526,23 @@ test "zcov_format write removes the partial file when a write fails" {
     const counts = [_]u8{1};
     try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &pcs, &counts));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "coverage-1.zcov", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "coverage-1.zcov" ++ tmp_suffix, .{}));
+}
+
+test "zcov_format write replaces a leftover temp file and leaves none behind" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A partial file from a killed process that had the same PID.
+    try tmp.dir.writeFile(io, .{ .sub_path = "coverage-1.zcov" ++ tmp_suffix, .data = "ZCO" });
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+
+    const pcs = [_]u64{ 0x10, 0x20 };
+    const counts = [_]u8{ 1, 0 };
+    try write(path, 0, "/bin/x", &pcs, &counts);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "coverage-1.zcov" ++ tmp_suffix, .{}));
+    var data = try read(std.testing.allocator, io, path);
+    defer data.deinit();
+    try std.testing.expectEqualSlices(u64, &pcs, data.pcs);
 }
