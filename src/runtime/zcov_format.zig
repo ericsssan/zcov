@@ -85,15 +85,29 @@ pub const tmp_suffix = ".tmp";
 ///
 /// Before the move, the file at the temporary name is checked (by device and
 /// inode, without following symlinks) to be the one this writer opened; if it
-/// was replaced, nothing is published.
+/// was replaced, nothing is published. This narrows but does not close the
+/// window between the check and link(2): someone with write access to the
+/// directory could still swap the temporary name in between. The same holds
+/// for the unlink in abort and the unlink of the temporary name after a
+/// successful link. On Linux the check uses statx(2) and falls back to
+/// fstat(2)/fstatat(2) where statx fails with ENOSYS or EPERM (kernels before
+/// 4.11, older container seccomp profiles).
 ///
 /// Never replaces: if anything already exists at `path` (another process's
 /// .zcov, a planted file or symlink) the write fails with error.FileExists and
 /// leaves it alone. The move is link(2), which fails rather than replace. On a
 /// filesystem without hard links it falls back to a rename that refuses to
 /// replace (renameat2(RENAME_NOREPLACE) on Linux, renamex_np(RENAME_EXCL) on
-/// macOS); only where that is unsupported too does it check, without following
-/// symlinks, that `path` does not exist and then rename(2).
+/// macOS); only where that is unsupported too (ENOSYS, EINVAL, ENOTSUP) does
+/// it check, without following symlinks, that `path` does not exist and then
+/// rename(2). That last fallback is racy: a file created at `path` between the
+/// check and the rename is replaced.
+///
+/// The early check for an existing `path` at the start is only an
+/// optimisation and treats any error other than "exists" as absent (musl's
+/// faccessat(AT_SYMLINK_NOFOLLOW) returns EINVAL on kernels before 5.8); link
+/// and the no-replace rename are what decide. Only the racy last fallback
+/// fails closed when it cannot tell whether `path` exists.
 pub fn write(
     path: [:0]const u8,
     slide: i64,
@@ -105,7 +119,8 @@ pub fn write(
     if (pcs.len != counts.len) return error.CountMismatch;
 
     // Refuse early, before writing anything, if the final name is taken.
-    if (try existsNoFollow(path)) return error.FileExists;
+    // Best effort only: on any error carry on, publish decides.
+    if (existsNoFollow(path) catch false) return error.FileExists;
 
     var tmp = try TmpFile.create(path);
     errdefer tmp.abort();
@@ -187,9 +202,10 @@ const TmpFile = struct {
         }
         try publish(self.name(), path);
         self.owns_name = false;
-        const fd = self.fd;
+        // The file is published: a close error can no longer be reported as
+        // a failed write (all data went through write(2) already).
+        _ = std.c.close(self.fd);
         self.fd = -1;
-        if (std.c.close(fd) != 0) return error.WriteError;
     }
 
     /// Close the file and remove this writer's own temporary name, never one
@@ -208,13 +224,33 @@ const TmpFile = struct {
     }
 };
 
-/// A seed for temporary names: CLOCK_MONOTONIC in nanoseconds (0 if it cannot
-/// be read; O_EXCL plus the retry count still keeps names unique).
+/// A seed for temporary names: CLOCK_MONOTONIC in nanoseconds. If the clock
+/// cannot be read, a per-writer value instead (pid, plus the address of a
+/// stack variable, which differs per thread), so leftovers from earlier runs
+/// do not all collide with the names this writer tries.
 fn uniqueSeed() u64 {
     var ts: std.c.timespec = undefined;
-    if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) != 0) return 0;
-    return @as(u64, @intCast(ts.sec)) *% std.time.ns_per_s +% @as(u64, @intCast(ts.nsec));
+    if (!(builtin.is_test and test_hooks.clock_fails) and
+        std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0)
+        return @as(u64, @intCast(ts.sec)) *% std.time.ns_per_s +% @as(u64, @intCast(ts.nsec));
+    return fallbackSeed(&ts);
 }
+
+fn fallbackSeed(stack_addr: *const anyopaque) u64 {
+    const pid: u64 = @intCast(std.c.getpid());
+    var x = (pid << 40) ^ @as(u64, @intFromPtr(stack_addr));
+    // splitmix64 finaliser
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+    return x ^ (x >> 31);
+}
+
+/// Errors forced in tests to exercise the fallbacks.
+const test_hooks = struct {
+    var statx_errno: ?linux.E = null;
+    var faccessat_errno: ?std.posix.E = null;
+    var clock_fails: bool = false;
+};
 
 /// Lowercase hex of `v` into `out`, no leading zeros; returns the length.
 fn writeHex(out: []u8, v: u64) usize {
@@ -236,24 +272,65 @@ const linux = std.os.linux;
 
 fn fdId(fd: std.c.fd_t) ?FileId {
     if (fd < 0) return null;
-    if (builtin.os.tag == .linux) return statxId(fd, "", linux.AT.EMPTY_PATH);
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0) return null;
-    return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino) };
+    return statId(fd, "", true).ok() catch null;
 }
 
 fn pathIdNoFollow(path: [:0]const u8) ?FileId {
-    if (builtin.os.tag == .linux) return statxId(std.c.AT.FDCWD, path.ptr, std.c.AT.SYMLINK_NOFOLLOW);
-    var st: std.c.Stat = undefined;
-    if (std.c.fstatat(std.c.AT.FDCWD, path.ptr, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return null;
-    return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino) };
+    return statId(std.c.AT.FDCWD, path.ptr, false).ok() catch null;
 }
 
-fn statxId(dirfd: std.c.fd_t, path: [*:0]const u8, flags: u32) ?FileId {
-    var stx: linux.Statx = undefined;
-    const rc = linux.statx(dirfd, path, flags, .{ .INO = true }, &stx);
-    if (linux.errno(rc) != .SUCCESS) return null;
-    return .{ .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor, .ino = stx.ino };
+/// Device and inode of `fd` (when `of_fd`) or of `path` relative to `dirfd`
+/// without following a final symlink, or the errno on failure.
+const StatResult = union(enum) {
+    id: FileId,
+    err: std.posix.E,
+    fn ok(self: StatResult) error{Failed}!FileId {
+        return switch (self) {
+            .id => |id| id,
+            .err => error.Failed,
+        };
+    }
+};
+
+fn statId(dirfd: std.c.fd_t, path: [*:0]const u8, of_fd: bool) StatResult {
+    if (builtin.os.tag == .linux) {
+        const flags: u32 = if (of_fd) linux.AT.EMPTY_PATH else linux.AT.SYMLINK_NOFOLLOW;
+        var stx: linux.Statx = undefined;
+        const e: linux.E = if (builtin.is_test and test_hooks.statx_errno != null)
+            test_hooks.statx_errno.?
+        else
+            linux.errno(linux.statx(dirfd, path, flags, .{ .INO = true }, &stx));
+        switch (e) {
+            .SUCCESS => return .{ .id = .{ .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor, .ino = stx.ino } },
+            // No statx (kernel before 4.11) or blocked by seccomp: use fstat.
+            .NOSYS, .PERM => {},
+            else => return .{ .err = @fromBackingInt(@intCast(@backingInt(e))) },
+        }
+        return newfstatatId(dirfd, if (of_fd) "" else path, flags);
+    }
+    var st: std.c.Stat = undefined;
+    const rc = if (of_fd) std.c.fstat(dirfd, &st) else std.c.fstatat(dirfd, path, &st, std.c.AT.SYMLINK_NOFOLLOW);
+    if (rc != 0) return .{ .err = std.posix.errno(rc) };
+    return .{ .id = .{ .dev = @bitCast(@as(i64, @intCast(st.dev))), .ino = @intCast(st.ino) } };
+}
+
+/// The pre-statx fallback on Linux: the raw newfstatat(2) syscall (fstatat on
+/// the generic syscall table), async-signal-safe. On every 64-bit Linux ABI the
+/// kernel's struct stat starts with st_dev and st_ino as two 64-bit words, so
+/// only those are read. 32-bit targets have no fallback.
+fn newfstatatId(dirfd: std.c.fd_t, path: [*:0]const u8, flags: u32) StatResult {
+    if (@sizeOf(usize) != 8) return .{ .err = .NOSYS };
+    const nr = if (@hasField(linux.SYS, "newfstatat")) linux.SYS.newfstatat else linux.SYS.fstatat;
+    // Larger than struct stat on every 64-bit ABI (at most 144 bytes).
+    var buf: [32]u64 align(8) = undefined;
+    const rc = linux.syscall4(nr, @bitCast(@as(isize, dirfd)), @intFromPtr(path), @intFromPtr(&buf), flags);
+    const e = linux.errno(rc);
+    if (e != .SUCCESS) return .{ .err = @fromBackingInt(@intCast(@backingInt(e))) };
+    // Same dev encoding as the statx path: major << 32 | minor.
+    const d = buf[0];
+    const major = ((d >> 8) & 0xfff) | ((d >> 32) & ~@as(u64, 0xfff));
+    const minor = (d & 0xff) | ((d >> 12) & ~@as(u64, 0xff));
+    return .{ .id = .{ .dev = (major << 32) | (minor & 0xffffffff), .ino = buf[1] } };
 }
 
 extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
@@ -261,13 +338,29 @@ extern "c" fn renamex_np(old: [*:0]const u8, new: [*:0]const u8, flags: c_uint) 
 extern "c" fn faccessat(dirfd: std.c.fd_t, path: [*:0]const u8, mode: c_int, flags: c_int) c_int;
 const darwin_rename_excl: c_uint = 0x00000004;
 
-/// Whether anything (including a dangling symlink) exists at `path`. Only
-/// ENOENT counts as absent; any other failure is an error (fail closed).
+/// Whether anything (including a dangling symlink) exists at `path`, via
+/// faccessat(AT_SYMLINK_NOFOLLOW). Only ENOENT counts as absent; any other
+/// failure is an error. Used only for the early best-effort check.
 fn existsNoFollow(path: [:0]const u8) WriteError!bool {
-    if (faccessat(std.c.AT.FDCWD, path.ptr, std.c.F_OK, std.c.AT.SYMLINK_NOFOLLOW) == 0) return true;
-    return switch (std.posix.errno(-1)) {
+    const e: std.posix.E = if (builtin.is_test and test_hooks.faccessat_errno != null)
+        test_hooks.faccessat_errno.?
+    else if (faccessat(std.c.AT.FDCWD, path.ptr, std.c.F_OK, std.c.AT.SYMLINK_NOFOLLOW) == 0)
+        .SUCCESS
+    else
+        std.posix.errno(-1);
+    return switch (e) {
+        .SUCCESS => true,
         .NOENT => false,
         else => error.WriteError,
+    };
+}
+
+/// Like existsNoFollow but via statx/fstatat(AT_SYMLINK_NOFOLLOW), which work
+/// where faccessat's flag does not. Fails closed: only ENOENT is absent.
+fn existsNoFollowStat(path: [:0]const u8) WriteError!bool {
+    return switch (statId(std.c.AT.FDCWD, path.ptr, false)) {
+        .id => true,
+        .err => |e| if (e == .NOENT) false else error.WriteError,
     };
 }
 
@@ -298,8 +391,8 @@ fn publish(tmp_path: [:0]const u8, path: [:0]const u8) WriteError!void {
         .NOSYS, .INVAL => {},
         else => |e| if (!isNotSupported(e)) return error.WriteError,
     }
-    // No atomic no-replace rename either: check, then rename.
-    if (try existsNoFollow(path)) return error.FileExists;
+    // No atomic no-replace rename either: check, then rename (racy).
+    if (try existsNoFollowStat(path)) return error.FileExists;
     if (rename(tmp_path.ptr, path.ptr) != 0) return error.WriteError;
 }
 
@@ -812,4 +905,67 @@ test "zcov_format renameNoReplace refuses to replace" {
     if (e != .NOSYS and e != .INVAL and !isNotSupported(e)) try std.testing.expectEqual(std.posix.E.EXIST, e);
     var buf: [4]u8 = undefined;
     try std.testing.expectEqualStrings("y", try tmp.dir.readFile(io, "y", &buf));
+}
+
+test "zcov_format write works when statx is unavailable (ENOSYS/EPERM) and faccessat fails" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    defer test_hooks.statx_errno = null;
+    defer test_hooks.faccessat_errno = null;
+    for ([_]linux.E{ .NOSYS, .PERM }) |se| {
+        for ([_]?std.posix.E{ null, .INVAL, .PERM }) |fe| {
+            test_hooks.statx_errno = se;
+            test_hooks.faccessat_errno = fe;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+            const pcs = [_]u64{ 0x10, 0x20 };
+            try write(path, 0, "/bin/x", &pcs, &[_]u8{ 1, 0 });
+            // link refuses to replace even though the early check could not run.
+            try std.testing.expectError(error.FileExists, write(path, 0, "/bin/y", &pcs, &[_]u8{ 0, 0 }));
+            try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
+            // The fstatat fallback still sees through to the right answer.
+            try std.testing.expect(try existsNoFollowStat(path));
+            var data = try read(std.testing.allocator, io, path);
+            defer data.deinit();
+            try std.testing.expectEqualStrings("/bin/x", data.bin_path);
+        }
+    }
+    // The fallback reports the same device and inode as statx.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "f");
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "x" });
+    test_hooks.statx_errno = null;
+    const via_statx = pathIdNoFollow(path).?;
+    test_hooks.statx_errno = .NOSYS;
+    const via_fstatat = pathIdNoFollow(path).?;
+    try std.testing.expectEqual(via_statx, via_fstatat);
+}
+
+test "zcov_format existsNoFollowStat fails closed on errors other than ENOENT" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const missing = try tmpPath(&tmp, &path_buf, "missing");
+    try std.testing.expect(!try existsNoFollowStat(missing));
+    if (builtin.os.tag == .linux) {
+        defer test_hooks.statx_errno = null;
+        test_hooks.statx_errno = .IO;
+        try std.testing.expectError(error.WriteError, existsNoFollowStat(missing));
+    }
+}
+
+test "zcov_format names stay per-writer when the clock cannot be read" {
+    defer test_hooks.clock_fails = false;
+    test_hooks.clock_fails = true;
+    try std.testing.expect(uniqueSeed() != 0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1});
+    try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
