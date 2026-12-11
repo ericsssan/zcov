@@ -830,6 +830,10 @@ fn dropUnprovenBranches(
                 for (es.items) |e| {
                     const s = branches.innermost(file_spans, e.line) orelse continue;
                     if (s.start_line != body.start_line or s.end_line != body.end_line) continue;
+                    // A body's entry counter sits on its first statement. One
+                    // further in belongs to code after an early exit, such as
+                    // the rest of a prong whose first statement is a guard.
+                    if (s.first_line != 0 and e.line > s.first_line) continue;
                     if (e.executed) break :inside true;
                     any = true;
                 }

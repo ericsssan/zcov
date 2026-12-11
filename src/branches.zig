@@ -18,6 +18,9 @@ const std = @import("std");
 pub const Span = struct {
     start_line: u32,
     end_line: u32,
+    /// Line of the body's first token, where its first statement starts; 0
+    /// for an empty body.
+    first_line: u32 = 0,
 
     /// Whether `line` is part of the conditional body itself.
     ///
@@ -41,7 +44,7 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
     errdefer out.deinit(gpa);
 
     // Open braces, innermost last.
-    const Open = struct { line: u32, conditional: bool };
+    const Open = struct { line: u32, conditional: bool, first_line: u32 = 0 };
     var stack: std.ArrayList(Open) = .empty;
     defer stack.deinit(gpa);
 
@@ -57,6 +60,10 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
         const t = tok.next();
         while (scanned < t.loc.start) : (scanned += 1) {
             if (source[scanned] == '\n') line += 1;
+        }
+        if (stack.items.len > 0 and t.tag != .r_brace and t.tag != .eof) {
+            const top = &stack.items[stack.items.len - 1];
+            if (top.first_line == 0) top.first_line = line;
         }
         switch (t.tag) {
             .eof => break,
@@ -81,7 +88,7 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
             .r_brace => {
                 const open = stack.pop() orelse continue; // unbalanced source
                 if (open.conditional) {
-                    try out.append(gpa, .{ .start_line = open.line, .end_line = line });
+                    try out.append(gpa, .{ .start_line = open.line, .end_line = line, .first_line = open.first_line });
                 }
             },
             else => {},
@@ -322,6 +329,27 @@ test "unbalanced source does not crash or report a span" {
     defer alloc.free(spans);
     // The unclosed braces never produce an end line, so nothing is reported.
     try std.testing.expectEqual(@as(usize, 0), spans.len);
+}
+
+test "a body records the line its first statement starts on" {
+    const alloc = std.testing.allocator;
+    const src =
+        \\fn f(op: u8) void {
+        \\    switch (op) {
+        \\        1 => {
+        \\
+        \\            if (len < 2) return;
+        \\            g();
+        \\        },
+        \\        else => {},
+        \\    }
+        \\}
+    ;
+    const spans = try spansOf(alloc, src);
+    defer alloc.free(spans);
+    const prong = innermost(spans, 6).?;
+    try std.testing.expectEqual(@as(u32, 3), prong.start_line);
+    try std.testing.expectEqual(@as(u32, 5), prong.first_line);
 }
 
 test "markNested: guards and trys inside a statement are nested" {
