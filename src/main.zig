@@ -253,13 +253,18 @@ fn cmdTest(
     // Scoped so the temp dir is removed before exiting: std.process.exit does
     // not run defers.
     const exit_code: u8 = code: {
-        var run_result = try orchestrator.run(.{
+        var run_result = orchestrator.run(.{
             .project_dir = opts.project,
             .extra_args = opts.extra_args.items,
             .allocator = gpa,
             .io = io,
             .parent_environ = parent_environ,
-        });
+        }) catch |e| switch (e) {
+            // The orchestrator has said what went wrong (no build.zig, an
+            // unreadable project directory).
+            error.WrapperFailed => break :code 1,
+            else => return e,
+        };
         defer run_result.deinit();
         const test_code = run_result.test_exit_code;
 

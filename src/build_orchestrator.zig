@@ -239,10 +239,18 @@ fn setUpWrapper(
     defer dir.close(io);
     // The wrapper imports build.zig; without one the build would fail with a
     // compile error about the wrapper, which says nothing useful.
-    const build_zig = dir.readFileAlloc(io, "build.zig", allocator, .limited(16 << 20)) catch |e| switch (e) {
+    const build_zig = dir.readFileAllocOptions(io, "build.zig", allocator, .limited(16 << 20), .of(u8), 0) catch |e| switch (e) {
         error.FileNotFound => {
             std.debug.print("zig-cov: no build.zig in {s} (use --project=<dir>)\n", .{project_dir});
             return error.WrapperFailed;
+        },
+        error.StreamTooLong => {
+            std.debug.print(
+                "zig-cov: {s}/build.zig is over 16 MiB, too large to check; running it directly,\n" ++
+                    "         which only works if it declares the coverage options (README, Setup)\n",
+                .{project_dir},
+            );
+            return null;
         },
         else => {
             std.debug.print("zig-cov: cannot read {s}/build.zig: {t}\n", .{ project_dir, e });
@@ -250,21 +258,32 @@ fn setUpWrapper(
         },
     };
     defer allocator.free(build_zig);
-    if (std.mem.indexOf(u8, build_zig, "\"coverage-rt\"") != null) return null;
-    if (std.mem.indexOf(u8, build_zig, "lazyImport(") != null) {
-        std.debug.print(
-            "zig-cov: build.zig uses b.lazyImport, which cannot run under zig-cov's wrapper build\n" ++
-                "         script; running build.zig directly, which needs the optional setup (README, Setup)\n",
-            .{},
-        );
-        return null;
+    switch (scanBuildZig(build_zig)) {
+        .wrap => {},
+        // The optional setup (README, Setup): build.zig instruments its tests itself.
+        .manual_setup => return null,
+        .lazy_import => {
+            std.debug.print(
+                "zig-cov: build.zig uses b.lazyImport, which cannot run under zig-cov's wrapper build\n" ++
+                    "         script; running build.zig directly, which needs the optional setup (README, Setup)\n",
+                .{},
+            );
+            return null;
+        },
     }
 
     var raw: [8]u8 = undefined;
     io.random(&raw);
     const hex = std.fmt.bytesToHex(raw, .lower);
     const name = std.fmt.bufPrint(buf, ".zig-cov-build-{s}.zig", .{&hex}) catch return error.WrapperFailed;
-    armWrapperCleanup(allocator, project_dir, name);
+    armWrapperCleanup(allocator, project_dir, name) catch |e| {
+        std.debug.print(
+            "zig-cov: cannot prepare to remove {s} if zig-cov is interrupted ({t}); running the\n" ++
+                "         project's build.zig directly, which only works if it declares the coverage options\n",
+            .{ name, e },
+        );
+        return null;
+    };
     dir.writeFile(io, .{ .sub_path = name, .data = wrapper_source, .flags = .{ .exclusive = true } }) catch |e| {
         disarmWrapperCleanup();
         // A partial file from a failed write (a full disk) is ours to remove;
@@ -278,6 +297,48 @@ fn setUpWrapper(
         return null;
     };
     return name;
+}
+
+const BuildZigKind = enum { wrap, manual_setup, lazy_import };
+
+/// Decide how to run a project's build.zig from its tokens, so that comments
+/// and spacing do not matter: `"coverage-rt"` as a string literal means the
+/// optional setup is there (README, Setup), and a call to `lazyImport` cannot
+/// run under the wrapper (see build_wrapper.zig).
+fn scanBuildZig(source: [:0]const u8) BuildZigKind {
+    var tokenizer: std.zig.Tokenizer = .init(source);
+    var lazy_import = false;
+    var prev_lazy_import = false;
+    while (true) {
+        const token = tokenizer.next();
+        const text = source[token.loc.start..token.loc.end];
+        switch (token.tag) {
+            .eof => break,
+            .string_literal => if (std.mem.eql(u8, text, "\"coverage-rt\"")) return .manual_setup,
+            .l_paren => if (prev_lazy_import) {
+                lazy_import = true;
+            },
+            else => {},
+        }
+        prev_lazy_import = token.tag == .identifier and std.mem.eql(u8, text, "lazyImport");
+    }
+    return if (lazy_import) .lazy_import else .wrap;
+}
+
+test scanBuildZig {
+    try std.testing.expectEqual(BuildZigKind.wrap, scanBuildZig("pub fn build(b: *B) void {}"));
+    try std.testing.expectEqual(BuildZigKind.manual_setup, scanBuildZig(
+        \\const rt = b.option([]const u8, "coverage-rt", "") orelse null;
+        \\if (b.lazyImport(@This(), "dep")) |d| _ = d;
+    ));
+    // Mentioned only in comments: the wrapper still runs.
+    try std.testing.expectEqual(BuildZigKind.wrap, scanBuildZig(
+        \\// zig-cov's "coverage-rt" option is not needed any more
+        \\/// b.lazyImport(@This(), "dep") was removed
+    ));
+    try std.testing.expectEqual(BuildZigKind.lazy_import, scanBuildZig("_ = b.lazyImport (@This(), \"dep\");"));
+    try std.testing.expectEqual(BuildZigKind.lazy_import, scanBuildZig("_ = b.lazyImport\n    // why\n    (@This(), \"dep\");"));
+    try std.testing.expectEqual(BuildZigKind.wrap, scanBuildZig("const lazyImport = 1; _ = .{lazyImport};"));
 }
 
 // Removing the wrapper when zig-cov is interrupted. A defer does not run when
@@ -296,12 +357,12 @@ const cleanup_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
 var cleanup_prev: [cleanup_signals.len]std.posix.Sigaction = undefined;
 var cleanup_installed: [cleanup_signals.len]bool = @splat(false);
 
-fn armWrapperCleanup(allocator: std.mem.Allocator, project_dir: []const u8, name: []const u8) void {
-    if (name.len >= cleanup_name.len) return;
-    const dir_z = allocator.dupeSentinel(u8, project_dir, 0) catch return;
+fn armWrapperCleanup(allocator: std.mem.Allocator, project_dir: []const u8, name: []const u8) error{ NameTooLong, OutOfMemory, CannotOpenDirectory }!void {
+    if (name.len >= cleanup_name.len) return error.NameTooLong;
+    const dir_z = try allocator.dupeSentinel(u8, project_dir, 0);
     defer allocator.free(dir_z);
     const fd = std.c.open(dir_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
-    if (fd < 0) return;
+    if (fd < 0) return error.CannotOpenDirectory;
     @memcpy(cleanup_name[0..name.len], name);
     cleanup_name[name.len] = 0;
     cleanup_dir_fd = fd;
