@@ -46,6 +46,22 @@ pub const exit_below_threshold: u8 = 1;
 /// failed test; 125 is what `timeout` and `git bisect run` use for the same.
 pub const exit_error: u8 = 125;
 
+/// A --fail-under percentage: a finite number in 0..100, or null.
+fn parseFailUnder(val: []const u8) ?f64 {
+    const v = std.fmt.parseFloat(f64, val) catch return null;
+    if (!std.math.isFinite(v) or v < 0 or v > 100) return null;
+    return v;
+}
+
+test "parseFailUnder accepts 0..100 and rejects everything else" {
+    try std.testing.expectEqual(@as(?f64, 0), parseFailUnder("0"));
+    try std.testing.expectEqual(@as(?f64, 85.5), parseFailUnder("85.5"));
+    try std.testing.expectEqual(@as(?f64, 100), parseFailUnder("100"));
+    for ([_][]const u8{ "nan", "NaN", "inf", "-inf", "-1", "100.1", "1e3", "", "abc" }) |bad| {
+        try std.testing.expectEqual(@as(?f64, null), parseFailUnder(bad));
+    }
+}
+
 pub fn main(init: std.process.Init) void {
     run(init) catch |err| {
         std.debug.print("zig-cov: error: {t}\n", .{err});
@@ -229,8 +245,8 @@ fn parseOpts(gpa: std.mem.Allocator, raw_args: []const []const u8) !Opts {
             opts.output = arg["--output=".len..];
         } else if (std.mem.startsWith(u8, arg, "--fail-under=")) {
             const val = arg["--fail-under=".len..];
-            opts.fail_under = std.fmt.parseFloat(f64, val) catch {
-                std.debug.print("zig-cov: invalid --fail-under value '{s}'\n", .{val});
+            opts.fail_under = parseFailUnder(val) orelse {
+                std.debug.print("zig-cov: invalid --fail-under value '{s}' (expected a number from 0 to 100)\n", .{val});
                 std.process.exit(exit_error);
             };
         } else if (std.mem.eql(u8, arg, "--color=on")) {

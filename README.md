@@ -241,9 +241,13 @@ that ran, then exits with `zig build test`'s exit code, so CI still goes red.
 |------|---------|
 | `0` | Tests passed and coverage met `--fail-under` (if given) |
 | `1` | Line coverage is below `--fail-under` (any `--format`) |
-| `n` | `zig build test` failed with exit code `n`, passed through (normally `1`) |
+| `n` | `zig build test` failed and exited with code `n`; this is `zig build`'s own exit code, passed through unchanged (normally `1`) |
 | `128+n` | `zig build test` was killed by signal `n` |
-| `125` | zig-cov itself failed: bad arguments, I/O error, no coverage data, or an internal error |
+| `125` | zig-cov itself failed: bad arguments, I/O error, no coverage data, `zig build` stopped or ended in an unknown way, or an internal error |
+
+Because `n` is passed through, a `zig build` that itself exits with `125` or
+with `128+n` (for example because a child it ran was killed by a signal) looks
+the same as zig-cov's own codes. Read the log to tell them apart.
 
 A test failure takes precedence over `--fail-under`.
 

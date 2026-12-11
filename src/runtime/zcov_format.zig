@@ -85,7 +85,12 @@ pub fn write(
         .EXIST => error.FileExists,
         else => error.WriteError,
     };
-    defer _ = std.c.close(fd);
+    errdefer {
+        // Leave no truncated .zcov behind; close and unlink are both
+        // async-signal-safe. The file is ours: O_EXCL just created it.
+        _ = std.c.close(fd);
+        _ = std.c.unlink(path.ptr);
+    }
 
     const hdr = Header{
         .magic = magic,
@@ -99,6 +104,7 @@ pub fn write(
     try writeAll(fd, bin_path);
     try writeAll(fd, std.mem.sliceAsBytes(pcs));
     try writeAll(fd, counts);
+    _ = std.c.close(fd);
 }
 
 fn writeAll(fd: std.c.fd_t, bytes: []const u8) error{WriteError}!void {
@@ -206,8 +212,18 @@ pub fn read(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ReadErro
     };
 }
 
+/// A path to `name` inside `tmp`, NUL-terminated, in `buf`.
+fn tmpPath(tmp: *std.testing.TmpDir, buf: *[std.fs.max_path_bytes + 1]u8, name: []const u8) ![:0]const u8 {
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir_path, name }, 0);
+}
+
 test "zcov_format write produces valid header bytes" {
-    const path: [:0]const u8 = "/tmp/zcov-unit-hdr.zcov";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-hdr.zcov");
     const pcs = [_]u64{ 0x1000, 0x2000, 0x3000 };
     const counts = [_]u8{ 1, 0, 7 };
     const bin = "/usr/bin/test-bin";
@@ -227,7 +243,10 @@ test "zcov_format write produces valid header bytes" {
 }
 
 test "zcov_format write empty pcs produces zero num_pcs in header" {
-    const path: [:0]const u8 = "/tmp/zcov-unit-empty.zcov";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-empty.zcov");
     _ = std.c.unlink(path.ptr);
     try write(path, 0, "/bin/empty", &.{}, &.{});
 
@@ -247,14 +266,17 @@ test "zcov_format write returns error for bin_path exceeding u16 max" {
     @memset(too_long, 'x');
     try std.testing.expectError(
         error.BinPathTooLong,
-        write("/tmp/zcov-unit-toolong.zcov", 0, too_long, &.{}, &.{}),
+        write("/nonexistent/zcov-unit-toolong.zcov", 0, too_long, &.{}, &.{}),
     );
 }
 
 test "zcov_format round-trip: read back matches what was written" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const path: [:0]const u8 = "/tmp/zcov-unit-roundtrip.zcov";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-roundtrip.zcov");
     const pcs_in = [_]u64{ 0xdeadbeef, 0xcafebabe, 0x12345678 };
     const counts_in = [_]u8{ 3, 0, 255 };
     const bin_in = "/usr/bin/mytest";
@@ -277,7 +299,10 @@ test "zcov_format round-trip: read back matches what was written" {
 test "zcov_format read rejects bad magic" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const path: [:0]const u8 = "/tmp/zcov-unit-badmagic.zcov";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-badmagic.zcov");
 
     var hdr = Header{
         .magic = .{ 'B', 'A', 'D', '!' },
@@ -296,7 +321,10 @@ test "zcov_format read rejects bad magic" {
 test "zcov_format read rejects unsupported version" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const path: [:0]const u8 = "/tmp/zcov-unit-badver.zcov";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-badver.zcov");
 
     var hdr = Header{
         .magic = magic,
@@ -315,7 +343,10 @@ test "zcov_format read rejects unsupported version" {
 test "zcov_format read returns EndOfStream on truncated file" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const path: [:0]const u8 = "/tmp/zcov-unit-truncated.zcov";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-truncated.zcov");
 
     // Write only 2 bytes — a full header requires @sizeOf(Header) bytes.
     const f = fopen(path.ptr, "wb") orelse return error.TestFailed;
@@ -329,7 +360,10 @@ test "zcov_format read returns EndOfStream on truncated file" {
 test "zcov_format round-trip preserves per-block counts" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const path: [:0]const u8 = "/tmp/zcov-unit-counts.zcov";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-counts.zcov");
     const pcs_in = [_]u64{ 0x10, 0x20, 0x30, 0x40 };
     // A zero count is a real miss and must survive the round trip.
     const counts_in = [_]u8{ 5, 0, 0, 255 };
@@ -346,7 +380,10 @@ test "zcov_format round-trip preserves per-block counts" {
 test "zcov_format hitPcs returns only the blocks that executed" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const path: [:0]const u8 = "/tmp/zcov-unit-hitpcs.zcov";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-hitpcs.zcov");
     const pcs_in = [_]u64{ 0x10, 0x20, 0x30, 0x40 };
     const counts_in = [_]u8{ 1, 0, 9, 0 };
 
@@ -365,7 +402,7 @@ test "zcov_format write rejects mismatched pcs and counts" {
     const counts = [_]u8{1};
     try std.testing.expectError(
         error.CountMismatch,
-        write("/tmp/zcov-unit-mismatch.zcov", 0, "/bin/x", &pcs, &counts),
+        write("/nonexistent/zcov-unit-mismatch.zcov", 0, "/bin/x", &pcs, &counts),
     );
 }
 
@@ -411,4 +448,24 @@ test "zcov_format write refuses to replace an existing file" {
 
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings(old, try tmp.dir.readFile(io, "coverage-1.zcov", &buf));
+}
+
+test "zcov_format write removes the partial file when a write fails" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+    // A file size limit of 0 makes the first write fail with EFBIG (SIGXFSZ ignored).
+    const old_xfsz = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var saved_act: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.XFSZ, &old_xfsz, &saved_act);
+    defer std.posix.sigaction(.XFSZ, &saved_act, null);
+    const saved_lim = try std.posix.getrlimit(.FSIZE);
+    try std.posix.setrlimit(.FSIZE, .{ .cur = 0, .max = saved_lim.max });
+    defer std.posix.setrlimit(.FSIZE, saved_lim) catch {};
+
+    const pcs = [_]u64{0x10};
+    const counts = [_]u8{1};
+    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &pcs, &counts));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "coverage-1.zcov", .{}));
 }
