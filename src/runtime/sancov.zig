@@ -27,6 +27,8 @@
 //! Environment variables:
 //!   ZIG_COV_DIR     Output directory for .zcov files (default: current dir)
 //!   ZIG_COV_DEBUG   Print what was recorded
+//!   ZIG_COV_LOCK    A lock file; instrumented processes run one at a time
+//!                   (see `serialize`). `zig-cov test` sets it.
 //!
 //! Build integration: users add to their build.zig:
 //!   const coverage = b.option(bool, "coverage", "Enable zig-cov") orelse false;
@@ -242,9 +244,46 @@ fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
 fn registerAtExit() callconv(.c) void {
     if (registered) return;
     registered = true;
+    // Only instrumented binaries take part; an uninstrumented one has no
+    // fuzzer to race with and nothing to record.
+    if (counters().len != 0) serialize();
     prepare();
     _ = atexit(&writeCoverageOnExit);
 }
+
+/// Wait until no other instrumented process of this `zig-cov test` run is
+/// alive, then hold that position until this process exits.
+///
+/// Two fuzz-instrumented test binaries starting together in one cache
+/// directory race in Zig's fuzzer setup on macOS, and one dies with "failed to
+/// create file 'tmp/libfuzzer.log': FileNotFound". Ordering the run steps in
+/// the build graph would avoid that, but there a failed test marks every later
+/// run "transitive failure", so those never run and their coverage is lost.
+/// An exclusive flock taken here, before main and so before the fuzzer is set
+/// up, orders the processes instead: the kernel releases it when the process
+/// ends, whether it passed, failed or crashed, and the next one goes on.
+///
+/// The variable is removed once the lock is held, so a process this one
+/// starts does not wait for it to finish.
+fn serialize() void {
+    const path = std.c.getenv("ZIG_COV_LOCK") orelse return;
+    const debug = std.c.getenv("ZIG_COV_DEBUG") != null;
+    const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) {
+        if (debug) std.debug.print("zig-cov[debug]: cannot open ZIG_COV_LOCK {s}: {t}; not waiting for other test processes\n", .{ path, std.posix.errno(-1) });
+        return;
+    }
+    while (std.c.flock(fd, std.c.LOCK.EX) != 0) {
+        const err = std.posix.errno(-1);
+        if (err == .INTR) continue;
+        if (debug) std.debug.print("zig-cov[debug]: cannot lock ZIG_COV_LOCK {s}: {t}; not waiting for other test processes\n", .{ path, err });
+        break;
+    }
+    _ = unsetenv("ZIG_COV_LOCK");
+    // fd stays open: closing it would release the lock.
+}
+
+extern fn unsetenv(name: [*:0]const u8) c_int;
 
 const ctor_section = switch (builtin.object_format) {
     .elf => ".init_array",

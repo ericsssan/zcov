@@ -118,6 +118,18 @@ pub fn build(b: *std.Build) void {
     itest_options.addOptionPath("rt_lib_path", rt_obj.getEmittedBin());
     itest_options.addOptionPathUntracked("sample_dir", b.path("test/sample"));
     itest_options.addOptionPathUntracked("failing_dir", b.path("test/failing"));
+    // A project with no zig-cov setup in its build.zig.
+    itest_options.addOptionPathUntracked("zero_setup_dir", b.path("test/zero-setup"));
+    // No setup either, one failing and one passing test binary.
+    itest_options.addOptionPathUntracked("mixed_dir", b.path("test/mixed"));
+    // Shaped like `zig init`: a module shared by an exe, its tests and a library's tests.
+    itest_options.addOptionPathUntracked("shared_module_dir", b.path("test/shared-module"));
+    // The optional setup plus b.lazyImport of a path dependency.
+    itest_options.addOptionPathUntracked("lazy_import_dir", b.path("test/lazy-import"));
+    // Tests built for the host and for a target that cannot run here.
+    itest_options.addOptionPathUntracked("foreign_target_dir", b.path("test/foreign-target"));
+    itest_options.addOptionPathUntracked("import_cycle_dir", b.path("test/import-cycle"));
+    itest_options.addOptionPathUntracked("c_source_dir", b.path("test/c-source"));
     // The CLI itself, for end-to-end runs. The test copies it next to
     // zig-cov-rt.o, which is where it looks for the runtime.
     itest_options.addOptionPath("zig_cov_exe", exe.getEmittedBin());

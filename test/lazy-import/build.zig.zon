@@ -1,0 +1,9 @@
+.{
+    .name = .lazy_import,
+    .version = "0.0.0",
+    .fingerprint = 0x20efef4db3e21ab2,
+    .dependencies = .{
+        .helper = .{ .path = "helper", .lazy = true },
+    },
+    .paths = .{""},
+}

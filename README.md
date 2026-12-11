@@ -86,28 +86,121 @@ the sample's tests, so it takes a minute or two. Arguments are passed to
 
 ## Setup
 
-Add to your `build.zig`:
+None: nothing needs to be added to your `build.zig`. Run `zig-cov test` in a
+project that has a `build.zig` with a `test` step.
 
-```zig
-const coverage = b.option(bool, "coverage", "Enable zig-cov") orelse false;
-const rt_path  = b.option([]const u8, "coverage-rt", "zig-cov-rt path") orelse null;
+`zig build` has no flag that reaches into a project's test compiles, so
+`zig-cov test` runs your build through a small wrapper build script instead:
 
-if (coverage) {
-    unit_tests.use_llvm = true;                  // required (see note below)
-    unit_tests.root_module.fuzz = true;          // emits counters + PC table
-    unit_tests.root_module.link_libc = true;     // required (see note below)
-    if (rt_path) |p| unit_tests.root_module.addObjectFile(.{ .cwd_relative = p });
-}
+1. It writes `.zig-cov-build-<random>.zig` next to your `build.zig` (it has to
+   sit there: `zig build` treats the build file's directory as the build root,
+   and the wrapper imports your `build.zig`).
+2. It runs `zig build --build-file .zig-cov-build-<random>.zig test`. The
+   wrapper calls your `build` function unchanged, then walks every step your
+   build declared and instruments each test compile step it reaches (see
+   below).
+3. It deletes the wrapper when the build ends, pass or fail, and also when
+   zig-cov is interrupted with Ctrl-C, SIGTERM (a cancelled CI job) or SIGHUP.
+   A signal that was ignored when zig-cov started (`nohup`, `trap '' HUP`)
+   stays ignored, and the run carries on.
+
+Your `build.zig` and the rest of the project are not modified. A process
+killed with SIGKILL, or a crash, can still leave the wrapper behind; it is safe
+to delete, and you can keep it out of version control with this line in
+`.gitignore`:
+
+```
+.zig-cov-build-*.zig
 ```
 
-That's the only change needed. zig-cov passes the flags automatically when you use `zig-cov test`.
+zig-cov skips the wrapper and runs
+`zig build test -Dcoverage=true -Dcoverage-rt=<path>` on your own `build.zig`
+in these cases:
+
+- Your `build.zig` declares the `coverage-rt` option (the optional setup
+  below): zig-cov looks for the string literal `"coverage-rt"` outside
+  comments. Your build then decides what gets instrumented, as before.
+- Your `build.zig` calls `b.lazyImport`. That call only compiles when your
+  `build.zig` is the build script `zig build` runs, so it cannot work under the
+  wrapper. Such a project needs the optional setup; without it, the run fails
+  with `invalid option: "coverage"`, after a note saying why.
+- The project directory is not writable, or zig-cov cannot open it to clean
+  up after a signal. zig-cov says so; this, too, works when the project has
+  the optional setup.
+- Your `build.zig` is over 16 MiB, too large for zig-cov to check. zig-cov
+  says so.
+
+Instrumented test binaries take turns: two of them starting together race in
+Zig's fuzzer setup on macOS, and one dies with "failed to create file
+'tmp/libfuzzer.log'". `zig-cov test` sets `ZIG_COV_LOCK` to a lock file, and
+the runtime in each instrumented binary holds that lock from before `main`
+until the process exits. The build graph is left as it is, so a binary whose
+tests fail or crash does not stop the others from running and being measured.
+This works the same with the optional setup below; nothing needs to be added
+for it.
+
+Arguments after `--` still go to `zig build`.
+
+The wrapper applies these settings to each test compile step built for the
+machine zig-cov runs on (same CPU architecture, OS and ABI). Tests for other
+targets, as in a cross-compiled test matrix, are left as they are: the runtime
+object is built for the host, and they could not run here to produce coverage
+anyway. zig-cov lists the ones it leaves out. That includes a test for this
+machine built for another C ABI (`-Dtarget=native-native-musl` on a glibc
+system), which could run here but would link the runtime against the wrong
+libc. Each instrumented test gets its own copy of its root module, so a
+module it shares with an executable or with other tests (as in the `zig init`
+template, where the exe's tests use the exe's root module) is not changed:
+the executable is built as usual, and each test binary links the runtime once.
+If the root module imports itself, or sits in an import cycle, the modules in
+that cycle are copied with it. C and C++ sources are compiled without
+instrumentation (see Limitations).
+
+```zig
+unit_tests.use_llvm = true;                  // required (see note below)
+unit_tests.root_module.fuzz = true;          // emits counters + PC table
+unit_tests.root_module.link_libc = true;     // required (see note below)
+unit_tests.root_module.addObjectFile(.{ .cwd_relative = "<path to zig-cov-rt.o>" });
+```
 
 > **Why these three?**
 > - `fuzz`: this is the switch that makes LLVM emit inline 8-bit counters and the table of block addresses they belong to (`__sancov_cntrs` / `__sancov_pcs1`), which is what the zig-cov runtime reads. It is the only coverage instrumentation Zig's build system exposes. Note it also makes the test binary require the build runner — `zig build test` is fine, but the binary can no longer be executed standalone.
 > - `use_llvm`: instrumentation is only emitted by the LLVM backend. The self-hosted backends emit **none**, silently, so forcing LLVM is required.
 > - `link_libc`: the runtime writes the `.zcov` from a libc `atexit` handler (and uses `fopen`). Without libc, `std.process.exit` exits via a raw syscall on Linux and the handler never runs.
 >
-> `rt_path` points at `zig-cov-rt.o` — a relocatable object, so the sancov symbols are force-included (a static archive gets dropped by `lld`).
+> `zig-cov-rt.o` is a relocatable object, so the sancov symbols are force-included (a static archive gets dropped by `lld`).
+
+### Optional: choosing what gets instrumented
+
+Every step with `kind == .test` that any top-level step depends on is
+instrumented, including tests from dependencies that your steps pull in. If
+you want to choose for yourself (for instance to leave one test binary
+uninstrumented), declare the two options zig-cov passes and instrument the
+steps you want. When your `build.zig` declares `coverage-rt`, the wrapper leaves
+every step as your build function set it up:
+
+```zig
+const coverage = b.option(bool, "coverage", "Enable zig-cov") orelse false;
+const rt_path  = b.option([]const u8, "coverage-rt", "zig-cov-rt path") orelse null;
+
+if (coverage) {
+    unit_tests.use_llvm = true;
+    unit_tests.root_module.fuzz = true;
+    unit_tests.root_module.link_libc = true;
+    if (rt_path) |p| unit_tests.root_module.addObjectFile(.{ .cwd_relative = p });
+}
+```
+
+This snippet is optional. Earlier versions of zig-cov required it, so projects
+that have it keep working unchanged.
+
+If you instrument an executable this way that starts instrumented children,
+note `ZIG_COV_LOCK`: the runtime takes the lock in a constructor before `main`
+and then removes the variable, so children started afterwards do not wait for
+it. A process that copied its environment before that constructor ran, and
+passes the copy to an instrumented child, would make the child wait for the
+parent to exit: a deadlock if the parent waits for the child. zig-cov's own `build.zig` uses it, to keep the test
+binary whose root module is the runtime itself uninstrumented.
 
 ## Usage
 
@@ -341,7 +434,7 @@ zig build bench
 
 ## Limitations
 
-- **Requires the LLVM backend.** `sanitize_coverage_trace_pc_guard` is only emitted by the LLVM backend. Zig increasingly defaults to the self-hosted backend (already the case for Debug on x86_64), which silently produces no instrumentation, so the setup snippet forces it with `use_llvm = true`. This also means `Debug` or `ReleaseSafe` only — `ReleaseFast`/`ReleaseSmall` are not supported. Coverage is inherently a debug-time activity, so this is not expected to be a practical constraint. Tracked upstream: [#23242](https://github.com/ziglang/zig/issues/23242).
+- **Requires the LLVM backend.** Coverage instrumentation is only emitted by the LLVM backend. Zig increasingly defaults to the self-hosted backend (already the case for Debug on x86_64), which silently produces no instrumentation, so zig-cov forces LLVM with `use_llvm = true` on every test step it instruments (and the optional snippet does the same). This also means `Debug` or `ReleaseSafe` only — `ReleaseFast`/`ReleaseSmall` are not supported. Coverage is inherently a debug-time activity, so this is not expected to be a practical constraint. Tracked upstream: [#23242](https://github.com/ziglang/zig/issues/23242).
 - **Line-level accuracy.** The fast mode reports line coverage, not branch/expression coverage. A line is marked hit if any control-flow edge on that line executed.
 - **Line coverage is inferred.** Coverage points are chosen by the Zig compiler, and it places them where *fuzzing* benefits rather than at every branch — `Sema.zig` marks error-handling branches as points of interest and explicitly declines others ("code coverage is not valuable on either branch", "not wanted for panic branches"). Most code therefore has no counter of its own, and whether it ran has to be worked out.
 
@@ -364,6 +457,7 @@ zig build bench
 
   On a hand-labelled fixture of 164 lines (Debug, identical on macOS and Linux, AArch64 and x86-64), zig-cov misreports one line, a loop body that ran exactly 256 times, and leaves out 16 it cannot settle, 13 of them in switch prongs. Address order alone misreported 34, 7 of them untested lines reported as covered. The integration test pins these cases (`test/accuracy`).
 - **No function coverage.** The Functions column reads "not measured".
+- **C and C++ sources are not measured.** With `fuzz` on, C code fails to link (`undefined symbol: __sanitizer_cov_trace_const_cmp4`). Supplying those callbacks does not help: clang gives C code counters but no table of the addresses they belong to, and Zig's fuzzer runtime stops the test at start ("pc counters length and pcs length do not match"). zig-cov therefore moves the C sources of each module in a test to a module of their own, with the same C settings and `fuzz = false`, which the original module imports. The test builds and runs, and all of its Zig code is measured; only the C code is not. With the optional setup you do this yourself: put C sources in a module of their own with `fuzz = false` and import it. Setting `fuzz = false` on a module that also has Zig code is not enough: the modules it imports inherit it and drop out of the report.
 - **No Windows support yet.** Three concrete gaps need fixing before Windows works:
   1. `std.debug.Info.load` only handles `.elf` and `.macho` — `.coff` (Windows PE) hits an `UnsupportedDebugInfo` error at runtime (`src/dwarf/resolver.zig`)
   2. The per-run temp directory is created with POSIX permissions (0700) under `$TMPDIR` or `/tmp` (`src/build_orchestrator.zig:201`)
