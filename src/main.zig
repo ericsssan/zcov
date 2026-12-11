@@ -11,12 +11,20 @@
 //!   --output=<path>           Output file path (default: stdout for summary,
 //!                             coverage.html for html)
 //!   --fail-under=<pct>        Exit 1 if line coverage is below this %
+//!                             (every format)
 //!   --color=on|off|auto       Terminal color (default: auto)
 //!   --project=<dir>           Project directory containing build.zig
 //!                             (default: current directory)
 //!   --include=<substr>        Only report files matching (repeatable;
 //!                             overrides the default project-dir filter)
 //!   --exclude=<substr>        Drop files matching (repeatable)
+//!
+//! Exit codes (see the README):
+//!   0      success
+//!   1      line coverage below --fail-under
+//!   n      `zig build test` failed with exit code n (passed through)
+//!   128+n  `zig build test` was killed by signal n
+//!   125    zig-cov itself failed: bad arguments, I/O or internal error
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -31,7 +39,37 @@ const json_report = @import("report/json.zig");
 const cobertura_report = @import("report/cobertura.zig");
 const github_report = @import("report/github.zig");
 const orchestrator = @import("build_orchestrator.zig");
-pub fn main(init: std.process.Init) !void {
+/// Line coverage fell short of --fail-under.
+pub const exit_below_threshold: u8 = 1;
+/// zig-cov's own failure (bad arguments, I/O, internal error). 125 because a
+/// test failure passes `zig build test`'s own code through, which is 1 for a
+/// failed test; 125 is what `timeout` and `git bisect run` use for the same.
+pub const exit_error: u8 = 125;
+
+/// A --fail-under percentage: a finite number in 0..100, or null.
+fn parseFailUnder(val: []const u8) ?f64 {
+    const v = std.fmt.parseFloat(f64, val) catch return null;
+    if (!std.math.isFinite(v) or v < 0 or v > 100) return null;
+    return v;
+}
+
+test "parseFailUnder accepts 0..100 and rejects everything else" {
+    try std.testing.expectEqual(@as(?f64, 0), parseFailUnder("0"));
+    try std.testing.expectEqual(@as(?f64, 85.5), parseFailUnder("85.5"));
+    try std.testing.expectEqual(@as(?f64, 100), parseFailUnder("100"));
+    for ([_][]const u8{ "nan", "NaN", "inf", "-inf", "-1", "100.1", "1e3", "", "abc" }) |bad| {
+        try std.testing.expectEqual(@as(?f64, null), parseFailUnder(bad));
+    }
+}
+
+pub fn main(init: std.process.Init) void {
+    run(init) catch |err| {
+        std.debug.print("zig-cov: error: {t}\n", .{err});
+        std.process.exit(exit_error);
+    };
+}
+
+fn run(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
@@ -62,7 +100,7 @@ pub fn main(init: std.process.Init) !void {
     } else {
         std.debug.print("zig-cov: unknown command '{s}'\n", .{cmd});
         printUsage();
-        std.process.exit(1);
+        std.process.exit(exit_error);
     }
 }
 
@@ -201,15 +239,15 @@ fn parseOpts(gpa: std.mem.Allocator, raw_args: []const []const u8) !Opts {
                 opts.format = .github;
             } else {
                 std.debug.print("zig-cov: unknown format '{s}'\n", .{val});
-                std.process.exit(1);
+                std.process.exit(exit_error);
             }
         } else if (std.mem.startsWith(u8, arg, "--output=")) {
             opts.output = arg["--output=".len..];
         } else if (std.mem.startsWith(u8, arg, "--fail-under=")) {
             const val = arg["--fail-under=".len..];
-            opts.fail_under = std.fmt.parseFloat(f64, val) catch {
-                std.debug.print("zig-cov: invalid --fail-under value '{s}'\n", .{val});
-                std.process.exit(1);
+            opts.fail_under = parseFailUnder(val) orelse {
+                std.debug.print("zig-cov: invalid --fail-under value '{s}' (expected a number from 0 to 100)\n", .{val});
+                std.process.exit(exit_error);
             };
         } else if (std.mem.eql(u8, arg, "--color=on")) {
             opts.color = true;
@@ -225,7 +263,7 @@ fn parseOpts(gpa: std.mem.Allocator, raw_args: []const []const u8) !Opts {
             const val = arg["--max-annotations=".len..];
             opts.max_annotations = std.fmt.parseInt(usize, val, 10) catch {
                 std.debug.print("zig-cov: invalid --max-annotations value '{s}'\n", .{val});
-                std.process.exit(1);
+                std.process.exit(exit_error);
             };
         } else {
             try opts.extra_args.append(gpa, arg);
@@ -262,7 +300,7 @@ fn cmdTest(
         }) catch |e| switch (e) {
             // The orchestrator has said what went wrong (no build.zig, an
             // unreadable project directory).
-            error.WrapperFailed => break :code 1,
+            error.WrapperFailed => break :code exit_error,
             else => return e,
         };
         defer run_result.deinit();
@@ -279,12 +317,12 @@ fn cmdTest(
                     "         the coverage-rt option, that it instruments them (README, Setup).\n",
                 .{},
             );
-            break :code 1;
+            break :code exit_error;
         }
 
         // Report first, then pass a test failure on: the coverage of the tests
         // that did run is still worth having, and CI must still go red.
-        const passes = try generateReport(gpa, io, run_result.zcov_files, &opts);
+        const outcome = try generateReport(gpa, io, run_result.zcov_files, &opts);
         if (test_code != 0) {
             std.debug.print(
                 "zig-cov: tests failed (zig build test exit code {d}); the report covers the tests that ran\n",
@@ -292,7 +330,7 @@ fn cmdTest(
             );
             break :code test_code;
         }
-        break :code if (passes) 0 else 1;
+        break :code outcome.exitCode();
     };
     if (exit_code != 0) std.process.exit(exit_code);
 }
@@ -304,7 +342,7 @@ fn cmdTest(
 fn cmdReport(gpa: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !void {
     if (raw_args.len == 0) {
         std.debug.print("zig-cov: report: no .zcov files specified\n", .{});
-        std.process.exit(1);
+        std.process.exit(exit_error);
     }
 
     var opts = try parseOpts(gpa, raw_args);
@@ -312,21 +350,36 @@ fn cmdReport(gpa: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !
 
     // Positional args (non-option args) are the .zcov files.
     const zcov_files = opts.extra_args.items;
-    if (!try generateReport(gpa, io, zcov_files, &opts)) std.process.exit(1);
+    const code = (try generateReport(gpa, io, zcov_files, &opts)).exitCode();
+    if (code != 0) std.process.exit(code);
 }
 
 // ---------------------------------------------------------------------------
 // Core: build coverage model from .zcov files, generate report
 // ---------------------------------------------------------------------------
 
-/// Returns false when the report could not be made or the --fail-under
-/// threshold was missed; the caller decides the exit code.
+const Outcome = enum {
+    pass,
+    below_threshold,
+    /// Nothing to report (no data resolved, or all of it filtered out).
+    no_data,
+
+    fn exitCode(o: Outcome) u8 {
+        return switch (o) {
+            .pass => 0,
+            .below_threshold => exit_below_threshold,
+            .no_data => exit_error,
+        };
+    }
+};
+
+/// The caller decides the exit code from the outcome.
 fn generateReport(
     gpa: std.mem.Allocator,
     io: std.Io,
     zcov_files: []const []const u8,
     opts: *const Opts,
-) !bool {
+) !Outcome {
     var builder = coverage.Builder.init(gpa);
     defer builder.deinit();
 
@@ -362,22 +415,35 @@ fn generateReport(
         } else {
             std.debug.print("zig-cov: no coverage data could be resolved\n", .{});
         }
-        return false;
+        return .no_data;
     }
 
     // Write report using a buffer for stdout.
     var stdout_buf: [4096]u8 = undefined;
     var stdout_fw = std.Io.File.stdout().writer(io, &stdout_buf);
     const stdout = &stdout_fw.interface;
+    return writeReport(gpa, io, stdout, &cov_data, opts, project_abs);
+}
 
+/// Write the report in `opts.format` and apply --fail-under, which holds for
+/// every format: summary and github say so in their own output, the others
+/// on stderr so a report piped to a file or another tool stays clean.
+fn writeReport(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    stdout: *std.Io.Writer,
+    cov_data: *const coverage.CoverageData,
+    opts: *const Opts,
+    project_abs: ?[]const u8,
+) !Outcome {
     switch (opts.format) {
         .summary => {
-            const passes = try summary_report.write(stdout, &cov_data, .{
+            const passes = try summary_report.write(stdout, cov_data, .{
                 .color = opts.color,
                 .fail_under = opts.fail_under,
             });
             try stdout.flush();
-            return passes;
+            return if (passes) .pass else .below_threshold;
         },
         .lcov => {
             // Repo-relative SF: paths, so Codecov/Coveralls can match the files.
@@ -387,11 +453,11 @@ fn generateReport(
                 defer file.close(io);
                 var file_buf: [4096]u8 = undefined;
                 var file_fw = file.writer(io, &file_buf);
-                try lcov_report.write(gpa, &file_fw.interface, &cov_data, lcov_opts);
+                try lcov_report.write(gpa, &file_fw.interface, cov_data, lcov_opts);
                 try file_fw.interface.flush();
                 std.debug.print("zig-cov: wrote LCOV to {s}\n", .{out_path});
             } else {
-                try lcov_report.write(gpa, stdout, &cov_data, lcov_opts);
+                try lcov_report.write(gpa, stdout, cov_data, lcov_opts);
                 try stdout.flush();
             }
         },
@@ -402,23 +468,23 @@ fn generateReport(
                 defer file.close(io);
                 var file_buf: [4096]u8 = undefined;
                 var file_fw = file.writer(io, &file_buf);
-                try json_report.write(gpa, &file_fw.interface, &cov_data);
+                try json_report.write(gpa, &file_fw.interface, cov_data);
                 try file_fw.interface.flush();
                 std.debug.print("zig-cov: wrote JSON to {s}\n", .{out_path});
             } else {
-                try json_report.write(gpa, stdout, &cov_data);
+                try json_report.write(gpa, stdout, cov_data);
                 try stdout.flush();
             }
         },
         .github => {
             // Workflow commands must reach the job log, so always stdout.
-            const passes = try github_report.write(gpa, stdout, &cov_data, .{
+            const passes = try github_report.write(gpa, stdout, cov_data, .{
                 .source_root = project_abs,
                 .max_annotations = opts.max_annotations,
                 .fail_under = opts.fail_under,
             });
             try stdout.flush();
-            return passes;
+            return if (passes) .pass else .below_threshold;
         },
         .cobertura => {
             // Timestamps come from the clock, so reports are not byte-identical
@@ -432,11 +498,11 @@ fn generateReport(
                 defer file.close(io);
                 var file_buf: [4096]u8 = undefined;
                 var file_fw = file.writer(io, &file_buf);
-                try cobertura_report.write(gpa, &file_fw.interface, &cov_data, cob_opts);
+                try cobertura_report.write(gpa, &file_fw.interface, cov_data, cob_opts);
                 try file_fw.interface.flush();
                 std.debug.print("zig-cov: wrote Cobertura XML to {s}\n", .{out_path});
             } else {
-                try cobertura_report.write(gpa, stdout, &cov_data, cob_opts);
+                try cobertura_report.write(gpa, stdout, cov_data, cob_opts);
                 try stdout.flush();
             }
         },
@@ -448,12 +514,18 @@ fn generateReport(
             defer file.close(io);
             var file_buf: [4096]u8 = undefined;
             var file_fw = file.writer(io, &file_buf);
-            try html_report.write(gpa, io, &file_fw.interface, &cov_data);
+            try html_report.write(gpa, io, &file_fw.interface, cov_data);
             try file_fw.interface.flush();
             std.debug.print("zig-cov: wrote HTML report to {s}\n", .{out_path});
         },
     }
-    return true;
+    const pct = cov_data.summary.linePercent();
+    if (opts.fail_under == 0 or pct >= opts.fail_under) return .pass;
+    std.debug.print(
+        "zig-cov: line coverage {d:.1}% is below --fail-under={d:.1}%\n",
+        .{ pct, opts.fail_under },
+    );
+    return .below_threshold;
 }
 
 fn processZcovFile(
@@ -689,4 +761,74 @@ test "PathFilter exclude wins over include and prefix" {
 test "PathFilter with no prefix and no rules keeps everything" {
     const f = PathFilter{ .project_prefix = null, .include = &.{}, .exclude = &.{} };
     try std.testing.expect(f.accept("/anything/goes.zig"));
+}
+
+// Half the lines hit: 50% line coverage.
+fn halfCoveredData(alloc: std.mem.Allocator, lines: []coverage.LineCoverage, files: []coverage.FileCoverage) coverage.CoverageData {
+    lines[0] = .{ .line = 1, .hit_count = 1 };
+    lines[1] = .{ .line = 2, .hit_count = 0 };
+    files[0] = .{ .path = "/nonexistent/zig-cov-test/x.zig", .lines = lines, .functions = &.{} };
+    return .{
+        .allocator = alloc,
+        .files = files,
+        .summary = .{ .lines_found = 2, .lines_hit = 1, .functions_found = 0, .functions_hit = 0 },
+    };
+}
+
+fn expectFailUnder(format: Format) !void {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+    const out_path = try std.fs.path.join(alloc, &.{ dir, "report.out" });
+    defer alloc.free(out_path);
+
+    var lines: [2]coverage.LineCoverage = undefined;
+    var files: [1]coverage.FileCoverage = undefined;
+    const data = halfCoveredData(alloc, &lines, &files);
+
+    var buf = std.Io.Writer.Allocating.init(alloc);
+    defer buf.deinit();
+    // Below the threshold: every format must report it.
+    var opts: Opts = .{ .format = format, .output = out_path, .color = false, .fail_under = 80 };
+    try std.testing.expectEqual(Outcome.below_threshold, try writeReport(alloc, io, &buf.writer, &data, &opts, null));
+    try std.testing.expectEqual(exit_below_threshold, Outcome.below_threshold.exitCode());
+    // At or above it, and with no threshold, it passes.
+    tmp.dir.deleteFile(io, "report.out") catch {};
+    opts.fail_under = 50;
+    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null));
+    opts.fail_under = 0;
+    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null));
+}
+
+test "fail-under applies to lcov" {
+    try expectFailUnder(.lcov);
+}
+test "fail-under applies to json" {
+    try expectFailUnder(.json);
+}
+test "fail-under applies to html" {
+    try expectFailUnder(.html);
+}
+test "fail-under applies to cobertura" {
+    try expectFailUnder(.cobertura);
+}
+test "fail-under applies to summary" {
+    try expectFailUnder(.summary);
+}
+test "fail-under applies to github" {
+    try expectFailUnder(.github);
+}
+
+test "zig-cov's own failure code is distinct from the pass-through codes" {
+    try std.testing.expectEqual(@as(u8, 125), exit_error);
+    try std.testing.expectEqual(exit_error, Outcome.no_data.exitCode());
+    try std.testing.expect(exit_error != exit_below_threshold);
+    try std.testing.expectEqual(@as(u8, 0), Outcome.pass.exitCode());
+}
+
+test {
+    _ = orchestrator;
 }

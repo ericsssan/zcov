@@ -235,6 +235,22 @@ zig-cov test -- --summary all
 If tests fail or crash, `zig-cov test` still writes the report for everything
 that ran, then exits with `zig build test`'s exit code, so CI still goes red.
 
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Tests passed and coverage met `--fail-under` (if given) |
+| `1` | Line coverage is below `--fail-under` (any `--format`) |
+| `n` | `zig build test` failed and exited with code `n`; this is `zig build`'s own exit code, passed through unchanged (normally `1`) |
+| `128+n` | `zig build test` was killed by signal `n` |
+| `125` | zig-cov itself failed: bad arguments, I/O error, no coverage data, `zig build` stopped or ended in an unknown way, or an internal error |
+
+Because `n` is passed through, a `zig build` that itself exits with `125` or
+with `128+n` (for example because a child it ran was killed by a signal) looks
+the same as zig-cov's own codes. Read the log to tell them apart.
+
+A test failure takes precedence over `--fail-under`.
+
 ### Generate a report from existing .zcov files
 
 ```sh
@@ -248,7 +264,7 @@ zig-cov report --format=lcov *.zcov
 |------|---------|-------------|
 | `--format=summary\|lcov\|html\|json\|cobertura\|github` | `summary` | Output format |
 | `--output=<path>` | stdout | Output file (all formats go to stdout except `html`, which defaults to `coverage.html`) |
-| `--fail-under=<pct>` | `0` | Exit 1 if line coverage is below this percentage |
+| `--fail-under=<pct>` | `0` | Exit 1 if line coverage is below this percentage (every format) |
 | `--color=on\|off\|auto` | `auto` | Terminal colour in summary output |
 | `--project=<dir>` | `.` | Directory containing `build.zig` |
 | `--include=<substr>` | — | Only report files matching (repeatable; overrides the default project-dir filter) |
@@ -415,6 +431,11 @@ The runtime writes the file at normal exit, and also when the process receives
 SIGABRT (a panic or crash) or SIGTERM, so a crashed test keeps its coverage. A
 process killed with SIGKILL, which is what `zig build --test-timeout` uses,
 writes nothing.
+
+The runtime creates each `.zcov` with `O_EXCL`: if a file already exists at
+that path it prints an error and leaves it alone rather than replacing it. When
+two fatal signals overlap, only the first writes; the second waits for that
+write to finish.
 
 ## Performance
 
