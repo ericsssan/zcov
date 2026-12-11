@@ -175,12 +175,24 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     };
 }
 
-/// The exit code that stands for how `zig build test` ended.
-fn exitCodeOf(term: std.process.Child.Term) u8 {
+/// The exit code that stands for how `zig build test` ended: its own exit
+/// code, or 128+n when signal n killed it (the shell convention). Stopped or
+/// unknown endings are zig-cov's own error, 125.
+pub fn exitCodeOf(term: std.process.Child.Term) u8 {
     return switch (term) {
         .exited => |code| code,
-        else => 1,
+        .signal => |sig| 128 +| @as(u8, @truncate(@intFromEnum(sig))),
+        .stopped, .unknown => 125,
     };
+}
+
+test "exitCodeOf passes exit codes through and maps a signal to 128+n" {
+    try std.testing.expectEqual(@as(u8, 0), exitCodeOf(.{ .exited = 0 }));
+    try std.testing.expectEqual(@as(u8, 3), exitCodeOf(.{ .exited = 3 }));
+    try std.testing.expectEqual(@as(u8, 128 + 9), exitCodeOf(.{ .signal = .KILL }));
+    try std.testing.expectEqual(@as(u8, 128 + 15), exitCodeOf(.{ .signal = .TERM }));
+    try std.testing.expectEqual(@as(u8, 125), exitCodeOf(.{ .stopped = .STOP }));
+    try std.testing.expectEqual(@as(u8, 125), exitCodeOf(.{ .unknown = 0 }));
 }
 
 /// Locate zig-cov-rt.o, the runtime object linked into instrumented binaries.
