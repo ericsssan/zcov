@@ -286,7 +286,7 @@ fn fallbackSeed() u64 {
     // threadlocal, which is not async-signal-safe in a dlopen'd object and is
     // stale in a forked child.
     const tid: u64 = if (builtin.os.tag == .linux)
-        @intCast(@as(u32, @truncate(linux.gettid())))
+        @as(u32, @bitCast(@as(i32, linux.gettid())))
     else
         @intCast(std.Thread.getCurrentId());
     const n: u64 = @atomicRmw(u32, &fallback_counter, .Add, 1, .monotonic);
