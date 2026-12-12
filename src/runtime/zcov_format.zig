@@ -77,10 +77,13 @@ pub const tmp_suffix = ".tmp";
 ///
 /// The data goes to a temporary name unique to this writer (see `tmp_suffix`)
 /// and is moved to `path` only once complete, so a partial file is never
-/// visible under the final name. The file is fsync(2)ed and closed before the
-/// move, and an error from either fails the write, so a write-back error (EIO,
-/// ENOSPC, EDQUOT, often reported only at fsync or close on NFS) never leaves a
-/// truncated file published. The temporary file is created with O_EXCL and
+/// visible under the final name. The file is fsync(2)ed before the move and
+/// closed after it, and an fsync error fails the write, so a write-back error
+/// (EIO, ENOSPC, EDQUOT, often reported only at fsync on NFS) never leaves a
+/// truncated file published. Where fsync reports EINVAL, ENOTSUP/EOPNOTSUPP
+/// or EROFS (not supported on that filesystem), or `skip_fsync` is set
+/// (ZCOV_NO_FSYNC=1), the file is closed before the move instead and a close
+/// error fails the write. The temporary file is created with O_EXCL and
 /// a name already in use is never removed: the writer picks another name.
 ///
 /// O_NOFOLLOW: if the temporary name is a symlink the write fails rather than
@@ -206,14 +209,33 @@ const TmpFile = struct {
 
     /// Move the complete file to `path` without replacing anything there.
     fn commit(self: *TmpFile, path: [:0]const u8) WriteError!void {
-        // Flush and close before publishing, so a write-back error (reported
-        // at fsync or close, e.g. on NFS) fails the write instead of
-        // publishing a truncated file. Both are async-signal-safe. On failure
-        // abort() removes the temporary name.
-        if (fsyncFd(self.fd) != 0) return error.WriteError;
-        const fd = self.fd;
-        self.fd = -1;
-        if (std.c.close(fd) != 0) return error.WriteError;
+        // Order: fsync, check the name, link, close. The fd stays open through
+        // the dev/ino check and the link, so the inode cannot be freed and its
+        // number reused (common on ext4 and tmpfs) by a file someone else puts
+        // at the temporary name; with the fd closed first, such a file could
+        // pass the check and be published. A write-back error (EIO, ENOSPC,
+        // EDQUOT, reported at fsync on NFS) fails the write before anything
+        // is published. Once fsync has succeeded the data is on stable
+        // storage, so an error from the final close is ignored.
+        //
+        // Where fsync is skipped (ZCOV_NO_FSYNC=1) or the filesystem does not
+        // support it (EINVAL, ENOTSUP/EOPNOTSUPP, EROFS), close is the only
+        // place a write-back error can show up, so the fd is closed first and
+        // a close error fails the write; the check then runs on a closed fd and
+        // the inode-reuse window described above remains in that mode only.
+        // All calls here are async-signal-safe. On failure abort() removes
+        // the temporary name.
+        const synced = if (skip_fsync) false else switch (fsyncFd(self.fd)) {
+            .SUCCESS => true,
+            .INVAL, .OPNOTSUPP, .ROFS => false,
+            // ENOTSUP is its own value on macOS, the same as EOPNOTSUPP on Linux.
+            else => |e| if (@hasField(std.posix.E, "NOTSUP") and e == @field(std.posix.E, "NOTSUP")) false else return error.WriteError,
+        };
+        if (!synced) {
+            const fd = self.fd;
+            self.fd = -1;
+            if (std.c.close(fd) != 0) return error.WriteError;
+        }
         if (!self.nameIsOurs()) {
             // Someone replaced our temporary name; do not publish it, and do
             // not unlink what is there now.
@@ -222,6 +244,10 @@ const TmpFile = struct {
         }
         try publish(self.name(), path);
         self.owns_name = false;
+        if (self.fd >= 0) {
+            _ = std.c.close(self.fd);
+            self.fd = -1;
+        }
     }
 
     /// Close the file and remove this writer's own temporary name, never one
@@ -256,7 +282,13 @@ var fallback_counter: u32 = 0;
 
 fn fallbackSeed() u64 {
     const pid: u64 = @intCast(std.c.getpid());
-    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    // Raw gettid on Linux: std.Thread.getCurrentId() caches the id in a
+    // threadlocal, which is not async-signal-safe in a dlopen'd object and is
+    // stale in a forked child.
+    const tid: u64 = if (builtin.os.tag == .linux)
+        @intCast(@as(u32, @truncate(linux.gettid())))
+    else
+        @intCast(std.Thread.getCurrentId());
     const n: u64 = @atomicRmw(u32, &fallback_counter, .Add, 1, .monotonic);
     var x = (pid << 40) ^ (tid << 20) ^ n;
     // splitmix64 finaliser
@@ -273,9 +305,14 @@ const test_hooks = struct {
     var fsync_errno: ?std.posix.E = null;
 };
 
-fn fsyncFd(fd: std.c.fd_t) c_int {
-    if (builtin.is_test and test_hooks.fsync_errno != null) return -1;
-    return std.c.fsync(fd);
+/// Skip fsync before publishing and rely on the close error alone. Set once
+/// at startup from ZCOV_NO_FSYNC=1 (see sancov.zig), never in a handler.
+pub var skip_fsync: bool = false;
+
+fn fsyncFd(fd: std.c.fd_t) std.posix.E {
+    if (builtin.is_test) if (test_hooks.fsync_errno) |e| return e;
+    if (std.c.fsync(fd) == 0) return .SUCCESS;
+    return std.posix.errno(@as(c_int, -1));
 }
 
 /// Lowercase hex of `v` into `out`, no leading zeros; returns the length.
@@ -1018,6 +1055,33 @@ test "zcov_format fallbackSeed takes no address and differs per call" {
     const a = fallbackSeed();
     const b = fallbackSeed();
     try std.testing.expect(a != b);
+}
+
+test "zcov_format EINVAL from fsync is treated as unsupported and still publishes" {
+    defer test_hooks.fsync_errno = null;
+    test_hooks.fsync_errno = .INVAL;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1});
+    try std.testing.expect(pathIdNoFollow(path) != null);
+    try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
+}
+
+test "zcov_format skip_fsync never calls fsync and still publishes" {
+    // An fsync that would fail with EIO is not reached when skipped.
+    defer test_hooks.fsync_errno = null;
+    defer skip_fsync = false;
+    test_hooks.fsync_errno = .IO;
+    skip_fsync = true;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1});
+    try std.testing.expect(pathIdNoFollow(path) != null);
+    try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
 
 test "zcov_format an fsync failure publishes nothing and leaves no temp file" {
