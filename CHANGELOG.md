@@ -27,6 +27,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Security
 
+- `.zcov` files are created with `O_EXCL` and published atomically (temp file with `O_NOFOLLOW`, link without replacing an existing file), so coverage output cannot clobber an existing file or follow a symlink. ([#16](https://github.com/ericsssan/zcov/pull/16), [#20](https://github.com/ericsssan/zcov/pull/20))
+- Linux path leak: relative DWARF directory entries were not resolved against `DW_AT_comp_dir`. ([#4](https://github.com/ericsssan/zcov/pull/4))
 - Temp-file names use an address-free seed. ([#22](https://github.com/ericsssan/zcov/pull/22))
 
 [0.3.0]: https://github.com/ericsssan/zcov/compare/v0.2.0...v0.3.0
