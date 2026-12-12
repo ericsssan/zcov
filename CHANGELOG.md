@@ -11,6 +11,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 - `--fail-under` applies to every output format. ([#16](https://github.com/ericsssan/zcov/pull/16))
 - `codecov.yml`: condensed Codecov PR comments, posted only when coverage changes. ([#24](https://github.com/ericsssan/zcov/pull/24))
 
+- `ZCOV_NO_FSYNC=1` skips the per-process fsync before publishing `.zcov` (a close error still fails the write); fsync returning EINVAL, ENOTSUP/EOPNOTSUPP or EROFS counts as unsupported and falls back to failing on close errors. ([#22](https://github.com/ericsssan/zcov/pull/22))
+
 ### Changed
 
 - Lines are attributed through each function's control flow (AArch64 and x86-64) instead of address order. ([#5](https://github.com/ericsssan/zcov/pull/5))
@@ -23,12 +25,12 @@ All notable changes to this project are documented here. Versions follow [Semant
 - Fatal-signal handler: only the first fatal signal writes; `.zcov` files are created with `O_EXCL`. ([#16](https://github.com/ericsssan/zcov/pull/16))
 - Fatal-signal handler waits by a 5 s monotonic deadline instead of a yield count, returns at once on same-thread re-entry, and resets after fork. ([#18](https://github.com/ericsssan/zcov/pull/18))
 - `.zcov` is written to a temp file and published atomically, never replacing an existing file. ([#20](https://github.com/ericsssan/zcov/pull/20))
-- `.zcov` write fsyncs before publish; 32-bit Linux `fstatat64` fallback; ABI gate for the `newfstatat` fallback. ([#22](https://github.com/ericsssan/zcov/pull/22))
+- `.zcov` write fsyncs before publish; 32-bit Linux `fstatat64` fallback; ABI gate for the `newfstatat` fallback: on Linux ABIs outside the checked list (MIPS, SPARC, 32-bit RISC-V/PPC) a kernel without usable statx now makes every `.zcov` write fail. ([#22](https://github.com/ericsssan/zcov/pull/22))
 
 ### Security
 
 - `.zcov` files are created with `O_EXCL` and published atomically (temp file with `O_NOFOLLOW`, link without replacing an existing file), so coverage output cannot clobber an existing file or follow a symlink. ([#16](https://github.com/ericsssan/zcov/pull/16), [#20](https://github.com/ericsssan/zcov/pull/20))
 - Linux path leak: relative DWARF directory entries were not resolved against `DW_AT_comp_dir`. ([#4](https://github.com/ericsssan/zcov/pull/4))
-- Temp-file names use an address-free seed. ([#22](https://github.com/ericsssan/zcov/pull/22))
+- Temp-file names use an address-free seed (fallback when the monotonic clock fails). ([#22](https://github.com/ericsssan/zcov/pull/22))
 
 [0.3.0]: https://github.com/ericsssan/zcov/compare/v0.2.0...v0.3.0
