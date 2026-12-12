@@ -28,6 +28,7 @@
 //!   ZIG_COV_DIR     Output directory for .zcov files (default: current dir)
 //!   ZIG_COV_DEBUG   Print what was recorded
 //!   ZIG_COV_LOCK    A lock file; instrumented processes run one at a time
+//!   ZCOV_NO_FSYNC   Set to 1 to skip fsync before publishing each .zcov
 //!                   (see `serialize`). `zig-cov test` sets it.
 //!
 //! Build integration: users add to their build.zig:
@@ -119,6 +120,9 @@ fn prepare() void {
     // to resolve these addresses against.
     const io = std.Io.Threaded.global_single_threaded.io();
     prepared.bin_len = std.process.executablePath(io, &prepared.bin_buf) catch 0;
+
+    // Read here at startup, not in the exit or signal path.
+    if (std.c.getenv("ZCOV_NO_FSYNC")) |v| zcov.skip_fsync = std.mem.eql(u8, std.mem.span(v), "1");
 
     if (std.c.getenv("ZIG_COV_DIR")) |cstr| {
         const dir = std.mem.span(cstr);
