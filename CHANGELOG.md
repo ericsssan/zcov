@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/) (0.x: minor versions may break).
+
+## [0.3.0] - 2026-12-13
+
+### Added
+
+- `zig-cov test` works on projects whose build.zig has no zig-cov setup, via a temporary wrapper build script. ([#6](https://github.com/ericsssan/zcov/pull/6))
+- `scripts/demo.sh` shows zig-cov on the sample project. ([#11](https://github.com/ericsssan/zcov/pull/11))
+- `--fail-under` applies to every output format. ([#16](https://github.com/ericsssan/zcov/pull/16))
+- `codecov.yml`: condensed Codecov PR comments, posted only when coverage changes. ([#24](https://github.com/ericsssan/zcov/pull/24))
+
+### Changed
+
+- Lines are attributed through each function's control flow (AArch64 and x86-64) instead of address order. ([#5](https://github.com/ericsssan/zcov/pull/5))
+- Exit codes: zig-cov's own failures exit 125, test failures pass through `zig build test`'s code, signal kills exit 128+n. ([#16](https://github.com/ericsssan/zcov/pull/16))
+- A report is written when tests fail, crash or are killed; the runtime also writes `.zcov` on SIGABRT and SIGTERM. ([#4](https://github.com/ericsssan/zcov/pull/4))
+
+### Fixed
+
+- Linux path leak from ignoring `DW_AT_comp_dir`; past-end-of-file line rows dropped; temp dir removed after reporting; README claims corrected. ([#4](https://github.com/ericsssan/zcov/pull/4))
+- Fatal-signal handler: only the first fatal signal writes; `.zcov` files are created with `O_EXCL`. ([#16](https://github.com/ericsssan/zcov/pull/16))
+- Fatal-signal handler waits by a 5 s monotonic deadline instead of a yield count, returns at once on same-thread re-entry, and resets after fork. ([#18](https://github.com/ericsssan/zcov/pull/18))
+- `.zcov` is written to a temp file and published atomically, never replacing an existing file. ([#20](https://github.com/ericsssan/zcov/pull/20))
+- `.zcov` write fsyncs before publish; 32-bit Linux `fstatat64` fallback; ABI gate for the `newfstatat` fallback. ([#22](https://github.com/ericsssan/zcov/pull/22))
+
+### Security
+
+- Temp-file names use an address-free seed. ([#22](https://github.com/ericsssan/zcov/pull/22))
+
+[0.3.0]: https://github.com/ericsssan/zcov/compare/v0.2.0...v0.3.0
