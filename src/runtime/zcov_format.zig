@@ -70,14 +70,17 @@ pub const tmp_suffix = ".tmp";
 /// `bin_path` is the absolute path to the test binary.
 /// Note: path must be null-terminated (caller provides a buf with room for sentinel).
 ///
-/// Uses only open(2), write(2), close(2), fstat(2)/fstatat(2) (statx(2) on
-/// Linux), link(2), unlink(2), faccessat(2), clock_gettime(2) and
+/// Uses only open(2), write(2), fsync(2), close(2), fstat(2)/fstatat(2)
+/// (statx(2) on Linux), link(2), unlink(2), faccessat(2), clock_gettime(2) and
 /// renameat2(2) / renamex_np(2) / rename(2), with no allocation and no stdio
 /// buffering, so the runtime can call it from a signal handler.
 ///
 /// The data goes to a temporary name unique to this writer (see `tmp_suffix`)
 /// and is moved to `path` only once complete, so a partial file is never
-/// visible under the final name. The temporary file is created with O_EXCL and
+/// visible under the final name. The file is fsync(2)ed and closed before the
+/// move, and an error from either fails the write, so a write-back error (EIO,
+/// ENOSPC, EDQUOT, often reported only at fsync or close on NFS) never leaves a
+/// truncated file published. The temporary file is created with O_EXCL and
 /// a name already in use is never removed: the writer picks another name.
 ///
 /// O_NOFOLLOW: if the temporary name is a symlink the write fails rather than
@@ -90,8 +93,13 @@ pub const tmp_suffix = ".tmp";
 /// directory could still swap the temporary name in between. The same holds
 /// for the unlink in abort and the unlink of the temporary name after a
 /// successful link. On Linux the check uses statx(2) and falls back to
-/// fstat(2)/fstatat(2) where statx fails with ENOSYS or EPERM (kernels before
-/// 4.11, older container seccomp profiles).
+/// the raw newfstatat(2) (fstatat64(2) on 32-bit x86 and arm) where statx fails
+/// with ENOSYS or EPERM (kernels before 4.11, older container seccomp
+/// profiles). That fallback exists only on the ABIs whose struct stat layout
+/// was checked: x86_64, aarch64, riscv64, loongarch64, powerpc64, s390x, x86
+/// and arm. Elsewhere (MIPS, SPARC, 32-bit RISC-V and others) a kernel without
+/// a usable statx is unsupported: every write fails with error.WriteError and
+/// nothing is published.
 ///
 /// Never replaces: if anything already exists at `path` (another process's
 /// .zcov, a planted file or symlink) the write fails with error.FileExists and
@@ -133,6 +141,9 @@ const TmpFile = struct {
     buf: [std.fs.max_path_bytes + 40]u8,
     len: usize,
     fd: std.c.fd_t,
+    /// Device and inode of the file this writer created, taken from the fd
+    /// right after open, so the name can still be checked once it is closed.
+    id: ?FileId,
     /// Whether the temporary name still names this writer's file (false once
     /// it has been moved into place, or found to have been replaced).
     owns_name: bool,
@@ -168,6 +179,7 @@ const TmpFile = struct {
             const fd = std.c.open(self.name().ptr, flags, @as(c_uint, 0o644));
             if (fd >= 0) {
                 self.fd = fd;
+                self.id = fdId(fd);
                 self.owns_name = true;
                 return self;
             }
@@ -194,6 +206,14 @@ const TmpFile = struct {
 
     /// Move the complete file to `path` without replacing anything there.
     fn commit(self: *TmpFile, path: [:0]const u8) WriteError!void {
+        // Flush and close before publishing, so a write-back error (reported
+        // at fsync or close, e.g. on NFS) fails the write instead of
+        // publishing a truncated file. Both are async-signal-safe. On failure
+        // abort() removes the temporary name.
+        if (fsyncFd(self.fd) != 0) return error.WriteError;
+        const fd = self.fd;
+        self.fd = -1;
+        if (std.c.close(fd) != 0) return error.WriteError;
         if (!self.nameIsOurs()) {
             // Someone replaced our temporary name; do not publish it, and do
             // not unlink what is there now.
@@ -202,10 +222,6 @@ const TmpFile = struct {
         }
         try publish(self.name(), path);
         self.owns_name = false;
-        // The file is published: a close error can no longer be reported as
-        // a failed write (all data went through write(2) already).
-        _ = std.c.close(self.fd);
-        self.fd = -1;
     }
 
     /// Close the file and remove this writer's own temporary name, never one
@@ -218,27 +234,31 @@ const TmpFile = struct {
     }
 
     fn nameIsOurs(self: *const TmpFile) bool {
-        const a = fdId(self.fd) orelse return false;
+        const a = self.id orelse return false;
         const b = pathIdNoFollow(self.name()) orelse return false;
         return a.dev == b.dev and a.ino == b.ino;
     }
 };
 
 /// A seed for temporary names: CLOCK_MONOTONIC in nanoseconds. If the clock
-/// cannot be read, a per-writer value instead (pid, plus the address of a
-/// stack variable, which differs per thread), so leftovers from earlier runs
-/// do not all collide with the names this writer tries.
+/// cannot be read, a per-writer value instead (pid, thread id and a process
+/// wide counter, never an address), so leftovers from earlier runs do not all
+/// collide with the names this writer tries.
 fn uniqueSeed() u64 {
     var ts: std.c.timespec = undefined;
     if (!(builtin.is_test and test_hooks.clock_fails) and
         std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0)
         return @as(u64, @intCast(ts.sec)) *% std.time.ns_per_s +% @as(u64, @intCast(ts.nsec));
-    return fallbackSeed(&ts);
+    return fallbackSeed();
 }
 
-fn fallbackSeed(stack_addr: *const anyopaque) u64 {
+var fallback_counter: u32 = 0;
+
+fn fallbackSeed() u64 {
     const pid: u64 = @intCast(std.c.getpid());
-    var x = (pid << 40) ^ @as(u64, @intFromPtr(stack_addr));
+    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    const n: u64 = @atomicRmw(u32, &fallback_counter, .Add, 1, .monotonic);
+    var x = (pid << 40) ^ (tid << 20) ^ n;
     // splitmix64 finaliser
     x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
     x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
@@ -250,7 +270,13 @@ const test_hooks = struct {
     var statx_errno: ?linux.E = null;
     var faccessat_errno: ?std.posix.E = null;
     var clock_fails: bool = false;
+    var fsync_errno: ?std.posix.E = null;
 };
+
+fn fsyncFd(fd: std.c.fd_t) c_int {
+    if (builtin.is_test and test_hooks.fsync_errno != null) return -1;
+    return std.c.fsync(fd);
+}
 
 /// Lowercase hex of `v` into `out`, no leading zeros; returns the length.
 fn writeHex(out: []u8, v: u64) usize {
@@ -314,23 +340,39 @@ fn statId(dirfd: std.c.fd_t, path: [*:0]const u8, of_fd: bool) StatResult {
     return .{ .id = .{ .dev = @bitCast(@as(i64, @intCast(st.dev))), .ino = @intCast(st.ino) } };
 }
 
-/// The pre-statx fallback on Linux: the raw newfstatat(2) syscall (fstatat on
-/// the generic syscall table), async-signal-safe. On every 64-bit Linux ABI the
-/// kernel's struct stat starts with st_dev and st_ino as two 64-bit words, so
-/// only those are read. 32-bit targets have no fallback.
+/// The pre-statx fallback on Linux, async-signal-safe, on the ABIs whose kernel
+/// struct stat layout was checked:
+///  - newfstatat(2) (fstatat on the generic syscall table) on x86_64, aarch64,
+///    riscv64, loongarch64, powerpc64 and s390x, where struct stat starts with
+///    st_dev and st_ino as two 64-bit words;
+///  - fstatat64(2) on 32-bit x86 and arm, where struct stat64 starts with a
+///    64-bit st_dev and ends with the 64-bit st_ino (at byte 88 of 96 on x86,
+///    96 of 104 on arm, which aligns 64-bit fields to 8).
+/// Every other ABI (MIPS n64, whose st_dev is 32 bits plus padding; SPARC;
+/// 32-bit RISC-V, MIPS and PowerPC) returns ENOSYS: there a kernel without a
+/// usable statx is unsupported and writes fail.
 fn newfstatatId(dirfd: std.c.fd_t, path: [*:0]const u8, flags: u32) StatResult {
-    if (@sizeOf(usize) != 8) return .{ .err = .NOSYS };
-    const nr = if (@hasField(linux.SYS, "newfstatat")) linux.SYS.newfstatat else linux.SYS.fstatat;
-    // Larger than struct stat on every 64-bit ABI (at most 144 bytes).
-    var buf: [32]u64 align(8) = undefined;
-    const rc = linux.syscall4(nr, @bitCast(@as(isize, dirfd)), @intFromPtr(path), @intFromPtr(&buf), flags);
+    const Layout = struct { nr: linux.SYS, ino_off: usize };
+    const layout: Layout = comptime switch (builtin.cpu.arch) {
+        .x86_64, .aarch64, .aarch64_be, .riscv64, .loongarch64, .powerpc64, .powerpc64le, .s390x => .{
+            .nr = if (@hasField(linux.SYS, "newfstatat")) linux.SYS.newfstatat else linux.SYS.fstatat,
+            .ino_off = 8,
+        },
+        .x86 => .{ .nr = linux.SYS.fstatat64, .ino_off = 88 },
+        .arm, .armeb, .thumb, .thumbeb => .{ .nr = linux.SYS.fstatat64, .ino_off = 96 },
+        else => return .{ .err = .NOSYS },
+    };
+    // Larger than struct stat / stat64 on every ABI above (at most 144 bytes).
+    var buf: [256]u8 align(8) = undefined;
+    const rc = linux.syscall4(layout.nr, @bitCast(@as(isize, dirfd)), @intFromPtr(path), @intFromPtr(&buf), flags);
     const e = linux.errno(rc);
     if (e != .SUCCESS) return .{ .err = @fromBackingInt(@intCast(@backingInt(e))) };
     // Same dev encoding as the statx path: major << 32 | minor.
-    const d = buf[0];
+    const d = std.mem.readInt(u64, buf[0..8], builtin.cpu.arch.endian());
+    const ino = std.mem.readInt(u64, buf[layout.ino_off..][0..8], builtin.cpu.arch.endian());
     const major = ((d >> 8) & 0xfff) | ((d >> 32) & ~@as(u64, 0xfff));
     const minor = (d & 0xff) | ((d >> 12) & ~@as(u64, 0xff));
-    return .{ .id = .{ .dev = (major << 32) | (minor & 0xffffffff), .ino = buf[1] } };
+    return .{ .id = .{ .dev = (major << 32) | (minor & 0xffffffff), .ino = ino } };
 }
 
 extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
@@ -967,5 +1009,25 @@ test "zcov_format names stay per-writer when the clock cannot be read" {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
     try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1});
+    try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
+}
+
+test "zcov_format fallbackSeed takes no address and differs per call" {
+    // No parameters: nothing like a stack address can reach the name.
+    try std.testing.expectEqual(0, @typeInfo(@TypeOf(fallbackSeed)).@"fn".param_types.len);
+    const a = fallbackSeed();
+    const b = fallbackSeed();
+    try std.testing.expect(a != b);
+}
+
+test "zcov_format an fsync failure publishes nothing and leaves no temp file" {
+    defer test_hooks.fsync_errno = null;
+    test_hooks.fsync_errno = .IO;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1}));
+    try std.testing.expect(pathIdNoFollow(path) == null);
     try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
