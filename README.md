@@ -449,6 +449,17 @@ files from writers that were killed mid-write are harmless (zig-cov reads only
 `*.zcov` and never reuses them) and can be removed at any time
 (`rm coverage-*.zcov.*.tmp`).
 
+Before the link, every instrumented process fsyncs its `.zcov`, so a
+write-back error (EIO, ENOSPC, EDQUOT, often reported only at fsync on NFS)
+loses that process's coverage instead of publishing a truncated file. That
+costs one fsync per process exit, which on a slow or network filesystem and a
+suite that starts many processes can add noticeable time. Set
+`ZCOV_NO_FSYNC=1` to skip it; the file is then closed before the link and a
+close error fails the write instead. If fsync reports EINVAL,
+ENOTSUP/EOPNOTSUPP or EROFS (fsync not supported on that filesystem), the
+runtime does the same and carries on. `ZCOV_NO_FSYNC` is read once at
+startup, like the other `ZIG_COV_*` variables.
+
 ## Performance
 
 Measured on Apple Silicon (M-series, `ReleaseSafe`):
