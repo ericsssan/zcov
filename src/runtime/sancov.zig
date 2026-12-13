@@ -204,9 +204,9 @@ fn writeRaw() !void {
         .{ prepared.outDir(), std.c.getpid() },
         0,
     );
-    // `pcs` is []const usize; the format stores u64. They are the same width on
-    // the targets zig-cov supports, so the table can be passed through directly.
-    try zcov.write(path, prepared.slide, prepared.binPath(), @ptrCast(pcs), cntrs);
+    // `pcs` is []const usize; writeAddrs widens it to the format's u64 on
+    // 32-bit targets.
+    try zcov.writeAddrs(path, prepared.slide, prepared.binPath(), pcs, cntrs);
 }
 
 const fatal_signals = [_]std.posix.SIG{ .ABRT, .TERM };
