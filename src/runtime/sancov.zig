@@ -121,9 +121,6 @@ fn prepare() void {
     const io = std.Io.Threaded.global_single_threaded.io();
     prepared.bin_len = std.process.executablePath(io, &prepared.bin_buf) catch 0;
 
-    // Read here at startup, not in the exit or signal path.
-    if (std.c.getenv("ZCOV_NO_FSYNC")) |v| zcov.skip_fsync = std.mem.eql(u8, std.mem.span(v), "1");
-
     if (std.c.getenv("ZIG_COV_DIR")) |cstr| {
         const dir = std.mem.span(cstr);
         if (dir.len <= prepared.dir_buf.len) {
@@ -356,6 +353,9 @@ fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
 fn registerAtExit() callconv(.c) void {
     if (registered) return;
     registered = true;
+    // Read first, before serialize() can block, and never in the exit or
+    // signal path.
+    if (std.c.getenv("ZCOV_NO_FSYNC")) |v| zcov.skip_fsync = std.mem.eql(u8, std.mem.span(v), "1");
     // Only instrumented binaries take part; an uninstrumented one has no
     // fuzzer to race with and nothing to record.
     if (counters().len != 0) serialize();
