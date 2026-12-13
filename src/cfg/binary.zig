@@ -158,7 +158,7 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     const Start = struct { addr: u64, sect: u8 };
     var starts: std.ArrayList(Start) = .empty;
     defer starts.deinit(gpa);
-    for (0..nsyms) |k| {
+    for (0..std.math.cast(usize, nsyms) orelse return null) |k| {
         const p = symoff +| k *| 16;
         const n_type = (int(u8, file, p +| 4) orelse return null);
         if (n_type & 0xE0 != 0) continue; // N_STAB

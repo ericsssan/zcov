@@ -126,6 +126,28 @@ pub fn write(
     pcs: []const u64,
     counts: []const u8,
 ) WriteError!void {
+    return writeImpl(path, slide, bin_path, pcs, counts);
+}
+
+/// `write` for native addresses. On 32-bit targets each address is widened to
+/// the format's u64 as it is written.
+pub fn writeAddrs(
+    path: [:0]const u8,
+    slide: i64,
+    bin_path: []const u8,
+    pcs: []const usize,
+    counts: []const u8,
+) WriteError!void {
+    return writeImpl(path, slide, bin_path, pcs, counts);
+}
+
+fn writeImpl(
+    path: [:0]const u8,
+    slide: i64,
+    bin_path: []const u8,
+    pcs: anytype,
+    counts: []const u8,
+) WriteError!void {
     if (bin_path.len > std.math.maxInt(u16)) return error.BinPathTooLong;
     if (pcs.len != counts.len) return error.CountMismatch;
 
@@ -193,7 +215,7 @@ const TmpFile = struct {
         return error.WriteError;
     }
 
-    fn writeBody(self: *TmpFile, slide: i64, bin_path: []const u8, pcs: []const u64, counts: []const u8) WriteError!void {
+    fn writeBody(self: *TmpFile, slide: i64, bin_path: []const u8, pcs: anytype, counts: []const u8) WriteError!void {
         const hdr = Header{
             .magic = magic,
             .version = version,
@@ -203,8 +225,23 @@ const TmpFile = struct {
         };
         try writeAll(self.fd, std.mem.asBytes(&hdr));
         try writeAll(self.fd, bin_path);
-        try writeAll(self.fd, std.mem.sliceAsBytes(pcs));
+        try writePcs(self.fd, pcs);
         try writeAll(self.fd, counts);
+    }
+
+    /// Write `pcs` (u64 or usize) as u64s. Narrower addresses are widened
+    /// through a stack buffer, so this stays async-signal-safe.
+    fn writePcs(fd: std.c.fd_t, pcs: anytype) WriteError!void {
+        const Elem = std.meta.Elem(@TypeOf(pcs));
+        if (Elem == u64) return writeAll(fd, std.mem.sliceAsBytes(pcs));
+        var buf: [256]u64 = undefined;
+        var i: usize = 0;
+        while (i < pcs.len) {
+            const n = @min(buf.len, pcs.len - i);
+            for (buf[0..n], pcs[i..][0..n]) |*d, pc| d.* = pc;
+            try writeAll(fd, std.mem.sliceAsBytes(buf[0..n]));
+            i += n;
+        }
     }
 
     /// Move the complete file to `path` without replacing anything there.
@@ -688,6 +725,28 @@ test "zcov_format round-trip: read back matches what was written" {
     try std.testing.expectEqual(pcs_in[0], data.pcs[0]);
     try std.testing.expectEqual(pcs_in[1], data.pcs[1]);
     try std.testing.expectEqual(pcs_in[2], data.pcs[2]);
+}
+
+test "zcov_format writePcs widens narrow addresses across buffer chunks" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-narrow.zcov");
+    // More than one 256-entry chunk, with high bits set, as on 32-bit targets.
+    var pcs_in: [600]u32 = undefined;
+    for (&pcs_in, 0..) |*pc, k| pc.* = 0xF000_0000 | @as(u32, @intCast(k));
+    var counts_in: [600]u8 = undefined;
+    @memset(&counts_in, 1);
+
+    _ = std.c.unlink(path.ptr);
+    try writeImpl(path, 0, "/bin/t", @as([]const u32, &pcs_in), &counts_in);
+
+    var data = try read(alloc, io, path);
+    defer data.deinit();
+    try std.testing.expectEqual(@as(usize, 600), data.pcs.len);
+    for (pcs_in, data.pcs) |want, got| try std.testing.expectEqual(@as(u64, want), got);
 }
 
 test "zcov_format read rejects bad magic" {
