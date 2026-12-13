@@ -7,6 +7,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 ### Fixed
 
 - `ZCOV_NO_FSYNC` is read before the startup lock wait; a close error without fsync is now tested; the non-Linux temp-name fallback seed no longer reads a threadlocal thread id. (Part of [#23](https://github.com/ericsssan/zcov/issues/23))
+- Integration test: the Ctrl-C and SIGHUP steps wait until `zig build` has started instead of a fixed 500 ms, and each run uses a new temp dir instead of reusing `/tmp/zig-cov-itest-<pid>`. (Part of [#27](https://github.com/ericsssan/zcov/issues/27))
 
 ## [0.3.0] - 2026-12-13
 
