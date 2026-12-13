@@ -234,7 +234,7 @@ const TmpFile = struct {
         if (!synced) {
             const fd = self.fd;
             self.fd = -1;
-            if (std.c.close(fd) != 0) return error.WriteError;
+            if (closeFd(fd) != 0) return error.WriteError;
         }
         if (!self.nameIsOurs()) {
             // Someone replaced our temporary name; do not publish it, and do
@@ -282,13 +282,14 @@ var fallback_counter: u32 = 0;
 
 fn fallbackSeed() u64 {
     const pid: u64 = @intCast(std.c.getpid());
-    // Raw gettid on Linux: std.Thread.getCurrentId() caches the id in a
-    // threadlocal, which is not async-signal-safe in a dlopen'd object and is
-    // stale in a forked child.
+    // Raw gettid on Linux. Elsewhere no thread id: std.Thread.getCurrentId()
+    // caches the id in a threadlocal, which is not async-signal-safe in a
+    // dlopen'd object and is stale in a forked child. The atomic counter
+    // already gives each writer in the process its own value.
     const tid: u64 = if (builtin.os.tag == .linux)
         @as(u32, @bitCast(@as(i32, linux.gettid())))
     else
-        @intCast(std.Thread.getCurrentId());
+        0;
     const n: u64 = @atomicRmw(u32, &fallback_counter, .Add, 1, .monotonic);
     var x = (pid << 40) ^ (tid << 20) ^ n;
     // splitmix64 finaliser
@@ -303,6 +304,7 @@ const test_hooks = struct {
     var faccessat_errno: ?std.posix.E = null;
     var clock_fails: bool = false;
     var fsync_errno: ?std.posix.E = null;
+    var close_fails: bool = false;
 };
 
 /// Skip fsync before publishing and rely on the close error alone. Set once
@@ -313,6 +315,14 @@ fn fsyncFd(fd: std.c.fd_t) std.posix.E {
     if (builtin.is_test) if (test_hooks.fsync_errno) |e| return e;
     if (std.c.fsync(fd) == 0) return .SUCCESS;
     return std.posix.errno(@as(c_int, -1));
+}
+
+fn closeFd(fd: std.c.fd_t) c_int {
+    if (builtin.is_test and test_hooks.close_fails) {
+        _ = std.c.close(fd);
+        return -1;
+    }
+    return std.c.close(fd);
 }
 
 /// Lowercase hex of `v` into `out`, no leading zeros; returns the length.
@@ -1081,6 +1091,20 @@ test "zcov_format skip_fsync never calls fsync and still publishes" {
     const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
     try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1});
     try std.testing.expect(pathIdNoFollow(path) != null);
+    try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
+}
+
+test "zcov_format a close error without fsync publishes nothing and leaves no temp file" {
+    defer test_hooks.close_fails = false;
+    defer skip_fsync = false;
+    test_hooks.close_fails = true;
+    skip_fsync = true;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1}));
+    try std.testing.expect(pathIdNoFollow(path) == null);
     try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
 
