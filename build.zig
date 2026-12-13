@@ -78,6 +78,10 @@ pub fn build(b: *std.Build) void {
     // instrumenting the trace callbacks would have them record their own calls.
     const run_rt_tests = b.addRunArtifact(rt_tests);
     test_step.dependOn(&run_rt_tests.step);
+    // Runtime tests alone, for running a 32-bit build under QEMU in CI
+    // (zig build test-rt -Dtarget=arm-linux-musleabihf -fqemu).
+    const rt_test_step = b.step("test-rt", "Run runtime library tests only");
+    rt_test_step.dependOn(&run_rt_tests.step);
 
     // Coverage model + report formatter tests.
     // Uses a dedicated root (report_tests.zig) so that DCE does not drop these

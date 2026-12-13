@@ -42,12 +42,23 @@ jobs:
       - name: Test
         run: zig build test
 
-      # 32-bit targets: compile only (nothing runs under emulation).
+      # 32-bit targets: full cross-build; the runtime tests run under QEMU below.
       - name: Cross-build (32-bit)
         if: matrix.os == 'ubuntu-latest'
         run: |
           zig build -Dtarget=x86-linux-musl
           zig build -Dtarget=arm-linux-musleabihf
+
+      # Runs the runtime tests on 32-bit x86 and arm under qemu-user. The
+      # statx-unavailable test drives the fstatat64 fallback, whose struct
+      # stat64 layout is only checked by executing it.
+      - name: Runtime tests under QEMU (32-bit)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          zig build test-rt -Dtarget=x86-linux-musl -fqemu
+          zig build test-rt -Dtarget=arm-linux-musleabihf -fqemu
 
       - name: Bench
         run: zig build bench
