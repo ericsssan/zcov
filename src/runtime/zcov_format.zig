@@ -267,9 +267,9 @@ const TmpFile = struct {
 };
 
 /// A seed for temporary names: CLOCK_MONOTONIC in nanoseconds. If the clock
-/// cannot be read, a per-writer value instead (pid, thread id and a process
-/// wide counter, never an address), so leftovers from earlier runs do not all
-/// collide with the names this writer tries.
+/// cannot be read, a per-writer value instead (pid, thread id on Linux and a
+/// process wide counter, never an address), so leftovers from earlier runs do
+/// not all collide with the names this writer tries.
 fn uniqueSeed() u64 {
     var ts: std.c.timespec = undefined;
     if (!(builtin.is_test and test_hooks.clock_fails) and

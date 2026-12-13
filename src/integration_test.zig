@@ -40,14 +40,11 @@ pub fn main(init: std.process.Init) !void {
 
     var step: u32 = 0;
 
-    // Create a temp dir to collect .zcov output from the sample binary.
+    // Create a fresh temp dir to collect .zcov output from the sample binary.
+    // Never an existing one: a stale dir left by a crashed run would hand its
+    // old .zcov files to this run.
     var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const pid = std.c.getpid();
-    const zcov_dir = std.fmt.bufPrint(&tmp_buf, "/tmp/zig-cov-itest-{d}", .{pid}) catch unreachable;
-    std.Io.Dir.createDirAbsolute(io, zcov_dir, .default_dir) catch |e| switch (e) {
-        error.PathAlreadyExists => {},
-        else => return e,
-    };
+    const zcov_dir = try makeFreshDir(io, &tmp_buf);
     defer std.Io.Dir.deleteTree(.cwd(), io, zcov_dir) catch {};
 
     // Step 1: build and run the sample project with coverage instrumentation.
@@ -611,9 +608,13 @@ fn interruptCli(
 ) !std.process.Child.Term {
     var env = try cliEnv(gpa, parent_env);
     defer env.deinit();
-    // zig-cov's own temp dir would outlive the interrupted run; keep it under
-    // the scratch directory, which is removed at the end.
-    try env.put("TMPDIR", scratch);
+    // zig-cov's own temp dir would outlive the interrupted run; keep it in a
+    // directory of its own under the scratch directory, which is removed at
+    // the end. Being alone there also lets buildStarted find it.
+    const tmpdir = try std.fs.path.join(gpa, &.{ scratch, "sigint-tmp" });
+    defer gpa.free(tmpdir);
+    try std.Io.Dir.createDirAbsolute(io, tmpdir, .default_dir);
+    try env.put("TMPDIR", tmpdir);
     const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project_dir});
     defer gpa.free(project_arg);
 
@@ -627,17 +628,7 @@ fn interruptCli(
     });
     const pid = child.id.?;
 
-    // Up to a minute for the wrapper to appear.
-    var waited: usize = 0;
-    while (!try wrapperPresent(io, project_dir)) : (waited += 1) {
-        if (waited == 1200) {
-            child.kill(io);
-            fail("zig-cov never wrote its wrapper build script");
-        }
-        try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(50) }, io);
-    }
-    // Let `zig build` start before interrupting.
-    try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(500) }, io);
+    try waitForBuild(io, &child, project_dir, tmpdir);
     try std.posix.kill(-pid, .INT);
     return child.wait(io);
 }
@@ -655,6 +646,11 @@ fn hangUpCli(
 ) !std.process.Child.Term {
     var env = try cliEnv(gpa, parent_env);
     defer env.deinit();
+    // zig-cov's temp dir in a directory of its own, so buildStarted finds it.
+    const tmpdir = try std.fs.path.join(gpa, &.{ std.fs.path.dirname(lcov_path).?, "hup-tmp" });
+    defer gpa.free(tmpdir);
+    try std.Io.Dir.createDirAbsolute(io, tmpdir, .default_dir);
+    try env.put("TMPDIR", tmpdir);
     const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project_dir});
     defer gpa.free(project_arg);
     const output_arg = try std.fmt.allocPrint(gpa, "--output={s}", .{lcov_path});
@@ -681,17 +677,57 @@ fn hangUpCli(
     };
     std.posix.sigaction(.HUP, &prev, null);
 
+    try waitForBuild(io, &child, project_dir, tmpdir);
+    try std.posix.kill(child.id.?, .HUP);
+    return child.wait(io);
+}
+
+/// Create a new directory `/tmp/zig-cov-itest-<random>` in `buf` and return
+/// its path. Never reuses an existing directory.
+fn makeFreshDir(io: std.Io, buf: []u8) ![]const u8 {
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        var raw: [8]u8 = undefined;
+        io.random(&raw);
+        const name = std.fmt.bytesToHex(raw, .lower);
+        const path = try std.fmt.bufPrint(buf, "/tmp/zig-cov-itest-{s}", .{&name});
+        std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |e| switch (e) {
+            error.PathAlreadyExists => continue,
+            else => return e,
+        };
+        return path;
+    }
+    return error.PathAlreadyExists;
+}
+
+/// Wait up to a minute until zig-cov has written its wrapper build script into
+/// `project_dir` and `zig build` is running: zig-cov points the build's local
+/// cache at `<its temp dir>/cache`, and only `zig build` itself creates it.
+/// zig-cov's temp dir is the only entry in `tmpdir`.
+fn waitForBuild(io: std.Io, child: *std.process.Child, project_dir: []const u8, tmpdir: []const u8) !void {
     var waited: usize = 0;
-    while (!try wrapperPresent(io, project_dir)) : (waited += 1) {
+    while (!(try wrapperPresent(io, project_dir) and try buildStarted(io, tmpdir))) : (waited += 1) {
         if (waited == 1200) {
             child.kill(io);
-            fail("zig-cov never wrote its wrapper build script");
+            fail("zig-cov never started zig build with its wrapper build script");
         }
         try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(50) }, io);
     }
-    try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(500) }, io);
-    try std.posix.kill(child.id.?, .HUP);
-    return child.wait(io);
+}
+
+/// Whether a `zig-cov-*/cache` directory is in `tmpdir`.
+fn buildStarted(io: std.Io, tmpdir: []const u8) !bool {
+    var dir = try std.Io.Dir.cwd().openDir(io, tmpdir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, "zig-cov-")) continue;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cache = try std.fmt.bufPrint(&buf, "{s}/cache", .{entry.name});
+        dir.access(io, cache, .{}) catch continue;
+        return true;
+    }
+    return false;
 }
 
 /// Whether a `.zig-cov-build-*` file is in `dir_path`.
