@@ -233,7 +233,7 @@ const TmpFile = struct {
     /// through a stack buffer, so this stays async-signal-safe.
     fn writePcs(fd: std.c.fd_t, pcs: anytype) WriteError!void {
         const Elem = std.meta.Elem(@TypeOf(pcs));
-        if (Elem == u64) return writeAll(fd, std.mem.sliceAsBytes(pcs));
+        if (@sizeOf(Elem) == 8) return writeAll(fd, std.mem.sliceAsBytes(pcs));
         var buf: [256]u64 = undefined;
         var i: usize = 0;
         while (i < pcs.len) {
