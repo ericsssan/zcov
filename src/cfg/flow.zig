@@ -416,7 +416,7 @@ const Cfg = struct {
             blk.counter_end = blk.start + 1;
             var i = first;
             while (i < n and block_of[i] == b) : (i += 1) {
-                const at = addrs.items[i] - f.addr;
+                const at = std.math.cast(usize, addrs.items[i] - f.addr) orelse continue;
                 if (isCounterIncrement(arch, f.code[at..])) {
                     blk.counter_end = addrs.items[i] + insns.items[i].len;
                     break;

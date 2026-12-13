@@ -479,6 +479,7 @@ zig build bench
 ## Limitations
 
 - **Requires the LLVM backend.** Coverage instrumentation is only emitted by the LLVM backend. Zig increasingly defaults to the self-hosted backend (already the case for Debug on x86_64), which silently produces no instrumentation, so zig-cov forces LLVM with `use_llvm = true` on every test step it instruments (and the optional snippet does the same). This also means `Debug` or `ReleaseSafe` only — `ReleaseFast`/`ReleaseSmall` are not supported. Coverage is inherently a debug-time activity, so this is not expected to be a practical constraint. Tracked upstream: [#23242](https://github.com/ziglang/zig/issues/23242).
+- **32-bit Linux is not run in CI.** 32-bit Linux (x86, arm) builds and is cross-compiled in CI, but is not run in CI; the fstatat64 fallback has never executed on a 32-bit kernel.
 - **Line-level accuracy.** The fast mode reports line coverage, not branch/expression coverage. A line is marked hit if any control-flow edge on that line executed.
 - **Line coverage is inferred.** Coverage points are chosen by the Zig compiler, and it places them where *fuzzing* benefits rather than at every branch — `Sema.zig` marks error-handling branches as points of interest and explicitly declines others ("code coverage is not valuable on either branch", "not wanted for panic branches"). Most code therefore has no counter of its own, and whether it ran has to be worked out.
 
