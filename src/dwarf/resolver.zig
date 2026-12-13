@@ -49,7 +49,7 @@ pub fn resolveAddresses(
     defer coverage.deinit(allocator);
     var handle = try openBinary(io, bin_path);
     defer handle.dir.close(io);
-    var info = try std.debug.Info.load(allocator, io, handle.path, &coverage, builtin.object_format, builtin.cpu.arch);
+    var info = try loadInfo(allocator, io, handle.path, &coverage);
     defer info.deinit(allocator);
 
     return resolvePcs(allocator, io, &info, slide, pcs);
@@ -123,7 +123,7 @@ pub fn analyze(
     defer coverage.deinit(allocator);
     var handle = try openBinary(io, bin_path);
     defer handle.dir.close(io);
-    var info = try std.debug.Info.load(allocator, io, handle.path, &coverage, builtin.object_format, builtin.cpu.arch);
+    var info = try loadInfo(allocator, io, handle.path, &coverage);
     defer info.deinit(allocator);
 
     // Locations of the blocks that actually executed.
@@ -385,6 +385,9 @@ fn translate(info: *std.debug.Info, gpa: std.mem.Allocator, io: std.Io, vaddr: u
             return .{ .obj = @intFromPtr(d), .addr = vaddr };
         },
         .macho => |*mf| {
+            // std's MachOFile does not compile for 32-bit hosts, and macOS
+            // has none; skip it there so 32-bit Linux builds work.
+            if (@sizeOf(usize) < 8) return null;
             const res = mf.getDwarfForAddress(gpa, io, vaddr) catch return null;
             return .{ .obj = @intFromPtr(res[0]), .addr = res[1] };
         },
@@ -685,6 +688,20 @@ const LineKey = struct {
         }
     };
 };
+
+/// `std.debug.Info.load`, except on 32-bit hosts: there std's MachOFile does
+/// not compile, so load ELF directly and never reference the Mach-O path.
+fn loadInfo(gpa: std.mem.Allocator, io: std.Io, path: std.Build.Cache.Path, coverage: *std.debug.Coverage) std.debug.Info.LoadError!std.debug.Info {
+    if (@sizeOf(usize) >= 8) return std.debug.Info.load(gpa, io, path, coverage, builtin.object_format, builtin.cpu.arch);
+    if (builtin.object_format != .elf) return error.UnsupportedDebugInfo;
+    var file = try path.root_dir.handle.openFile(io, path.sub_path, .{});
+    defer file.close(io);
+    var elf_file: std.debug.ElfFile = try .load(gpa, io, file, null, &.none);
+    errdefer elf_file.deinit(gpa);
+    if (elf_file.dwarf == null) return error.MissingDebugInfo;
+    try elf_file.dwarf.?.open(gpa, .{});
+    return .{ .impl = .{ .elf = elf_file }, .coverage = coverage };
+}
 
 /// The executable's bytes, as already mapped by the debug-info loader.
 fn mappedBinary(info: *std.debug.Info) []const u8 {

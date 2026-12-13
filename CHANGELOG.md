@@ -6,6 +6,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- 32-bit Linux builds (`x86-linux-musl`, `arm-linux-musleabihf`) compile again, and the runtime widens 32-bit block addresses to u64 when writing `.zcov` instead of reinterpreting the table; CI cross-builds both targets but does not run them, and the fstatat64 fallback has never executed on a 32-bit kernel. (Part of [#23](https://github.com/ericsssan/zcov/issues/23))
 - `ZCOV_NO_FSYNC` is read before the startup lock wait; a close error without fsync is now tested; the non-Linux temp-name fallback seed no longer reads a threadlocal thread id. (Part of [#23](https://github.com/ericsssan/zcov/issues/23))
 - Integration test: the Ctrl-C and SIGHUP steps wait until `zig build` has started instead of a fixed 500 ms, and each run uses a new temp dir instead of reusing `/tmp/zig-cov-itest-<pid>`. (Part of [#27](https://github.com/ericsssan/zcov/issues/27))
 

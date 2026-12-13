@@ -42,6 +42,13 @@ jobs:
       - name: Test
         run: zig build test
 
+      # 32-bit targets: compile only (nothing runs under emulation).
+      - name: Cross-build (32-bit)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          zig build -Dtarget=x86-linux-musl
+          zig build -Dtarget=arm-linux-musleabihf
+
       - name: Bench
         run: zig build bench
 
