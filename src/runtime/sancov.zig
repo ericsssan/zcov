@@ -353,15 +353,20 @@ fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
 fn registerAtExit() callconv(.c) void {
     if (registered) return;
     registered = true;
-    // Read first, before serialize() can block, and never in the exit or
-    // signal path.
-    if (std.c.getenv("ZCOV_NO_FSYNC")) |v| zcov.skip_fsync = std.mem.eql(u8, std.mem.span(v), "1");
     // Only instrumented binaries take part; an uninstrumented one has no
     // fuzzer to race with and nothing to record.
-    if (counters().len != 0) serialize();
+    readEnvThenWait(counters().len != 0, &serialize);
     prepare();
     _ = atexit(&writeCoverageOnExit);
     _ = pthread_atfork(null, null, &resetFatalStateInChild);
+}
+
+/// Read ZCOV_NO_FSYNC, then call `wait` (serialize) if `instrumented`. The
+/// read comes first, before serialize() can block, and never in the exit or
+/// signal path. Split out so a test can pin that order.
+fn readEnvThenWait(instrumented: bool, wait: *const fn () void) void {
+    if (std.c.getenv("ZCOV_NO_FSYNC")) |v| zcov.skip_fsync = std.mem.eql(u8, std.mem.span(v), "1");
+    if (instrumented) wait();
 }
 
 /// Wait until no other instrumented process of this `zig-cov test` run is
@@ -444,6 +449,30 @@ test "registerAtExit is idempotent" {
     try std.testing.expect(registered);
     registerAtExit(); // must not register a second handler
     try std.testing.expect(registered);
+}
+
+var skip_fsync_seen_by_wait: ?bool = null;
+fn recordSkipFsync() void {
+    skip_fsync_seen_by_wait = zcov.skip_fsync;
+}
+
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+test "ZCOV_NO_FSYNC is read before serialize() runs" {
+    const saved = zcov.skip_fsync;
+    defer zcov.skip_fsync = saved;
+    defer _ = unsetenv("ZCOV_NO_FSYNC");
+    zcov.skip_fsync = false;
+    skip_fsync_seen_by_wait = null;
+    try std.testing.expectEqual(@as(c_int, 0), setenv("ZCOV_NO_FSYNC", "1", 1));
+    readEnvThenWait(true, &recordSkipFsync);
+    try std.testing.expectEqual(@as(?bool, true), skip_fsync_seen_by_wait);
+    // Uninstrumented: still read, but no wait.
+    zcov.skip_fsync = false;
+    skip_fsync_seen_by_wait = null;
+    readEnvThenWait(false, &recordSkipFsync);
+    try std.testing.expect(zcov.skip_fsync);
+    try std.testing.expectEqual(@as(?bool, null), skip_fsync_seen_by_wait);
 }
 
 var fatal_test_writes = std.atomic.Value(u32).init(0);
