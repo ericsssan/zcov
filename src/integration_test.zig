@@ -44,8 +44,11 @@ pub fn main(init: std.process.Init) !void {
     // Never an existing one: a stale dir left by a crashed run would hand its
     // old .zcov files to this run.
     var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    removeStaleDirs(io);
     const zcov_dir = try makeFreshDir(io, &tmp_buf);
     defer std.Io.Dir.deleteTree(.cwd(), io, zcov_dir) catch {};
+    // fail() exits without running the defer above; it removes this instead.
+    fail_cleanup = .{ .io = io, .dir = zcov_dir };
 
     // Step 1: build and run the sample project with coverage instrumentation.
     try runWithCoverage(gpa, io, init.environ_map, build_options.sample_dir, zcov_dir, "1", &.{});
@@ -700,6 +703,22 @@ fn makeFreshDir(io: std.Io, buf: []u8) ![]const u8 {
     return error.PathAlreadyExists;
 }
 
+/// Remove `/tmp/zig-cov-itest-*` directories more than a day old. A run
+/// killed outright (SIGKILL, a CI timeout) cannot remove its own; one that old
+/// is not a run still in progress.
+fn removeStaleDirs(io: std.Io) void {
+    var tmp = std.Io.Dir.cwd().openDir(io, "/tmp", .{ .iterate = true }) catch return;
+    defer tmp.close(io);
+    const now = std.Io.Clock.real.now(io);
+    var it = tmp.iterate();
+    while (it.next(io) catch return) |entry| {
+        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, "zig-cov-itest-")) continue;
+        const st = tmp.statFile(io, entry.name, .{}) catch continue;
+        if (st.mtime.durationTo(now).toSeconds() < std.time.s_per_day) continue;
+        tmp.deleteTree(io, entry.name) catch {};
+    }
+}
+
 /// Wait up to a minute until zig-cov has written its wrapper build script into
 /// `project_dir` and `zig build` is running: zig-cov points the build's local
 /// cache at `<its temp dir>/cache`, and only `zig build` itself creates it.
@@ -710,6 +729,18 @@ fn waitForBuild(io: std.Io, child: *std.process.Child, project_dir: []const u8, 
         if (waited == 1200) {
             child.kill(io);
             fail("zig-cov never started zig build with its wrapper build script");
+        }
+        // zig-cov ended before the build started (it failed early): report
+        // how instead of polling out the rest of the minute.
+        var status: c_int = 0;
+        if (std.c.waitpid(child.id.?, &status, std.c.W.NOHANG) == child.id.?) {
+            child.id = null;
+            switch (std.Io.Threaded.statusToTerm(@bitCast(status))) {
+                .exited => |code| std.debug.print("zig-cov exited with status {d} before zig build started\n", .{code}),
+                .signal => |sig| std.debug.print("zig-cov died of signal {t} before zig build started\n", .{sig}),
+                else => std.debug.print("zig-cov stopped before zig build started\n", .{}),
+            }
+            fail("zig-cov exited before starting zig build with its wrapper build script");
         }
         try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(50) }, io);
     }
@@ -889,8 +920,12 @@ fn check(ok: bool, msg: []const u8) void {
     if (!ok) fail(msg);
 }
 
+/// The run's temp dir, which fail() removes: it exits without running defers.
+var fail_cleanup: ?struct { io: std.Io, dir: []const u8 } = null;
+
 fn fail(msg: []const u8) noreturn {
     std.debug.print("FAIL: {s}\n", .{msg});
+    if (fail_cleanup) |c| std.Io.Dir.deleteTree(.cwd(), c.io, c.dir) catch {};
     std.process.exit(1);
 }
 
