@@ -6,6 +6,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- A report written to redirected stdout (`>>`, or a file earlier commands already wrote to) is appended at the current position instead of overwriting the file from offset 0. (Fixes [#13](https://github.com/ericsssan/zcov/issues/13))
 - CI runs the runtime tests on 32-bit x86 and arm under qemu-user (new `zig build test-rt` step), so the fstatat64 fallback now executes; a wrong `struct stat64` inode offset fails the statx-unavailable test. (Fixes [#23](https://github.com/ericsssan/zcov/issues/23))
 - 32-bit Linux builds (`x86-linux-musl`, `arm-linux-musleabihf`) compile again, and the runtime widens 32-bit block addresses to u64 when writing `.zcov` instead of reinterpreting the table. (Part of [#23](https://github.com/ericsssan/zcov/issues/23))
 - `ZCOV_NO_FSYNC` is read before the startup lock wait; a close error without fsync is now tested; the non-Linux temp-name fallback seed no longer reads a threadlocal thread id. (Part of [#23](https://github.com/ericsssan/zcov/issues/23))
