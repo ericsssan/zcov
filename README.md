@@ -333,7 +333,10 @@ miss; lines with no generated code are absent.
 
 `version` is the schema version, bumped on any incompatible change. `path` is
 relative to the project directory, as in LCOV `SF:` and Cobertura `filename`;
-a file outside it keeps its absolute path. (Version 4 made paths relative;
+a file outside it keeps its absolute path. The project directory is `--project`
+(default: the current directory) resolved to a real absolute path. Matching is
+by plain prefix, so a file reached through a symlink or a `..` path that does not
+resolve under that prefix also stays absolute. (Version 4 made paths relative;
 version 3 printed them absolute.) The summary table uses the same relative
 paths, and shortens a long one in the middle so the file name stays visible.
 zig-cov does not measure function coverage yet: `function_percent` is `null`

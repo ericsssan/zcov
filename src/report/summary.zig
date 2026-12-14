@@ -188,13 +188,34 @@ fn trimPath(buf: []u8, path: []const u8, max_len: usize) []const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/');
     const base = if (slash) |i| path[i..] else path; // includes leading '/'
     if (slash != null and base.len + ellipsis.len < max_len) {
-        const head = path[0 .. max_len - ellipsis.len - base.len];
+        const head = path[0..leadBoundary(path, max_len - ellipsis.len - base.len)];
         return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ head, ellipsis, base }) catch unreachable;
     }
     const name = if (slash) |i| path[i + 1 ..] else path;
     const keep = max_len - ellipsis.len;
     const tail = keep / 2 + keep % 2;
-    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ name[0 .. keep - tail], ellipsis, name[name.len - tail ..] }) catch unreachable;
+    const head_end = leadBoundary(name, keep - tail);
+    var tail_start = name.len - tail;
+    // Move forward past continuation bytes so the tail starts on a lead byte.
+    while (tail_start < name.len and name[tail_start] & 0xC0 == 0x80) tail_start += 1;
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ name[0..head_end], ellipsis, name[tail_start..] }) catch unreachable;
+}
+
+/// Largest index <= `i` that does not split a UTF-8 sequence.
+fn leadBoundary(s: []const u8, i: usize) usize {
+    var j = i;
+    while (j > 0 and j < s.len and s[j] & 0xC0 == 0x80) j -= 1;
+    return j;
+}
+
+test "trimPath never splits a UTF-8 sequence" {
+    var buf: [64]u8 = undefined;
+    const t = trimPath(&buf, "src/ééééééééééééé/ünïcødé_ñàmé_ëëëëëëëë.zig", 20);
+    try std.testing.expect(t.len <= 20);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(t));
+    const d = trimPath(&buf, "ééééééééééééééé/x.zig", 12);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(d));
+    try std.testing.expect(std.mem.endsWith(u8, d, ".../x.zig"));
 }
 
 test "trimPath keeps short paths and the file name of long ones" {

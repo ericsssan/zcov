@@ -16,7 +16,12 @@ pub fn relativize(path: []const u8, root: ?[]const u8) []const u8 {
     const r = root orelse return path;
     if (r.len == 0 or !std.mem.startsWith(u8, path, r)) return path;
     var rest = path[r.len..];
-    if (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+    // Match only at a separator boundary: root "/proj" must not strip "/proj2/a.zig".
+    if (rest.len > 0 and rest[0] == '/') {
+        rest = rest[1..];
+    } else if (rest.len > 0 and r[r.len - 1] != '/') {
+        return path;
+    }
     return if (rest.len == 0) path else rest;
 }
 
@@ -36,4 +41,9 @@ test "relativize leaves unrelated or already-relative paths alone" {
 test "relativize does not reduce a path to nothing" {
     // The root itself is not a file, but must not become an empty path.
     try std.testing.expectEqualStrings("/home/u/proj", relativize("/home/u/proj", "/home/u/proj"));
+}
+
+test "relativize matches the root only at a separator boundary" {
+    try std.testing.expectEqualStrings("/proj2/a.zig", relativize("/proj2/a.zig", "/proj"));
+    try std.testing.expectEqualStrings("a.zig", relativize("/proj/a.zig", "/proj"));
 }
