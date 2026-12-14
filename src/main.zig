@@ -448,6 +448,7 @@ fn writeReport(
             const passes = try summary_report.write(stdout, cov_data, .{
                 .color = opts.color,
                 .fail_under = opts.fail_under,
+                .source_root = project_abs,
             });
             try stdout.flush();
             return if (passes) .pass else .below_threshold;
@@ -475,11 +476,11 @@ fn writeReport(
                 defer file.close(io);
                 var file_buf: [4096]u8 = undefined;
                 var file_fw = file.writer(io, &file_buf);
-                try json_report.write(gpa, &file_fw.interface, cov_data);
+                try json_report.write(gpa, &file_fw.interface, cov_data, .{ .source_root = project_abs });
                 try file_fw.interface.flush();
                 std.debug.print("zig-cov: wrote JSON to {s}\n", .{out_path});
             } else {
-                try json_report.write(gpa, stdout, cov_data);
+                try json_report.write(gpa, stdout, cov_data, .{ .source_root = project_abs });
                 try stdout.flush();
             }
         },

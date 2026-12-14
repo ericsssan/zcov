@@ -58,7 +58,7 @@ test "anchor: json.write is reachable" {
     var buf = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer buf.deinit();
     const data = emptyData(std.testing.allocator);
-    try json.write(std.testing.allocator, &buf.writer, &data);
+    try json.write(std.testing.allocator, &buf.writer, &data, .{});
 }
 
 test "anchor: cobertura.write is reachable" {
