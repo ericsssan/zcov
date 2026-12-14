@@ -420,9 +420,16 @@ fn generateReport(
 
     // Write report using a buffer for stdout.
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_fw = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_fw = stdoutWriter(std.Io.File.stdout(), io, &stdout_buf);
     const stdout = &stdout_fw.interface;
     return writeReport(gpa, io, stdout, &cov_data, opts, project_abs);
+}
+
+/// Streaming, not positional: a positional writer starts at offset 0 and
+/// overwrites what a redirected stdout already holds (`>>`, or a file shared
+/// with earlier commands). See #13.
+fn stdoutWriter(file: std.Io.File, io: std.Io, buf: []u8) std.Io.File.Writer {
+    return file.writerStreaming(io, buf);
 }
 
 /// Write the report in `opts.format` and apply --fail-under, which holds for
@@ -773,6 +780,28 @@ fn halfCoveredData(alloc: std.mem.Allocator, lines: []coverage.LineCoverage, fil
         .files = files,
         .summary = .{ .lines_found = 2, .lines_hit = 1, .functions_found = 0, .functions_hit = 0 },
     };
+}
+
+test "stdout writer appends after existing content (#13)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile(io, "out.txt", .{});
+        defer f.close(io);
+        // Like `{ echo header; zig-cov ...; } > out.txt`: the shared fd is past the header.
+        var hb: [16]u8 = undefined;
+        var hw = f.writerStreaming(io, &hb);
+        try hw.interface.writeAll("header\n");
+        try hw.interface.flush();
+        var buf: [16]u8 = undefined;
+        var w = stdoutWriter(f, io, &buf);
+        try w.interface.writeAll("report\n");
+        try w.interface.flush();
+    }
+    var rb: [64]u8 = undefined;
+    const got = try tmp.dir.readFile(io, "out.txt", &rb);
+    try std.testing.expectEqualStrings("header\nreport\n", got);
 }
 
 fn expectFailUnder(format: Format) !void {
