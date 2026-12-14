@@ -382,7 +382,7 @@ pub fn main(init: std.process.Init) !void {
         check(!try wrapperPresent(io, build_options.zero_setup_dir), "Ctrl-C left the wrapper build script in the project");
     }
     step += 1;
-    std.debug.print("PASS [{d}] Ctrl-C removes the wrapper build script and still ends zig-cov with SIGINT\n", .{step});
+    std.debug.print("PASS [{d}] Ctrl-C removes the wrapper build script and the temp dir and still ends zig-cov with SIGINT\n", .{step});
 
     // Step 20: one test binary failing must not cost the coverage of another.
     // Ordering the run steps in the build graph would skip every run after a
@@ -633,7 +633,15 @@ fn interruptCli(
 
     try waitForBuild(io, &child, project_dir, tmpdir);
     try std.posix.kill(-pid, .INT);
-    return child.wait(io);
+    const term = try child.wait(io);
+    // The signal handler removes zig-cov's private temp dir too (#8).
+    var dir = try std.Io.Dir.cwd().openDir(io, tmpdir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "zig-cov-")) fail("Ctrl-C left zig-cov's temp dir behind");
+    }
+    return term;
 }
 
 /// Start `zig-cov test --format=lcov` on `project_dir` with SIGHUP ignored, as
