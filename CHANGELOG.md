@@ -4,7 +4,13 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Changed
+
+- **JSON report (breaking):** file `path` values are relative to the project directory, matching LCOV `SF:` and Cobertura `filename`; files outside it keep absolute paths, and files are sorted by the path as written. The schema `version` is now 4. Scripts that matched absolute paths need updating. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
+
 ### Fixed
+
+- The summary table shows paths relative to the project directory, and shortens a long path in the middle (`src/very/.../module.zig`) instead of cutting it from the left, so the file name stays visible. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
 
 - CI installs Zig 0.18.0-dev.1708+99ab0934a (the `minimum_zig_version`) instead of master, which no longer builds the sources (master 0.18.0-dev.1813 changed HashMap and std.debug.Info).
 - A report written to redirected stdout (`>>`, or a file earlier commands already wrote to) is appended at the current position instead of overwriting the file from offset 0. (Fixes [#13](https://github.com/ericsssan/zcov/issues/13))
