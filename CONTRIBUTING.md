@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-Zig nightly (`0.16.0-dev` or later). Check with:
+Zig `0.18.0-dev.1708+99ab0934a` (the `minimum_zig_version`; newer master does not build until [#34](https://github.com/ericsssan/zcov/issues/34) is done). Check with:
 
 ```sh
 zig version
