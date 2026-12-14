@@ -4,7 +4,7 @@
 //!
 //! ```json
 //! {
-//!   "version": 3,
+//!   "version": 4,
 //!   "tool": "zig-cov",
 //!   "summary": { "lines_found": 4, "lines_hit": 3, "line_percent": 75.00, ... },
 //!   "files": [
@@ -24,20 +24,29 @@
 
 const std = @import("std");
 const coverage = @import("../coverage.zig");
+const paths = @import("paths.zig");
 
 /// Schema version. Bump on any incompatible change to the document shape.
 /// 3: `function_percent` is null when no function data was collected.
-pub const schema_version = 3;
+/// 4: `path` is relative to the project root (absolute only outside it).
+pub const schema_version = 4;
+
+pub const Options = struct {
+    /// Project root stripped from file paths, as in the LCOV and Cobertura
+    /// reports. Paths outside it stay absolute.
+    source_root: ?[]const u8 = null,
+};
 
 /// Write the coverage data to `writer` as JSON.
-pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const coverage.CoverageData) !void {
+pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: Options) !void {
     // Deterministic order: sort files by path.
     var sorted: std.ArrayList(*const coverage.FileCoverage) = .empty;
     defer sorted.deinit(gpa);
     for (data.files) |*fc| try sorted.append(gpa, fc);
-    std.mem.sort(*const coverage.FileCoverage, sorted.items, {}, struct {
-        fn lt(_: void, a: *const coverage.FileCoverage, b: *const coverage.FileCoverage) bool {
-            return std.mem.lessThan(u8, a.path, b.path);
+    // By the path as shown, which is relative to the root when inside it.
+    std.mem.sort(*const coverage.FileCoverage, sorted.items, opts.source_root, struct {
+        fn lt(root: ?[]const u8, a: *const coverage.FileCoverage, b: *const coverage.FileCoverage) bool {
+            return std.mem.lessThan(u8, paths.relativize(a.path, root), paths.relativize(b.path, root));
         }
     }.lt);
 
@@ -70,7 +79,7 @@ pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const covera
     for (sorted.items, 0..) |fc, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("\n    {\n      \"path\": ");
-        try writeString(writer, fc.path);
+        try writeString(writer, paths.relativize(fc.path, opts.source_root));
         try writer.writeAll(",\n");
 
         const lh = countHitLines(fc.lines);
@@ -128,7 +137,7 @@ fn renderAndParse(
     buf: *std.Io.Writer.Allocating,
     data: *const coverage.CoverageData,
 ) !std.json.Parsed(std.json.Value) {
-    try write(alloc, &buf.writer, data);
+    try write(alloc, &buf.writer, data, .{});
     return std.json.parseFromSlice(std.json.Value, alloc, buf.written(), .{});
 }
 
@@ -276,4 +285,22 @@ test "json handles a file with no lines" {
     const f0 = parsed.value.object.get("files").?.array.items[0].object;
     try std.testing.expectEqual(@as(usize, 0), f0.get("lines").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 0), f0.get("functions").?.array.items.len);
+}
+
+test "json paths are relative to source_root, absolute outside it" {
+    var lines = [_]coverage.LineCoverage{.{ .line = 1, .hit_count = 1 }};
+    var files = [_]coverage.FileCoverage{
+        .{ .path = "/home/u/proj/src/a.zig", .lines = &lines, .functions = &.{} },
+        .{ .path = "/opt/lib/b.zig", .lines = &lines, .functions = &.{} },
+    };
+    const data = coverage.CoverageData{ .allocator = std.testing.allocator, .files = &files, .summary = .{ .lines_found = 2, .lines_hit = 2, .functions_found = 0, .functions_hit = 0 } };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try write(std.testing.allocator, &out.writer, &data, .{ .source_root = "/home/u/proj" });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const arr = parsed.value.object.get("files").?.array;
+    // Sorted by the path as shown: "/opt/..." before "src/...".
+    try std.testing.expectEqualStrings("/opt/lib/b.zig", arr.items[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings("src/a.zig", arr.items[1].object.get("path").?.string);
 }
