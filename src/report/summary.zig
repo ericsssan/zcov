@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const coverage = @import("../coverage.zig");
+const paths = @import("paths.zig");
 
 const ANSI_GREEN = "\x1b[32m";
 const ANSI_YELLOW = "\x1b[33m";
@@ -34,6 +35,9 @@ pub const Options = struct {
     color: bool = true,
     /// Minimum coverage to exit 0 (0 = no threshold check).
     fail_under: f64 = 0,
+    /// Project root stripped from file paths so they show relative to it.
+    /// Paths outside it stay absolute.
+    source_root: ?[]const u8 = null,
 };
 
 /// Write the summary table to `writer`.
@@ -53,9 +57,10 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
     var sorted: std.ArrayList(*const coverage.FileCoverage) = .empty;
     defer sorted.deinit(std.heap.page_allocator);
     for (data.files) |*fc| try sorted.append(std.heap.page_allocator, fc);
-    std.mem.sort(*const coverage.FileCoverage, sorted.items, {}, struct {
-        fn lt(_: void, a: *const coverage.FileCoverage, b: *const coverage.FileCoverage) bool {
-            return std.mem.lessThan(u8, a.path, b.path);
+    // By the path as shown, which is relative to the root when inside it.
+    std.mem.sort(*const coverage.FileCoverage, sorted.items, opts.source_root, struct {
+        fn lt(root: ?[]const u8, a: *const coverage.FileCoverage, b: *const coverage.FileCoverage) bool {
+            return std.mem.lessThan(u8, paths.relativize(a.path, root), paths.relativize(b.path, root));
         }
     }.lt);
 
@@ -73,7 +78,8 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
             fh += 1;
         };
         // Trim long paths to fit column
-        const display_path = trimPath(fc.path, COL_FILE - 2);
+        var trim_buf: [COL_FILE]u8 = undefined;
+        const display_path = trimPath(&trim_buf, paths.relativize(fc.path, opts.source_root), COL_FILE - 2);
         try writePadded(writer, display_path, COL_FILE);
         try writePercent(writer, lpct, lh, lf, COL_LINES, opts.color);
         try writeFunctions(writer, fh, ff, opts.color);
@@ -172,10 +178,72 @@ fn colorFor(pct: f64) []const u8 {
     return ANSI_RED;
 }
 
-fn trimPath(path: []const u8, max_len: usize) []const u8 {
+/// Shorten `path` to at most `max_len` bytes, keeping the file name visible:
+/// the leading directories are cut from the middle ("src/.../file.zig"). A file
+/// name that alone is too long keeps its start and end ("long...name.zig").
+fn trimPath(buf: []u8, path: []const u8, max_len: usize) []const u8 {
+    std.debug.assert(max_len >= 8 and buf.len >= max_len);
     if (path.len <= max_len) return path;
-    // Show the last `max_len - 3` characters with "..." prefix.
-    return path[path.len - (max_len - 3)..];
+    const ellipsis = "...";
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+    const base = if (slash) |i| path[i..] else path; // includes leading '/'
+    if (slash != null and base.len + ellipsis.len < max_len) {
+        const head = path[0..leadBoundary(path, max_len - ellipsis.len - base.len)];
+        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ head, ellipsis, base }) catch unreachable;
+    }
+    const name = if (slash) |i| path[i + 1 ..] else path;
+    const keep = max_len - ellipsis.len;
+    const tail = keep / 2 + keep % 2;
+    const head_end = leadBoundary(name, keep - tail);
+    var tail_start = name.len - tail;
+    // Move forward past continuation bytes so the tail starts on a lead byte.
+    while (tail_start < name.len and name[tail_start] & 0xC0 == 0x80) tail_start += 1;
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ name[0..head_end], ellipsis, name[tail_start..] }) catch unreachable;
+}
+
+/// Largest index <= `i` that does not split a UTF-8 sequence.
+fn leadBoundary(s: []const u8, i: usize) usize {
+    var j = i;
+    while (j > 0 and j < s.len and s[j] & 0xC0 == 0x80) j -= 1;
+    return j;
+}
+
+test "trimPath never splits a UTF-8 sequence" {
+    var buf: [64]u8 = undefined;
+    const t = trimPath(&buf, "src/ééééééééééééé/ünïcødé_ñàmé_ëëëëëëëë.zig", 20);
+    try std.testing.expect(t.len <= 20);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(t));
+    const d = trimPath(&buf, "ééééééééééééééé/x.zig", 12);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(d));
+    try std.testing.expect(std.mem.endsWith(u8, d, ".../x.zig"));
+}
+
+test "trimPath keeps short paths and the file name of long ones" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("src/a.zig", trimPath(&buf, "src/a.zig", 20));
+    const t = trimPath(&buf, "src/very/deep/nested/directory/tree/module.zig", 30);
+    try std.testing.expectEqual(@as(usize, 30), t.len);
+    try std.testing.expect(std.mem.endsWith(u8, t, ".../module.zig"));
+    try std.testing.expect(std.mem.startsWith(u8, t, "src/very/"));
+    const n = trimPath(&buf, "a/an_extremely_long_file_name_that_overflows.zig", 20);
+    try std.testing.expectEqual(@as(usize, 20), n.len);
+    try std.testing.expect(std.mem.endsWith(u8, n, "flows.zig"));
+}
+
+test "summary shows paths relative to source_root, absolute outside it" {
+    var lines = [_]coverage.LineCoverage{.{ .line = 1, .hit_count = 1 }};
+    var files = [_]coverage.FileCoverage{
+        .{ .path = "/home/u/proj/src/a.zig", .lines = &lines, .functions = &.{} },
+        .{ .path = "/opt/lib/b.zig", .lines = &lines, .functions = &.{} },
+    };
+    const data = coverage.CoverageData{ .allocator = std.testing.allocator, .files = &files, .summary = .{ .lines_found = 2, .lines_hit = 2, .functions_found = 0, .functions_hit = 0 } };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    _ = try write(&out.writer, &data, .{ .color = false, .source_root = "/home/u/proj" });
+    const s = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, s, "\nsrc/a.zig ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "/home/u/proj") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "/opt/lib/b.zig") != null);
 }
 
 test "summary write no crash" {

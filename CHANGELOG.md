@@ -4,7 +4,19 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Breaking
+
+- **JSON report schema version 4:** each file's `path` is now relative to the project directory (the resolved `--project` path, default the current directory), matching LCOV `SF:` and Cobertura `filename`. Files outside it, or reached through a symlink or `..`, keep their absolute path. Files are sorted by the path as written. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
+
+  Migration: check `version >= 4`, then join any `path` that does not start with `/` onto the project directory. For example:
+
+  ```sh
+  jq -r --arg root "$PWD" 'if .version < 4 then error("need schema v4") else . end | .files[].path | if startswith("/") then . else "\($root)/\(.)" end' coverage.json
+  ```
+
 ### Fixed
+
+- The summary table shows paths relative to the project directory, and shortens a long path in the middle (`src/very/.../module.zig`) instead of cutting it from the left, so the file name stays visible. Rows are now ordered by the relative path shown, so files outside the project directory (absolute paths) sort first. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
 
 - CI installs Zig 0.18.0-dev.1708+99ab0934a (the `minimum_zig_version`) instead of master, which no longer builds the sources (master 0.18.0-dev.1813 changed HashMap and std.debug.Info).
 - A report written to redirected stdout (`>>`, or a file earlier commands already wrote to) is appended at the current position instead of overwriting the file from offset 0. (Fixes [#13](https://github.com/ericsssan/zcov/issues/13))
