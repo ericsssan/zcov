@@ -20,7 +20,7 @@ jobs:
 
       # Pinned to the version the sources build with (minimum_zig_version in
       # build.zig.zon). Master 0.18.0-dev.1813 broke the build; unpin once the
-      # sources are ported (see the port issue).
+      # sources are ported (#34).
       - name: Install Zig (pinned)
         uses: mlugg/setup-zig@v2
         with:
