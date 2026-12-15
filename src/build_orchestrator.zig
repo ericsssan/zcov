@@ -15,6 +15,7 @@
 //!  5. Return paths to the collected data files and how the build ended.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const OrchestratorError = error{
     ZigNotFound,
@@ -40,6 +41,8 @@ pub const RunResult = struct {
 
     pub fn deinit(self: *RunResult) void {
         removeTmpDir(self.io, self.zcov_dir);
+        // After the removal, so a signal until then still removes the dir.
+        disarmCleanup();
         self.allocator.free(self.zcov_dir);
         for (self.zcov_files) |f| self.allocator.free(f);
         self.allocator.free(self.zcov_files);
@@ -69,7 +72,16 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     // Create a temporary directory for .zcov output.
     var tmp_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const zcov_dir = try makeTmpDir(io, opts.parent_environ, &tmp_dir_buf);
+    // Declared first so it runs last: the handlers stay armed until the dir
+    // is gone. On success RunResult.deinit removes the dir and disarms.
+    errdefer disarmCleanup();
     errdefer removeTmpDir(io, zcov_dir);
+    // A signal from here on removes the dir (#8). Without it, zig-cov runs as
+    // before and only an interrupted run leaves the dir behind.
+    armCleanup(zcov_dir, opts.parent_environ) catch |e| std.debug.print(
+        "zig-cov: cannot prepare to remove {s} if zig-cov is interrupted ({t})\n",
+        .{ zcov_dir, e },
+    );
 
     // Find the zig executable.
     const zig_path = findZig(allocator, io) catch return error.ZigNotFound;
@@ -99,7 +111,7 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     const wrapper_name = try setUpWrapper(allocator, io, opts.project_dir, &wrapper_name_buf);
     // Declared before the removal so it runs after it: the handler stays armed
     // until the file is gone.
-    defer if (wrapper_name != null) disarmWrapperCleanup();
+    defer if (wrapper_name != null) clearCleanupWrapper();
     defer if (wrapper_name) |name| removeWrapper(io, opts.project_dir, name);
 
     try argv.appendSlice(allocator, &.{ zig_path, "build" });
@@ -295,7 +307,7 @@ fn setUpWrapper(
     io.random(&raw);
     const hex = std.fmt.bytesToHex(raw, .lower);
     const name = std.fmt.bufPrint(buf, ".zig-cov-build-{s}.zig", .{&hex}) catch return error.WrapperFailed;
-    armWrapperCleanup(allocator, project_dir, name) catch |e| {
+    setCleanupWrapper(allocator, project_dir, name) catch |e| {
         std.debug.print(
             "zig-cov: cannot prepare to remove {s} if zig-cov is interrupted ({t}); running the\n" ++
                 "         project's build.zig directly, which only works if it declares the coverage options\n",
@@ -304,7 +316,7 @@ fn setUpWrapper(
         return null;
     };
     dir.writeFile(io, .{ .sub_path = name, .data = wrapper_source, .flags = .{ .exclusive = true } }) catch |e| {
-        disarmWrapperCleanup();
+        clearCleanupWrapper();
         // A partial file from a failed write (a full disk) is ours to remove;
         // one that already existed is not.
         if (e != error.PathAlreadyExists) dir.deleteFile(io, name) catch {};
@@ -360,23 +372,106 @@ test scanBuildZig {
     try std.testing.expectEqual(BuildZigKind.wrap, scanBuildZig("const lazyImport = 1; _ = .{lazyImport};"));
 }
 
-// Removing the wrapper when zig-cov is interrupted. A defer does not run when
-// SIGINT or SIGTERM kills the process, so without this a Ctrl-C or a cancelled
-// CI job leaves .zig-cov-build-<hex>.zig in the user's project. Everything the
-// handler needs is prepared beforehand (an open directory descriptor and the
-// name in a static buffer), so it only calls unlinkat, sigaction and raise,
-// which are async-signal-safe. It then restores the disposition it replaced
-// and re-raises the signal, so the exit status is still the one the signal
-// gives (130, 143). A signal that was ignored when zig-cov started (nohup,
-// `trap '' HUP`) is left ignored: the caller asked for the run to survive it.
+// Cleaning up when zig-cov is interrupted. A defer does not run when SIGINT,
+// SIGTERM or SIGHUP kills the process, so without this a Ctrl-C or a cancelled
+// CI job leaves .zig-cov-build-<hex>.zig in the user's project (#6) and the
+// private zig-cov-<hex> temp dir, Zig cache included, in $TMPDIR (#8).
+//
+// Everything the handler needs is prepared beforehand in static memory: an
+// open descriptor of the project dir and the wrapper's name, the path of rm
+// (looked up in $PATH when arming; NixOS has no /bin/rm), and the argv of
+// `rm -rf -- <temp dir>`. The handler then only calls unlinkat, fork, execve,
+// _exit, waitpid, sigaction and raise, and saves and restores errno. All are
+// async-signal-safe except glibc's fork(), which runs atfork handlers and
+// takes locks that can deadlock (and hang Ctrl-C); on Linux the handler makes
+// the fork system call itself instead. The cleanup signals are blocked while
+// the handler runs, so a second one does not interrupt it. The temp dir
+// holds a whole Zig cache tree, which no fixed-depth unlinkat walk can be
+// trusted to empty, so a forked rm removes it. The handler then restores the
+// disposition it replaced and re-raises the signal, so the exit status is
+// still the one the signal gives (130, 143). A signal that was ignored when
+// zig-cov started (nohup, `trap '' HUP`) is left ignored: the caller asked for
+// the run to survive it.
 var cleanup_dir_fd: std.c.fd_t = -1;
 var cleanup_name: [64:0]u8 = @splat(0);
+var cleanup_tmp_path: [std.Io.Dir.max_path_bytes:0]u8 = @splat(0);
+/// Whether cleanup_tmp_path names a dir for the handler to remove.
+var cleanup_tmp_set: bool = false;
+var cleanup_rm_path: [std.Io.Dir.max_path_bytes:0]u8 = @splat(0);
+var cleanup_rm_argv: [5:null]?[*:0]const u8 = .{ "rm", "-rf", "--", &cleanup_tmp_path, null };
+const cleanup_rm_envp: [0:null]?[*:0]const u8 = .{};
 const cleanup_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
 /// The disposition each signal had before arming, and whether we replaced it.
 var cleanup_prev: [cleanup_signals.len]std.posix.Sigaction = undefined;
 var cleanup_installed: [cleanup_signals.len]bool = @splat(false);
 
-fn armWrapperCleanup(allocator: std.mem.Allocator, project_dir: []const u8, name: []const u8) error{ NameTooLong, OutOfMemory, CannotOpenDirectory }!void {
+/// Record `tmp_path` for the handler and install it for each cleanup signal
+/// not ignored on entry.
+fn armCleanup(tmp_path: []const u8, environ: *const std.process.Environ.Map) error{NameTooLong}!void {
+    if (tmp_path.len >= cleanup_tmp_path.len) return error.NameTooLong;
+    findRm(environ.get("PATH") orelse "", &cleanup_rm_path);
+    @memcpy(cleanup_tmp_path[0..tmp_path.len], tmp_path);
+    cleanup_tmp_path[tmp_path.len] = 0;
+    cleanup_tmp_set = true;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onCleanupSignal },
+        .mask = blk: {
+            var m = std.posix.sigemptyset();
+            for (cleanup_signals) |sig| std.posix.sigaddset(&m, sig);
+            break :blk m;
+        },
+        .flags = 0,
+    };
+    for (cleanup_signals, 0..) |sig, i| {
+        if (cleanup_installed[i]) continue;
+        std.posix.sigaction(sig, null, &cleanup_prev[i]);
+        if (cleanup_prev[i].handler.handler == std.posix.SIG.IGN) continue;
+        std.posix.sigaction(sig, &act, null);
+        cleanup_installed[i] = true;
+    }
+}
+
+/// Write the first executable `rm` in `path_env` (a $PATH value) into `out`,
+/// else /bin/rm or /usr/bin/rm, whichever exists (/bin/rm if neither does).
+fn findRm(path_env: []const u8, out: *[std.Io.Dir.max_path_bytes:0]u8) void {
+    var it = std.mem.tokenizeScalar(u8, path_env, ':');
+    while (it.next()) |dir| {
+        if (!std.fs.path.isAbsolute(dir)) continue;
+        if (tryRm(out, dir)) return;
+    }
+    if (tryRm(out, "/bin")) return;
+    if (tryRm(out, "/usr/bin")) return;
+    @memcpy(out[0.."/bin/rm".len + 1], "/bin/rm\x00");
+}
+
+fn tryRm(out: *[std.Io.Dir.max_path_bytes:0]u8, dir: []const u8) bool {
+    const p = std.fmt.bufPrint(out[0 .. out.len - 1], "{s}/rm", .{std.mem.trimEnd(u8, dir, "/")}) catch return false;
+    out[p.len] = 0;
+    return std.c.access(out, std.c.X_OK) == 0;
+}
+
+test findRm {
+    var out: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    findRm("relative:/nonexistent-zcov:/bin/", &out);
+    try std.testing.expectEqualStrings("/bin/rm", std.mem.sliceTo(&out, 0));
+    findRm("", &out);
+    try std.testing.expect(std.c.access(&out, std.c.X_OK) == 0);
+}
+
+/// Restore the dispositions armCleanup replaced and forget the temp dir.
+fn disarmCleanup() void {
+    for (cleanup_signals, 0..) |sig, i| {
+        if (!cleanup_installed[i]) continue;
+        std.posix.sigaction(sig, &cleanup_prev[i], null);
+        cleanup_installed[i] = false;
+    }
+    cleanup_tmp_set = false;
+    clearCleanupWrapper();
+}
+
+/// Have the handler also remove `name` in `project_dir`. Needs armCleanup.
+fn setCleanupWrapper(allocator: std.mem.Allocator, project_dir: []const u8, name: []const u8) error{ NameTooLong, OutOfMemory, CannotOpenDirectory, NotArmed }!void {
+    if (!cleanup_tmp_set) return error.NotArmed;
     if (name.len >= cleanup_name.len) return error.NameTooLong;
     const dir_z = try allocator.dupeSentinel(u8, project_dir, 0);
     defer allocator.free(dir_z);
@@ -385,25 +480,9 @@ fn armWrapperCleanup(allocator: std.mem.Allocator, project_dir: []const u8, name
     @memcpy(cleanup_name[0..name.len], name);
     cleanup_name[name.len] = 0;
     cleanup_dir_fd = fd;
-    const act: std.posix.Sigaction = .{
-        .handler = .{ .handler = onCleanupSignal },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    for (cleanup_signals, 0..) |sig, i| {
-        std.posix.sigaction(sig, null, &cleanup_prev[i]);
-        if (cleanup_prev[i].handler.handler == std.posix.SIG.IGN) continue;
-        std.posix.sigaction(sig, &act, null);
-        cleanup_installed[i] = true;
-    }
 }
 
-fn disarmWrapperCleanup() void {
-    for (cleanup_signals, 0..) |sig, i| {
-        if (!cleanup_installed[i]) continue;
-        std.posix.sigaction(sig, &cleanup_prev[i], null);
-        cleanup_installed[i] = false;
-    }
+fn clearCleanupWrapper() void {
     // Clear it before closing, so a signal arriving in between does not use a
     // closed (or reused) descriptor.
     const fd = cleanup_dir_fd;
@@ -412,11 +491,75 @@ fn disarmWrapperCleanup() void {
 }
 
 fn onCleanupSignal(sig: std.posix.SIG) callconv(.c) void {
+    const saved_errno = std.c._errno().*;
+    defer std.c._errno().* = saved_errno;
     if (cleanup_dir_fd >= 0) _ = std.c.unlinkat(cleanup_dir_fd, &cleanup_name, 0);
+    if (cleanup_tmp_set) removeTmpDirInHandler();
     for (cleanup_signals, 0..) |s, i| {
         if (s == sig) std.posix.sigaction(sig, &cleanup_prev[i], null);
     }
     _ = std.c.raise(sig);
+}
+
+/// `rm -rf -- <temp dir>` in a forked child, waited for. Async-signal-safe.
+fn removeTmpDirInHandler() void {
+    const pid = forkInHandler();
+    if (pid < 0) return;
+    if (pid == 0) {
+        _ = std.c.execve(&cleanup_rm_path, &cleanup_rm_argv, &cleanup_rm_envp);
+        std.c._exit(127);
+    }
+    var status: c_int = 0;
+    while (std.c.waitpid(pid, &status, 0) < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) {}
+}
+
+/// fork() that is safe in a signal handler: the raw system call on Linux,
+/// which skips glibc's atfork handlers and locks; libc's fork elsewhere.
+fn forkInHandler() std.c.pid_t {
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.fork();
+        return switch (std.os.linux.errno(rc)) {
+            .SUCCESS => @intCast(rc),
+            else => -1,
+        };
+    }
+    return std.c.fork();
+}
+
+test "a cleanup signal removes the temp dir and the wrapper, then kills with that signal" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A nested tree like the Zig cache the temp dir holds.
+    try tmp.dir.createDirPath(io, "zig-cov-x/cache/o/abc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-cov-x/cache/o/abc/f", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-cov-x/coverage-1.zcov", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cov-build-t.zig", .data = "x" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const zdir = try std.fs.path.join(std.testing.allocator, &.{ base, "zig-cov-x" });
+    defer std.testing.allocator.free(zdir);
+
+    var empty_env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer empty_env.deinit();
+    const pid = std.c.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        armCleanup(zdir, &empty_env) catch std.c._exit(2);
+        setCleanupWrapper(std.heap.c_allocator, base, ".zig-cov-build-t.zig") catch std.c._exit(3);
+        _ = std.c.raise(.TERM);
+        std.c._exit(4); // not reached: the re-raised SIGTERM kills the child
+    }
+    var status: c_int = 0;
+    while (true) {
+        const rc = std.c.waitpid(pid, &status, 0);
+        if (rc == pid) break;
+        try std.testing.expect(rc < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR));
+    }
+    const term = std.Io.Threaded.statusToTerm(@bitCast(status));
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, term);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "zig-cov-x", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".zig-cov-build-t.zig", .{}));
 }
 
 fn removeWrapper(io: std.Io, project_dir: []const u8, name: []const u8) void {

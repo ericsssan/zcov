@@ -99,15 +99,18 @@ project that has a `build.zig` with a `test` step.
    wrapper calls your `build` function unchanged, then walks every step your
    build declared and instruments each test compile step it reaches (see
    below).
-3. It deletes the wrapper when the build ends, pass or fail, and also when
+3. It deletes the wrapper, and its per-run temp directory `zig-cov-<random>`
+   under `$TMPDIR` (or `/tmp`), when the run ends, pass or fail, and also when
    zig-cov is interrupted with Ctrl-C, SIGTERM (a cancelled CI job) or SIGHUP.
    A signal that was ignored when zig-cov started (`nohup`, `trap '' HUP`)
-   stays ignored, and the run carries on.
+   stays ignored, and the run carries on. Ctrl-C reaches the whole process
+   group; a SIGTERM sent to zig-cov alone ends zig-cov but leaves its
+   `zig build` running until it finishes.
 
 Your `build.zig` and the rest of the project are not modified. A process
-killed with SIGKILL, or a crash, can still leave the wrapper behind; it is safe
-to delete, and you can keep it out of version control with this line in
-`.gitignore`:
+killed with SIGKILL, or a crash, can still leave the wrapper and the
+`zig-cov-<random>` temp directory behind; both are safe to delete, and you can
+keep the wrapper out of version control with this line in `.gitignore`:
 
 ```
 .zig-cov-build-*.zig
@@ -512,8 +515,8 @@ zig build bench
 - **C and C++ sources are not measured.** With `fuzz` on, C code fails to link (`undefined symbol: __sanitizer_cov_trace_const_cmp4`). Supplying those callbacks does not help: clang gives C code counters but no table of the addresses they belong to, and Zig's fuzzer runtime stops the test at start ("pc counters length and pcs length do not match"). zig-cov therefore moves the C sources of each module in a test to a module of their own, with the same C settings and `fuzz = false`, which the original module imports. The test builds and runs, and all of its Zig code is measured; only the C code is not. With the optional setup you do this yourself: put C sources in a module of their own with `fuzz = false` and import it. Setting `fuzz = false` on a module that also has Zig code is not enough: the modules it imports inherit it and drop out of the report.
 - **No Windows support yet.** Three concrete gaps need fixing before Windows works:
   1. `std.debug.Info.load` only handles `.elf` and `.macho` — `.coff` (Windows PE) hits an `UnsupportedDebugInfo` error at runtime (`src/dwarf/resolver.zig`)
-  2. The per-run temp directory is created with POSIX permissions (0700) under `$TMPDIR` or `/tmp` (`src/build_orchestrator.zig:201`)
-  3. Finding the Zig executable uses `which zig` — Windows uses `where` instead (`src/build_orchestrator.zig:143`)
+  2. The per-run temp directory is created with POSIX permissions (0700) under `$TMPDIR` or `/tmp` (`src/build_orchestrator.zig:585`)
+  3. Finding the Zig executable uses `which zig` — Windows uses `where` instead (`src/build_orchestrator.zig:613`)
 
   Planned for v1.0.
 - **Lazy compilation.** Zig only compiles functions that are referenced. Unreferenced functions produce no object code and are invisible to all coverage tools, not just zig-cov.
