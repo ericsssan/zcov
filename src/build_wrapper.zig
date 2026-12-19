@@ -113,7 +113,7 @@ fn copyRoot(b: *std.Build, orig: *std.Build.Module) *std.Build.Module {
 
     // Of the modules the root reaches, the ones that lead back to it.
     const reachable = importGraph(gpa, orig);
-    var cycle: std.AutoArrayHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty;
+    var cycle: std.array_hash_map.Auto(*std.Build.Module, *std.Build.Module) = .empty;
     cycle.put(gpa, orig, undefined) catch @panic("OOM");
     var grew = true;
     while (grew) {
@@ -196,8 +196,8 @@ fn hasCSources(m: *std.Build.Module) bool {
 }
 
 /// `root` and every module it imports, directly or not, `root` first.
-fn importGraph(gpa: std.mem.Allocator, root: *std.Build.Module) std.AutoArrayHashMapUnmanaged(*std.Build.Module, void) {
-    var graph: std.AutoArrayHashMapUnmanaged(*std.Build.Module, void) = .empty;
+fn importGraph(gpa: std.mem.Allocator, root: *std.Build.Module) std.array_hash_map.Auto(*std.Build.Module, void) {
+    var graph: std.array_hash_map.Auto(*std.Build.Module, void) = .empty;
     graph.put(gpa, root, {}) catch @panic("OOM");
     var i: usize = 0;
     while (i < graph.count()) : (i += 1) {

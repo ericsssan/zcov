@@ -568,4 +568,6 @@ zig build test   # run unit tests
 zig build bench  # run performance benchmarks
 ```
 
-Builds with Zig `0.18.0-dev.1708+99ab0934a`, recorded as `minimum_zig_version` in `build.zig.zon`; CI is pinned to that version until the port in [#34](https://github.com/ericsssan/zcov/issues/34). Zig master `0.18.0-dev.1813` or later does not build yet (std HashMap and `std.debug.Info` changes). Zig 0.17.0 stable is not supported on main or on releases v0.2.0 and later (they need 0.18.0-dev); use release v0.1.0.
+zcov builds with Zig `0.18.0-dev.1708+99ab0934a`, the `minimum_zig_version` in `build.zig.zon` and the version pinned in CI. The build, unit tests, and HTML coverage smoke check also passed on Zig master `0.18.0-dev.1851+6d8f45aa1`.
+
+For Zig 0.17.0 stable, use zcov v0.1.0. zcov v0.2.0 and later require Zig 0.18.0-dev.
