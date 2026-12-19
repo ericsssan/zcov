@@ -124,6 +124,8 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     defer sections.deinit(gpa);
     var symoff: u64 = 0;
     var nsyms: u64 = 0;
+    var dice_off: u64 = 0;
+    var dice_size: u64 = 0;
 
     var lc: u64 = 32;
     for (0..ncmds) |_| {
@@ -148,6 +150,10 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
             0x2 => { // LC_SYMTAB
                 symoff = int(u32, file, lc +| 8) orelse return null;
                 nsyms = int(u32, file, lc +| 12) orelse return null;
+            },
+            0x29 => { // LC_DATA_IN_CODE
+                dice_off = int(u32, file, lc +| 8) orelse return null;
+                dice_size = int(u32, file, lc +| 12) orelse return null;
             },
             else => {},
         }
@@ -187,6 +193,27 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
         const len = end - st.addr;
         if (off > file.len or file.len - off < len) continue;
         try out.append(gpa, .{ .addr = st.addr, .code = file[@intCast(off)..][0..@intCast(len)] });
+    }
+    // Jump tables LLVM places in the text section, after the function's code
+    // (x86-64), are listed as data in code. A function ends where its first
+    // table begins: the table's entries would otherwise decode as code.
+    // Functions sorted by address are sorted by file offset too.
+    std.mem.sort(Function, out.items, {}, Function.lessThan);
+    var d: u64 = 0;
+    while (d +| 8 <= dice_size) : (d += 8) {
+        const doff = int(u32, file, dice_off +| d) orelse return null;
+        const at = @intFromPtr(file.ptr) +| doff;
+        // Last function starting before the table.
+        var lo: usize = 0;
+        var hi: usize = out.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (@intFromPtr(out.items[mid].code.ptr) < at) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) continue;
+        const f = &out.items[lo - 1];
+        const start = @intFromPtr(f.code.ptr);
+        if (at < start + f.code.len) f.code = f.code[0 .. at - start];
     }
     return finishImage(gpa, arch, &out);
 }
@@ -326,4 +353,39 @@ test "find returns the function holding an address" {
     try testing.expectEqual(@as(?usize, 0), find(&fns, 0x10F));
     try testing.expectEqual(@as(?usize, null), find(&fns, 0x110));
     try testing.expectEqual(@as(?usize, 1), find(&fns, 0x207));
+}
+
+test "a jump table listed as data in code ends its function" {
+    // x86-64 Mach-O: one 0x20-byte code section at file offset 0x100 holding
+    // one function, with a jump table from offset 0x110.
+    var m: [0x120]u8 = @splat(0);
+    std.mem.writeInt(u32, m[0..4], 0xFEEDFACF, .little);
+    std.mem.writeInt(u32, m[4..8], 0x0100_0007, .little); // x86_64
+    std.mem.writeInt(u32, m[16..20], 3, .little); // ncmds
+    std.mem.writeInt(u32, m[32..36], 0x19, .little); // LC_SEGMENT_64
+    std.mem.writeInt(u32, m[36..40], 72 + 80, .little);
+    std.mem.writeInt(u32, m[32 + 64 ..][0..4], 1, .little); // nsects
+    const s = 32 + 72;
+    std.mem.writeInt(u64, m[s + 32 ..][0..8], 0x1000, .little); // addr
+    std.mem.writeInt(u64, m[s + 40 ..][0..8], 0x20, .little); // size
+    std.mem.writeInt(u32, m[s + 48 ..][0..4], 0x100, .little); // offset
+    std.mem.writeInt(u32, m[s + 64 ..][0..4], 0x8000_0400, .little); // code
+    std.mem.writeInt(u32, m[184..188], 0x2, .little); // LC_SYMTAB
+    std.mem.writeInt(u32, m[188..192], 24, .little);
+    std.mem.writeInt(u32, m[192..196], 0xF0, .little); // symoff
+    std.mem.writeInt(u32, m[196..200], 1, .little); // nsyms
+    std.mem.writeInt(u32, m[208..212], 0x29, .little); // LC_DATA_IN_CODE
+    std.mem.writeInt(u32, m[212..216], 16, .little);
+    std.mem.writeInt(u32, m[216..220], 0xE0, .little); // dataoff
+    std.mem.writeInt(u32, m[220..224], 8, .little); // datasize
+    m[0xF0 + 4] = 0x0E; // N_SECT
+    m[0xF0 + 5] = 1;
+    std.mem.writeInt(u64, m[0xF0 + 8 ..][0..8], 0x1000, .little);
+    std.mem.writeInt(u32, m[0xE0..][0..4], 0x110, .little); // table offset
+    std.mem.writeInt(u16, m[0xE4..][0..2], 0x10, .little); // length
+    std.mem.writeInt(u16, m[0xE6..][0..2], 3, .little); // DICE_KIND_JUMP_TABLE32
+    var image = (try load(testing.allocator, &m)).?;
+    defer image.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), image.functions.len);
+    try testing.expectEqual(@as(usize, 0x10), image.functions[0].code.len);
 }
