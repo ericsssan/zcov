@@ -50,7 +50,7 @@ pub fn resolveAddresses(
     var handle = try openBinary(io, bin_path);
     defer handle.dir.close(io);
     var info = try loadInfo(allocator, io, handle.path, &coverage);
-    defer info.deinit(allocator);
+    defer deinitDebugFile(&info, allocator, io);
 
     return resolvePcs(allocator, io, &info, slide, pcs);
 }
@@ -124,7 +124,7 @@ pub fn analyze(
     var handle = try openBinary(io, bin_path);
     defer handle.dir.close(io);
     var info = try loadInfo(allocator, io, handle.path, &coverage);
-    defer info.deinit(allocator);
+    defer deinitDebugFile(&info, allocator, io);
 
     // Locations of the blocks that actually executed.
     const hit_starts = if (pcs.len == 0)
@@ -454,14 +454,14 @@ fn findBodyEntries(
 ) !void {
     // region -> (address, row) of its earliest own row.
     const First = struct { va: u64, row: usize };
-    var first = std.AutoHashMap(u32, First).init(allocator);
-    defer first.deinit();
+    var first: std.AutoHashMapUnmanaged(u32, First) = .empty;
+    defer first.deinit(allocator);
     for (coverable, coverable_keys, states, row_regions, 0..) |row, key, state, ri, i| {
         if (ri == no_region or state == .inherited or row.line == 0) continue;
         const r = fl.result.regions[ri];
         if (r.counter_end == r.start) continue; // no counter here
         const va = Span.vaddrOf(fl.spans, key) orelse continue;
-        const gop = try first.getOrPut(ri);
+        const gop = try first.getOrPut(allocator, ri);
         if (!gop.found_existing or va < gop.value_ptr.va) gop.value_ptr.* = .{ .va = va, .row = i };
     }
     var it = first.iterator();
@@ -552,15 +552,15 @@ fn attributeRows(
     row_regions: []u32,
 ) ![]RowState {
     // obj -> sorted block starts, flagged with whether they executed.
-    var by_obj = std.AutoHashMap(usize, std.ArrayList(Block)).init(allocator);
+    var by_obj: std.AutoHashMapUnmanaged(usize, std.ArrayList(Block)) = .empty;
     defer {
         var it = by_obj.valueIterator();
         while (it.next()) |list| list.deinit(allocator);
-        by_obj.deinit();
+        by_obj.deinit(allocator);
     }
 
     for (block_keys) |b| {
-        const gop = try by_obj.getOrPut(b.obj);
+        const gop = try by_obj.getOrPut(allocator, b.obj);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(allocator, .{ .addr = b.addr, .executed = false });
     }
@@ -697,17 +697,27 @@ fn loadInfo(gpa: std.mem.Allocator, io: std.Io, path: std.Build.Cache.Path, cove
     var file = try path.root_dir.handle.openFile(io, path.sub_path, .{});
     defer file.close(io);
     var elf_file: std.debug.ElfFile = try .load(gpa, io, file, null, &.none);
-    errdefer elf_file.deinit(gpa);
+    errdefer deinitDebugFile(&elf_file, gpa, io);
     if (elf_file.dwarf == null) return error.MissingDebugInfo;
     try elf_file.dwarf.?.open(gpa, .{});
     return .{ .impl = .{ .elf = elf_file }, .coverage = coverage };
 }
 
+// Zig master added an I/O parameter when debug files moved to MemoryMap.
+fn deinitDebugFile(file: anytype, gpa: std.mem.Allocator, io: std.Io) void {
+    const File = @typeInfo(@TypeOf(file)).pointer.child;
+    if (@typeInfo(@TypeOf(File.deinit)).@"fn".param_types.len == 3) {
+        file.deinit(gpa, io);
+    } else {
+        file.deinit(gpa);
+    }
+}
+
 /// The executable's bytes, as already mapped by the debug-info loader.
 fn mappedBinary(info: *std.debug.Info) []const u8 {
     return switch (info.impl) {
-        .elf => |*ef| ef.mapped_file,
-        .macho => |*mf| mf.mapped_memory,
+        .elf => |*ef| if (@typeInfo(@TypeOf(ef.mapped_file)) == .pointer) ef.mapped_file else ef.mapped_file.memory,
+        .macho => |*mf| if (@hasField(std.debug.MachOFile, "mapped_file")) mf.mapped_file.memory else mf.mapped_memory,
     };
 }
 
@@ -735,14 +745,14 @@ fn dropUnprovenBranches(
 
     // Body entries per file.
     const Entry = struct { line: u32, column: u32, executed: bool };
-    var entry_map = std.StringHashMap(std.ArrayList(Entry)).init(allocator);
+    var entry_map: std.StringHashMapUnmanaged(std.ArrayList(Entry)) = .empty;
     defer {
         var it = entry_map.valueIterator();
         while (it.next()) |v| v.deinit(allocator);
-        entry_map.deinit();
+        entry_map.deinit(allocator);
     }
     for (entries) |e| {
-        const gop = try entry_map.getOrPut(e.file);
+        const gop = try entry_map.getOrPut(allocator, e.file);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(allocator, .{ .line = e.line, .column = e.column, .executed = e.executed });
     }
@@ -785,15 +795,15 @@ fn dropUnprovenBranches(
 
     // Coverage points per file, with whether each one fired.
     const Point = struct { line: u32, executed: bool };
-    var points = std.StringHashMap(std.ArrayList(Point)).init(allocator);
+    var points: std.StringHashMapUnmanaged(std.ArrayList(Point)) = .empty;
     defer {
         var it = points.valueIterator();
         while (it.next()) |v| v.deinit(allocator);
-        points.deinit();
+        points.deinit(allocator);
     }
     for (blocks, counts) |loc, count| {
         if (loc.line == 0) continue;
-        const gop = try points.getOrPut(loc.file);
+        const gop = try points.getOrPut(allocator, loc.file);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(allocator, .{ .line = loc.line, .executed = count != 0 });
     }
@@ -801,14 +811,14 @@ fn dropUnprovenBranches(
     // Conditional body spans, parsed once per file. The keys are owned copies:
     // a dropped hit's path is freed below, and a map keyed on it would be left
     // hashing freed memory.
-    var spans = std.StringHashMap([]const branches.Span).init(allocator);
+    var spans: std.StringHashMapUnmanaged([]const branches.Span) = .empty;
     defer {
         var it = spans.iterator();
         while (it.next()) |e| {
             allocator.free(e.key_ptr.*);
             if (e.value_ptr.len > 0) allocator.free(e.value_ptr.*);
         }
-        spans.deinit();
+        spans.deinit(allocator);
     }
 
     var kept: std.ArrayList(ResolvedLocation) = .empty;
@@ -832,7 +842,7 @@ fn dropUnprovenBranches(
                 parsed = branches.conditionalBodies(allocator, src) catch &.{};
             } else |_| {}
             const key = allocator.dupe(u8, loc.file) catch break :blk parsed;
-            spans.put(key, parsed) catch allocator.free(key);
+            spans.put(allocator, key, parsed) catch allocator.free(key);
             break :blk parsed;
         };
 
@@ -1032,11 +1042,11 @@ fn dropPastEof(
     locs: []ResolvedLocation,
 ) ![]ResolvedLocation {
     // Line count per file, read once. null = unreadable, keep everything.
-    var line_counts = std.StringHashMap(?u32).init(allocator);
+    var line_counts: std.StringHashMapUnmanaged(?u32) = .empty;
     defer {
         var it = line_counts.keyIterator();
         while (it.next()) |k| allocator.free(k.*);
-        line_counts.deinit();
+        line_counts.deinit(allocator);
     }
 
     // Everything that can fail happens before `locs` is touched.
@@ -1052,7 +1062,7 @@ fn dropPastEof(
             break :c countLines(src);
         } else |_| null;
         const key = try allocator.dupe(u8, loc.file);
-        line_counts.put(key, count) catch |e| {
+        line_counts.put(allocator, key, count) catch |e| {
             allocator.free(key);
             return e;
         };
@@ -1077,7 +1087,7 @@ fn dropPastEof(
     return out;
 }
 
-fn pastEof(loc: ResolvedLocation, line_counts: *const std.StringHashMap(?u32)) bool {
+fn pastEof(loc: ResolvedLocation, line_counts: *const std.StringHashMapUnmanaged(?u32)) bool {
     const count = line_counts.get(loc.file) orelse return false;
     return loc.line > (count orelse return false);
 }

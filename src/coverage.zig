@@ -90,20 +90,20 @@ pub const CoverageData = struct {
 pub const Builder = struct {
     allocator: std.mem.Allocator,
     /// file_path → (line → hit_count)
-    file_map: std.StringHashMap(std.AutoHashMap(u32, u32)),
+    file_map: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, u32)),
     /// binary path → (block virtual address → executed). Keyed by binary as
     /// well as address so that several test binaries, or repeated runs of one,
     /// merge into a union instead of being counted twice.
-    block_map: std.StringHashMap(std.AutoHashMap(u64, bool)),
+    block_map: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u64, bool)),
     /// file_path → lines whose status could not be settled.
-    unsettled_map: std.StringHashMap(std.AutoHashMap(u32, void)),
+    unsettled_map: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, void)),
 
     pub fn init(allocator: std.mem.Allocator) Builder {
         return .{
             .allocator = allocator,
-            .file_map = std.StringHashMap(std.AutoHashMap(u32, u32)).init(allocator),
-            .block_map = std.StringHashMap(std.AutoHashMap(u64, bool)).init(allocator),
-            .unsettled_map = std.StringHashMap(std.AutoHashMap(u32, void)).init(allocator),
+            .file_map = .empty,
+            .block_map = .empty,
+            .unsettled_map = .empty,
         };
     }
 
@@ -111,45 +111,47 @@ pub const Builder = struct {
         var it = self.file_map.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*); // free the owned copy
-            entry.value_ptr.deinit();
+            entry.value_ptr.deinit(self.allocator);
         }
-        self.file_map.deinit();
+        self.file_map.deinit(self.allocator);
 
         var bit = self.block_map.iterator();
         while (bit.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
-            entry.value_ptr.deinit();
+            entry.value_ptr.deinit(self.allocator);
         }
-        self.block_map.deinit();
+        self.block_map.deinit(self.allocator);
 
         var uit = self.unsettled_map.iterator();
         while (uit.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
-            entry.value_ptr.deinit();
+            entry.value_ptr.deinit(self.allocator);
         }
-        self.unsettled_map.deinit();
+        self.unsettled_map.deinit(self.allocator);
     }
 
     /// Record that whether `line` in `file_path` ran could not be settled. It
     /// is counted in `Summary.lines_unsettled` unless another run reports it.
     pub fn recordUnsettled(self: *Builder, file_path: []const u8, line: u32) !void {
-        const gop = try self.unsettled_map.getOrPut(file_path);
+        const gop = try self.unsettled_map.getOrPut(self.allocator, file_path);
         if (!gop.found_existing) {
+            errdefer _ = self.unsettled_map.remove(file_path);
             gop.key_ptr.* = try self.allocator.dupe(u8, file_path);
-            gop.value_ptr.* = std.AutoHashMap(u32, void).init(self.allocator);
+            gop.value_ptr.* = .empty;
         }
-        try gop.value_ptr.put(line, {});
+        try gop.value_ptr.put(self.allocator, line, {});
     }
 
     /// Record one instrumented block of `bin_path` at virtual address `vaddr`.
     /// Executing it once is enough: merging runs ORs the flag.
     pub fn recordBlock(self: *Builder, bin_path: []const u8, vaddr: u64, executed: bool) !void {
-        const gop = try self.block_map.getOrPut(bin_path);
+        const gop = try self.block_map.getOrPut(self.allocator, bin_path);
         if (!gop.found_existing) {
+            errdefer _ = self.block_map.remove(bin_path);
             gop.key_ptr.* = try self.allocator.dupe(u8, bin_path);
-            gop.value_ptr.* = std.AutoHashMap(u64, bool).init(self.allocator);
+            gop.value_ptr.* = .empty;
         }
-        const b = try gop.value_ptr.getOrPut(vaddr);
+        const b = try gop.value_ptr.getOrPut(self.allocator, vaddr);
         if (!b.found_existing) b.value_ptr.* = false;
         if (executed) b.value_ptr.* = true;
     }
@@ -172,12 +174,13 @@ pub const Builder = struct {
 
     /// Get (creating if needed, initialized to 0) the hit-count slot for a line.
     fn getOrPutLine(self: *Builder, file_path: []const u8, line: u32) !*u32 {
-        const gop = try self.file_map.getOrPut(file_path);
+        const gop = try self.file_map.getOrPut(self.allocator, file_path);
         if (!gop.found_existing) {
+            errdefer _ = self.file_map.remove(file_path);
             gop.key_ptr.* = try self.allocator.dupe(u8, file_path);
-            gop.value_ptr.* = std.AutoHashMap(u32, u32).init(self.allocator);
+            gop.value_ptr.* = .empty;
         }
-        const count_gop = try gop.value_ptr.getOrPut(line);
+        const count_gop = try gop.value_ptr.getOrPut(self.allocator, line);
         if (!count_gop.found_existing) {
             count_gop.value_ptr.* = 0;
         }

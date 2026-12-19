@@ -124,9 +124,9 @@ fn renderFile(
 
     if (source) |src| {
         // Map of coverable line -> hit count. Presence = coverable.
-        var hits = std.AutoHashMap(u32, u32).init(gpa);
-        defer hits.deinit();
-        for (fc.lines) |lc| try hits.put(lc.line, lc.hit_count);
+        var hits: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer hits.deinit(gpa);
+        for (fc.lines) |lc| try hits.put(gpa, lc.line, lc.hit_count);
 
         const highlighted = try highlightSource(gpa, src);
         defer gpa.free(highlighted);
