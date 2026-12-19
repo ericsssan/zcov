@@ -9,10 +9,19 @@ const std = @import("std");
 
 pub const Arch = enum { aarch64, x86_64 };
 
+pub const DataRange = struct {
+    start: usize,
+    end: usize,
+    jump_table: bool,
+};
+
 pub const Function = struct {
     /// Virtual address of the first instruction, as linked.
     addr: u64,
     code: []const u8,
+    file_offset: usize = 0,
+    /// Sorted, non-overlapping ranges in file coordinates.
+    data: []const DataRange = &.{},
 
     fn lessThan(_: void, a: Function, b: Function) bool {
         return a.addr < b.addr;
@@ -23,9 +32,11 @@ pub const Image = struct {
     arch: Arch,
     /// Sorted by address, non-overlapping. `code` points into the file bytes.
     functions: []Function,
+    data_ranges: []const DataRange = &.{},
 
     pub fn deinit(self: *Image, gpa: std.mem.Allocator) void {
         gpa.free(self.functions);
+        gpa.free(self.data_ranges);
         self.* = undefined;
     }
 };
@@ -152,12 +163,38 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
                 nsyms = int(u32, file, lc +| 12) orelse return null;
             },
             0x29 => { // LC_DATA_IN_CODE
+                if (size < 16) return null;
                 dice_off = int(u32, file, lc +| 8) orelse return null;
                 dice_size = int(u32, file, lc +| 12) orelse return null;
+                if (dice_off > file.len or dice_size > file.len - dice_off or dice_size % 8 != 0) return null;
             },
             else => {},
         }
         lc +|= size;
+    }
+
+    var data: std.ArrayList(DataRange) = .empty;
+    defer data.deinit(gpa);
+    const entries = file[@intCast(dice_off)..@intCast(dice_off + dice_size)];
+    var d: usize = 0;
+    while (d < entries.len) : (d += 8) {
+        const entry = entries[d..][0..8];
+        const start: u64 = std.mem.readInt(u32, entry[0..4], .little);
+        const len = std.mem.readInt(u16, entry[4..6], .little);
+        if (len == 0) continue;
+        const end = start + len;
+        if (end > file.len) return null;
+        const kind = std.mem.readInt(u16, entry[6..8], .little);
+        // DICE_KIND_JUMP_TABLE8 through DICE_KIND_ABS_JUMP_TABLE32.
+        try data.append(gpa, .{ .start = @intCast(start), .end = @intCast(end), .jump_table = kind >= 2 and kind <= 5 });
+    }
+    std.mem.sort(DataRange, data.items, {}, struct {
+        fn lessThan(_: void, a: DataRange, b: DataRange) bool {
+            return a.start < b.start;
+        }
+    }.lessThan);
+    for (data.items, 0..) |range, i| {
+        if (i > 0 and data.items[i - 1].end > range.start) return null;
     }
 
     // Symbol starts, per section. Only defined, non-debugging symbols.
@@ -192,30 +229,33 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
         const off = sec.off +| (st.addr - sec.addr);
         const len = end - st.addr;
         if (off > file.len or file.len - off < len) continue;
-        try out.append(gpa, .{ .addr = st.addr, .code = file[@intCast(off)..][0..@intCast(len)] });
-    }
-    // Jump tables LLVM places in the text section, after the function's code
-    // (x86-64), are listed as data in code. A function ends where its first
-    // table begins: the table's entries would otherwise decode as code.
-    // Functions sorted by address are sorted by file offset too.
-    std.mem.sort(Function, out.items, {}, Function.lessThan);
-    var d: u64 = 0;
-    while (d +| 8 <= dice_size) : (d += 8) {
-        const doff = int(u32, file, dice_off +| d) orelse return null;
-        const at = @intFromPtr(file.ptr) +| doff;
-        // Last function starting before the table.
-        var lo: usize = 0;
-        var hi: usize = out.items.len;
-        while (lo < hi) {
-            const mid = (lo + hi) / 2;
-            if (@intFromPtr(out.items[mid].code.ptr) < at) lo = mid + 1 else hi = mid;
+        const first = std.sort.upperBound(DataRange, data.items, off, struct {
+            fn order(offset: u64, range: DataRange) std.math.Order {
+                return std.math.order(offset, range.end);
+            }
+        }.order);
+        var last = first;
+        var file_end: usize = @intCast(off + len);
+        while (last < data.items.len and data.items[last].start < file_end) : (last += 1) {}
+        // Only a contiguous suffix of jump tables can shorten the function.
+        while (last > first) {
+            const range = data.items[last - 1];
+            if (!range.jump_table or range.end != file_end or range.start <= off) break;
+            file_end = range.start;
+            last -= 1;
         }
-        if (lo == 0) continue;
-        const f = &out.items[lo - 1];
-        const start = @intFromPtr(f.code.ptr);
-        if (at < start + f.code.len) f.code = f.code[0 .. at - start];
+        try out.append(gpa, .{
+            .addr = st.addr,
+            .code = file[@intCast(off)..file_end],
+            .file_offset = @intCast(off),
+            .data = data.items[first..last],
+        });
     }
-    return finishImage(gpa, arch, &out);
+    // Keep the allocation in place because functions refer to slices of it.
+    var image = (try finishImage(gpa, arch, &out)) orelse return null;
+    image.data_ranges = data.allocatedSlice();
+    data = .empty;
+    return image;
 }
 
 /// Sort, then drop aliases and trim overlaps so lookups are unambiguous.
@@ -355,7 +395,7 @@ test "find returns the function holding an address" {
     try testing.expectEqual(@as(?usize, 1), find(&fns, 0x207));
 }
 
-test "a jump table listed as data in code ends its function" {
+pub fn craftedMachO() [0x120]u8 {
     // x86-64 Mach-O: one 0x20-byte code section at file offset 0x100 holding
     // one function, with a jump table from offset 0x110.
     var m: [0x120]u8 = @splat(0);
@@ -383,9 +423,28 @@ test "a jump table listed as data in code ends its function" {
     std.mem.writeInt(u64, m[0xF0 + 8 ..][0..8], 0x1000, .little);
     std.mem.writeInt(u32, m[0xE0..][0..4], 0x110, .little); // table offset
     std.mem.writeInt(u16, m[0xE4..][0..2], 0x10, .little); // length
-    std.mem.writeInt(u16, m[0xE6..][0..2], 3, .little); // DICE_KIND_JUMP_TABLE32
-    var image = (try load(testing.allocator, &m)).?;
-    defer image.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 1), image.functions.len);
-    try testing.expectEqual(@as(usize, 0x10), image.functions[0].code.len);
+    std.mem.writeInt(u16, m[0xE6..][0..2], 4, .little); // DICE_KIND_JUMP_TABLE32
+    return m;
+}
+
+test "rejects incomplete Mach-O data-in-code tables" {
+    var m = craftedMachO();
+    for ([_]u32{ m.len, m.len - 4 }) |offset| {
+        std.mem.writeInt(u32, m[216..220], offset, .little);
+        try testing.expectEqual(@as(?Image, null), try load(testing.allocator, &m));
+    }
+    std.mem.writeInt(u32, m[216..220], 0xE0, .little);
+    std.mem.writeInt(u32, m[220..224], 7, .little);
+    try testing.expectEqual(@as(?Image, null), try load(testing.allocator, &m));
+}
+
+test "a jump table listed as data in code ends its function" {
+    var m = craftedMachO();
+    for ([_]u16{ 4, 1 }, [_]usize{ 0x10, 0x20 }) |kind, code_len| {
+        std.mem.writeInt(u16, m[0xE6..][0..2], kind, .little);
+        var image = (try load(testing.allocator, &m)).?;
+        defer image.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), image.functions.len);
+        try testing.expectEqual(code_len, image.functions[0].code.len);
+    }
 }

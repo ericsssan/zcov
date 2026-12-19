@@ -149,22 +149,32 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     };
 }
 
-/// Walks a function's instructions in address order. Bytes that do not decode
-/// right after an instruction control never falls past (a return, jump or
-/// trap) are data the compiler placed after the code, and end the walk.
+/// Walks a function's instructions in address order, skipping recorded data.
+/// Undecodable bytes after a return, jump or trap can mark the end of the code.
 pub const Walker = struct {
     arch: binary.Arch,
     f: binary.Function,
     off: usize = 0,
+    data_index: usize = 0,
     /// Address of the instruction `next` returned last.
     pc: u64 = 0,
     falls_through: bool = true,
 
     pub fn next(w: *Walker) error{Undecodable}!?Insn {
+        var limit = w.f.code.len;
+        while (w.data_index < w.f.data.len) : (w.data_index += 1) {
+            const range = w.f.data[w.data_index];
+            if (w.f.file_offset + w.off < range.start) {
+                limit = @min(limit, range.start - w.f.file_offset);
+                break;
+            }
+            w.off = range.end - w.f.file_offset;
+            w.falls_through = true;
+        }
         if (w.off >= w.f.code.len) return null;
-        const insn = decodeAt(w.arch, w.f.code[w.off..], w.f.addr + w.off);
+        const insn = decodeAt(w.arch, w.f.code[w.off..limit], w.f.addr + w.off);
         if (insn.kind == .invalid) {
-            if (w.falls_through or w.off == 0) return error.Undecodable;
+            if (w.falls_through or w.off == 0 or limit < w.f.code.len) return error.Undecodable;
             w.off = w.f.code.len;
             return null;
         }
@@ -321,7 +331,7 @@ const Cfg = struct {
                 .call => noReturnCall(fns, returns, insn.target),
                 .normal, .invalid => false,
             };
-            if (ends_block and i + 1 < n) leader[i + 1] = true;
+            if (i + 1 < n and (ends_block or addrs.items[i] + insn.len != addrs.items[i + 1])) leader[i + 1] = true;
         }
         for (probes) |pr| leader[indexOf(addrs.items, pr.addr) orelse return error.Undecodable] = true;
 
@@ -351,7 +361,7 @@ const Cfg = struct {
             const b: u32 = block_of[i];
             const blk = &self.blocks.items[b];
             const insn = insns.items[i];
-            const next: ?u32 = if (i + 1 < n) block_of[i + 1] else null;
+            const next: ?u32 = if (i + 1 < n and blk.end == addrs.items[i + 1]) block_of[i + 1] else null;
             switch (insn.kind) {
                 .jump, .cond_jump => {
                     if (insn.target >= f.addr and insn.target < end) {
@@ -417,7 +427,7 @@ const Cfg = struct {
             var i = first;
             while (i < n and block_of[i] == b) : (i += 1) {
                 const at = std.math.cast(usize, addrs.items[i] - f.addr) orelse continue;
-                if (isCounterIncrement(arch, f.code[at..])) {
+                if (isCounterIncrement(arch, f.code[at..][0..insns.items[i].len])) {
                     blk.counter_end = addrs.items[i] + insns.items[i].len;
                     break;
                 }
@@ -942,6 +952,25 @@ test "rows before the counter increment are flagged as inherited" {
     try testing.expectEqual(@as(u64, 0x14), arm.counter_end);
     const entry = result.regions[result.regionAt(0x00).?];
     try testing.expectEqual(entry.start, entry.counter_end); // an entry inherits nothing
+}
+
+test "Mach-O analysis skips inline data and decodes instructions after it" {
+    var m = binary.craftedMachO();
+    std.mem.writeInt(u32, m[0xE0..][0..4], 0x102, .little);
+    std.mem.writeInt(u16, m[0xE4..][0..2], 4, .little);
+    @memset(m[0x100..], 0x90); // nop
+    @memcpy(m[0x100..0x107], &[_]u8{ 0xEB, 0x04, 0xCC, 0xCC, 0xCC, 0xCC, 0xC3 }); // jmp, data, ret
+    const probes = [_]Probe{.{ .addr = 0x1006, .executed = true }};
+    for ([_]u16{ 1, 4 }) |kind| { // DICE_KIND_DATA and DICE_KIND_JUMP_TABLE32
+        std.mem.writeInt(u16, m[0xE6..][0..2], kind, .little);
+        var image = (try binary.load(testing.allocator, &m)) orelse return error.TestUnexpectedResult;
+        defer image.deinit(testing.allocator);
+        var result = try analyze(testing.allocator, image, &probes);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(?usize, null), result.regionAt(0x1002));
+        const after_data = result.regionAt(0x1006) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Status.executed, result.regions[after_data].status);
+    }
 }
 
 test "decodes every function of the running test binary" {
