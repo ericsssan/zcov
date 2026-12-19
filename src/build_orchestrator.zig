@@ -78,7 +78,7 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     errdefer removeTmpDir(io, zcov_dir);
     // A signal from here on removes the dir (#8). Without it, zig-cov runs as
     // before and only an interrupted run leaves the dir behind.
-    armCleanup(zcov_dir, opts.parent_environ) catch |e| std.debug.print(
+    armCleanup(io, zcov_dir, opts.parent_environ) catch |e| std.debug.print(
         "zig-cov: cannot prepare to remove {s} if zig-cov is interrupted ({t})\n",
         .{ zcov_dir, e },
     );
@@ -407,9 +407,9 @@ var cleanup_installed: [cleanup_signals.len]bool = @splat(false);
 
 /// Record `tmp_path` for the handler and install it for each cleanup signal
 /// not ignored on entry.
-fn armCleanup(tmp_path: []const u8, environ: *const std.process.Environ.Map) error{NameTooLong}!void {
+fn armCleanup(io: std.Io, tmp_path: []const u8, environ: *const std.process.Environ.Map) error{NameTooLong}!void {
     if (tmp_path.len >= cleanup_tmp_path.len) return error.NameTooLong;
-    findRm(environ.get("PATH") orelse "", &cleanup_rm_path);
+    findRm(io, environ.get("PATH") orelse "", &cleanup_rm_path);
     @memcpy(cleanup_tmp_path[0..tmp_path.len], tmp_path);
     cleanup_tmp_path[tmp_path.len] = 0;
     cleanup_tmp_set = true;
@@ -431,31 +431,49 @@ fn armCleanup(tmp_path: []const u8, environ: *const std.process.Environ.Map) err
     }
 }
 
-/// Write the first executable `rm` in `path_env` (a $PATH value) into `out`,
-/// else /bin/rm or /usr/bin/rm, whichever exists (/bin/rm if neither does).
-fn findRm(path_env: []const u8, out: *[std.Io.Dir.max_path_bytes:0]u8) void {
+/// Write the first executable regular file named `rm` in `path_env` into `out`.
+/// Fall back to /bin/rm, or /usr/bin/rm if only that one passes the checks.
+fn findRm(io: std.Io, path_env: []const u8, out: *[std.Io.Dir.max_path_bytes:0]u8) void {
     var it = std.mem.tokenizeScalar(u8, path_env, ':');
     while (it.next()) |dir| {
         if (!std.fs.path.isAbsolute(dir)) continue;
-        if (tryRm(out, dir)) return;
+        if (tryRm(io, out, dir)) return;
     }
-    if (tryRm(out, "/bin")) return;
-    if (tryRm(out, "/usr/bin")) return;
+    if (tryRm(io, out, "/bin")) return;
+    if (tryRm(io, out, "/usr/bin")) return;
     @memcpy(out[0.."/bin/rm".len + 1], "/bin/rm\x00");
 }
 
-fn tryRm(out: *[std.Io.Dir.max_path_bytes:0]u8, dir: []const u8) bool {
+fn tryRm(io: std.Io, out: *[std.Io.Dir.max_path_bytes:0]u8, dir: []const u8) bool {
     const p = std.fmt.bufPrint(out[0 .. out.len - 1], "{s}/rm", .{std.mem.trimEnd(u8, dir, "/")}) catch return false;
     out[p.len] = 0;
-    return std.c.access(out, std.c.X_OK) == 0;
+    const stat = std.Io.Dir.cwd().statFile(io, p, .{}) catch return false;
+    return stat.kind == .file and std.c.access(out, std.c.X_OK) == 0;
 }
 
 test findRm {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "directory/rm");
+    try tmp.dir.createDirPath(io, "non-executable");
+    try tmp.dir.writeFile(io, .{ .sub_path = "non-executable/rm", .data = "" });
+    try tmp.dir.createDirPath(io, "bin");
+    const executable = try tmp.dir.createFile(io, "bin/rm", .{});
+    defer executable.close(io);
+    try executable.setPermissions(io, .fromMode(0o755));
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrint(allocator, "relative:{s}/directory:{s}/non-executable:{s}/bin/", .{ base, base, base });
+    defer allocator.free(path);
+    const expected = try std.fs.path.join(allocator, &.{ base, "bin", "rm" });
+    defer allocator.free(expected);
+
     var out: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
-    findRm("relative:/nonexistent-zcov:/bin/", &out);
-    try std.testing.expectEqualStrings("/bin/rm", std.mem.sliceTo(&out, 0));
-    findRm("", &out);
-    try std.testing.expect(std.c.access(&out, std.c.X_OK) == 0);
+    findRm(io, path, &out);
+    try std.testing.expectEqualStrings(expected, std.mem.sliceTo(&out, 0));
 }
 
 /// Restore the dispositions armCleanup replaced and forget the temp dir.
@@ -545,7 +563,7 @@ test "a cleanup signal removes the temp dir and the wrapper, then kills with tha
     const pid = std.c.fork();
     try std.testing.expect(pid >= 0);
     if (pid == 0) {
-        armCleanup(zdir, &empty_env) catch std.c._exit(2);
+        armCleanup(io, zdir, &empty_env) catch std.c._exit(2);
         setCleanupWrapper(std.heap.c_allocator, base, ".zig-cov-build-t.zig") catch std.c._exit(3);
         _ = std.c.raise(.TERM);
         std.c._exit(4); // not reached: the re-raised SIGTERM kills the child
