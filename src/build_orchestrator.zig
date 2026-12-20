@@ -546,6 +546,17 @@ fn forkInHandler() std.c.pid_t {
 
 test "a cleanup signal removes the temp dir and the wrapper, then kills with that signal" {
     const io = std.testing.io;
+    const path = if (std.c.getenv("PATH")) |value| std.mem.span(value) else "";
+    var rm_path: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    findRm(io, path, &rm_path);
+    // findRm supplies /bin/rm even when no executable was found.
+    const rm_stat = std.Io.Dir.cwd().statFile(io, std.mem.sliceTo(&rm_path, 0), .{}) catch return error.SkipZigTest;
+    if (rm_stat.kind != .file or std.c.access(&rm_path, std.c.X_OK) != 0) return error.SkipZigTest;
+
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", path);
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     // A nested tree like the Zig cache the temp dir holds.
@@ -558,12 +569,10 @@ test "a cleanup signal removes the temp dir and the wrapper, then kills with tha
     const zdir = try std.fs.path.join(std.testing.allocator, &.{ base, "zig-cov-x" });
     defer std.testing.allocator.free(zdir);
 
-    var empty_env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer empty_env.deinit();
     const pid = std.c.fork();
     try std.testing.expect(pid >= 0);
     if (pid == 0) {
-        armCleanup(io, zdir, &empty_env) catch std.c._exit(2);
+        armCleanup(io, zdir, &env) catch std.c._exit(2);
         setCleanupWrapper(std.heap.c_allocator, base, ".zig-cov-build-t.zig") catch std.c._exit(3);
         _ = std.c.raise(.TERM);
         std.c._exit(4); // not reached: the re-raised SIGTERM kills the child
