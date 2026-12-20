@@ -1,6 +1,6 @@
 //! HTML coverage report generator.
 //!
-//! Produces a single self-contained HTML file (CSS inlined, no external assets):
+//! Produces either a self-contained HTML file or a directory of linked pages:
 //!   - an overall coverage figure,
 //!   - a per-file table with coverage bars, linking to
 //!   - one section per file rendering the source with line-level hit/miss
@@ -24,26 +24,90 @@ pub fn write(
     writer: *std.Io.Writer,
     data: *const coverage.CoverageData,
 ) !void {
-    // Deterministic order: sort files by path.
-    var sorted: std.ArrayList(*const coverage.FileCoverage) = .empty;
-    defer sorted.deinit(gpa);
-    for (data.files) |*fc| try sorted.append(gpa, fc);
-    std.mem.sort(*const coverage.FileCoverage, sorted.items, {}, struct {
+    const sorted = try sortedFiles(gpa, data);
+    defer gpa.free(sorted);
+
+    try writeHead(writer, .single);
+    try writeOverview(writer, data, sorted, .single);
+    for (sorted, 0..) |fc, idx| try writeSource(gpa, io, writer, fc, idx);
+    try writeFoot(writer);
+}
+
+const Layout = enum { single, pages };
+
+/// Create a fresh report directory. Every output is a fixed ASCII basename
+/// opened exclusively relative to its directory handle. Source paths only
+/// supply display text and the location to read for annotation.
+pub fn writePages(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    out_path: []const u8,
+    data: *const coverage.CoverageData,
+) !void {
+    const sorted = try sortedFiles(gpa, data);
+    defer gpa.free(sorted);
+
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDir(io, out_path, .default_dir);
+    const out = try cwd.openDir(io, out_path, .{ .follow_symlinks = false });
+    defer out.close(io);
+
+    try out.writeFile(io, .{
+        .sub_path = "style.css",
+        .data = styles,
+        .flags = .{ .exclusive = true },
+    });
+
+    for (sorted, 0..) |fc, idx| {
+        var name_buf: [32]u8 = undefined;
+        const file = try out.createFile(io, pageName(&name_buf, idx), .{ .exclusive = true });
+        defer file.close(io);
+        var buf: [4096]u8 = undefined;
+        var fw = file.writer(io, &buf);
+        const writer = &fw.interface;
+        try writeHead(writer, .pages);
+        try writer.writeAll("<header><a href=\"index.html\">Coverage Report</a></header>\n");
+        try writeSource(gpa, io, writer, fc, idx);
+        try writeFoot(writer);
+        try writer.flush();
+    }
+
+    // Publish navigation only after the stylesheet and source pages are ready.
+    const index = try out.createFile(io, "index.html", .{ .exclusive = true });
+    defer index.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = index.writer(io, &buf);
+    try writeHead(&fw.interface, .pages);
+    try writeOverview(&fw.interface, data, sorted, .pages);
+    try writeFoot(&fw.interface);
+    try fw.interface.flush();
+}
+
+fn pageName(buf: *[32]u8, idx: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "file-{d}.html", .{idx}) catch unreachable;
+}
+
+fn sortedFiles(gpa: std.mem.Allocator, data: *const coverage.CoverageData) ![]*const coverage.FileCoverage {
+    const sorted = try gpa.alloc(*const coverage.FileCoverage, data.files.len);
+    for (data.files, sorted) |*fc, *entry| entry.* = fc;
+    std.mem.sort(*const coverage.FileCoverage, sorted, {}, struct {
         fn lt(_: void, a: *const coverage.FileCoverage, b: *const coverage.FileCoverage) bool {
             return std.mem.lessThan(u8, a.path, b.path);
         }
     }.lt);
+    return sorted;
+}
 
-    try writeHead(writer);
-    try writeOverview(writer, data, sorted.items);
-
-    for (sorted.items, 0..) |fc, idx| {
-        const source: ?[]u8 = readSource(gpa, io, fc.path);
-        defer if (source) |s| gpa.free(s);
-        try renderFile(gpa, writer, fc, idx, source);
-    }
-
-    try writeFoot(writer);
+fn writeSource(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    writer: *std.Io.Writer,
+    fc: *const coverage.FileCoverage,
+    idx: usize,
+) !void {
+    const source = readSource(gpa, io, fc.path);
+    defer if (source) |s| gpa.free(s);
+    try renderFile(gpa, writer, fc, idx, source);
 }
 
 fn readSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
@@ -81,6 +145,7 @@ fn writeOverview(
     writer: *std.Io.Writer,
     data: *const coverage.CoverageData,
     sorted: []const *const coverage.FileCoverage,
+    layout: Layout,
 ) !void {
     const total_pct = data.summary.linePercent();
     try writer.writeAll("<header>\n<h1>Coverage Report</h1>\n");
@@ -93,7 +158,15 @@ fn writeOverview(
     for (sorted, 0..) |fc, idx| {
         const st = lineStats(fc);
         const cls = pctClass(st.pct);
-        try writer.print("<tr><td class=\"path\"><a href=\"#f{d}\">", .{idx});
+        try writer.writeAll("<tr><td class=\"path\"><a href=\"");
+        switch (layout) {
+            .single => try writer.print("#f{d}", .{idx}),
+            .pages => {
+                var name_buf: [32]u8 = undefined;
+                try writer.writeAll(pageName(&name_buf, idx));
+            },
+        }
+        try writer.writeAll("\">");
         try escape(writer, fc.path);
         try writer.print(
             "</a></td><td class=\"bar {s}\"><div class=\"track\"><div class=\"fill\" style=\"width:{d:.1}%\"></div></div><span>{d:.1}%</span></td><td class=\"num\">{d}/{d}</td></tr>\n",
@@ -255,7 +328,7 @@ fn escape(w: *std.Io.Writer, text: []const u8) !void {
 // Static shell (head + styles, footer)
 // ---------------------------------------------------------------------------
 
-fn writeHead(writer: *std.Io.Writer) !void {
+fn writeHead(writer: *std.Io.Writer, layout: Layout) !void {
     try writer.writeAll(
         \\<!DOCTYPE html>
         \\<html lang="en">
@@ -263,61 +336,148 @@ fn writeHead(writer: *std.Io.Writer) !void {
         \\<meta charset="utf-8">
         \\<meta name="viewport" content="width=device-width, initial-scale=1">
         \\<title>zig-cov coverage</title>
-        \\<style>
-        \\:root{color-scheme:light dark}
-        \\*{box-sizing:border-box}
-        \\body{margin:0;font-family:-apple-system,system-ui,Segoe UI,sans-serif;background:#fff;color:#1a1a1a;line-height:1.5}
-        \\header{padding:1.5rem 2rem;border-bottom:1px solid #d8dee4}
-        \\h1{margin:0 0 .3rem;font-size:1.35rem}
-        \\.overall{font-size:2rem;font-weight:700}
-        \\.overall span{font-size:1rem;font-weight:400;opacity:.65}
-        \\.high{color:#1a7f37}.mid{color:#9a6700}.low{color:#cf222e}
-        \\table.files{border-collapse:collapse;width:100%;font-size:14px}
-        \\table.files th,table.files td{text-align:left;padding:.4rem 2rem;border-bottom:1px solid #eaecef}
-        \\table.files th{font-size:12px;text-transform:uppercase;letter-spacing:.04em;opacity:.6}
-        \\table.files td.num,table.files th.num{text-align:right;font-variant-numeric:tabular-nums;opacity:.8}
-        \\td.path a{color:inherit;text-decoration:none}td.path a:hover{text-decoration:underline}
-        \\td.bar{display:flex;align-items:center;gap:.6rem}
-        \\td.bar .track{flex:1;max-width:180px;height:8px;border-radius:4px;background:#e6e8eb;overflow:hidden}
-        \\td.bar .fill{height:100%}
-        \\td.bar.high .fill{background:#2da44e}td.bar.mid .fill{background:#d4a72c}td.bar.low .fill{background:#e5534b}
-        \\td.bar span{font-variant-numeric:tabular-nums;min-width:3.4rem}
-        \\section.file{margin:2rem;border:1px solid #d8dee4;border-radius:8px;overflow:hidden}
-        \\section.file h2{margin:0;padding:.7rem 1rem;font-size:13px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#f6f8fa;border-bottom:1px solid #d8dee4;word-break:break-all}
-        \\.filepct{padding:.4rem 1rem;font-size:13px;font-weight:600;border-bottom:1px solid #eaecef}
-        \\.filepct span{font-weight:400;opacity:.65}
-        \\.unavail{padding:.6rem 1rem;opacity:.7;font-style:italic}
-        \\table.source{border-collapse:collapse;width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;overflow-x:auto}
-        \\table.source td{padding:0 .5rem;vertical-align:top}
-        \\td.ln,td.hc{text-align:right;color:#8c959f;user-select:none;width:1%;white-space:nowrap}
-        \\td.src{white-space:pre;width:100%}
-        \\tr.hit{background:rgba(45,164,78,.12)}tr.miss{background:rgba(229,83,75,.14)}
-        \\tr.hit td.hc{color:#1a7f37}tr.miss td.hc{color:#cf222e;font-weight:600}
-        \\.k{color:#cf222e}.s{color:#0a3069}.n{color:#0550ae}.b{color:#8250df}.c{color:#6e7781;font-style:italic}
-        \\footer{padding:1.5rem 2rem;font-size:12px;opacity:.55}
-        \\@media (prefers-color-scheme:dark){
-        \\body{background:#0d1117;color:#c9d1d9}
-        \\header,section.file{border-color:#30363d}
-        \\table.files th,table.files td,.filepct,.overall span{border-color:#21262d}
-        \\.high{color:#3fb950}.mid{color:#d29922}.low{color:#f85149}
-        \\section.file h2{background:#161b22;border-color:#30363d}
-        \\td.bar .track{background:#21262d}
-        \\.k{color:#ff7b72}.s{color:#a5d6ff}.n{color:#79c0ff}.b{color:#d2a8ff}.c{color:#8b949e}
-        \\}
-        \\</style>
+        \\
+    );
+    switch (layout) {
+        .single => {
+            try writer.writeAll("<style>\n");
+            try writer.writeAll(styles);
+            try writer.writeAll("</style>\n");
+        },
+        .pages => try writer.writeAll("<link rel=\"stylesheet\" href=\"style.css\">\n"),
+    }
+    try writer.writeAll(
         \\</head>
         \\<body>
         \\
     );
 }
 
+const styles =
+    \\:root{color-scheme:light dark}
+    \\*{box-sizing:border-box}
+    \\body{margin:0;font-family:-apple-system,system-ui,Segoe UI,sans-serif;background:#fff;color:#1a1a1a;line-height:1.5}
+    \\header{padding:1.5rem 2rem;border-bottom:1px solid #d8dee4}
+    \\h1{margin:0 0 .3rem;font-size:1.35rem}
+    \\.overall{font-size:2rem;font-weight:700}
+    \\.overall span{font-size:1rem;font-weight:400;opacity:.65}
+    \\.high{color:#1a7f37}.mid{color:#9a6700}.low{color:#cf222e}
+    \\table.files{border-collapse:collapse;width:100%;font-size:14px}
+    \\table.files th,table.files td{text-align:left;padding:.4rem 2rem;border-bottom:1px solid #eaecef}
+    \\table.files th{font-size:12px;text-transform:uppercase;letter-spacing:.04em;opacity:.6}
+    \\table.files td.num,table.files th.num{text-align:right;font-variant-numeric:tabular-nums;opacity:.8}
+    \\td.path a{color:inherit;text-decoration:none}td.path a:hover{text-decoration:underline}
+    \\td.bar{display:flex;align-items:center;gap:.6rem}
+    \\td.bar .track{flex:1;max-width:180px;height:8px;border-radius:4px;background:#e6e8eb;overflow:hidden}
+    \\td.bar .fill{height:100%}
+    \\td.bar.high .fill{background:#2da44e}td.bar.mid .fill{background:#d4a72c}td.bar.low .fill{background:#e5534b}
+    \\td.bar span{font-variant-numeric:tabular-nums;min-width:3.4rem}
+    \\section.file{margin:2rem;border:1px solid #d8dee4;border-radius:8px;overflow:hidden}
+    \\section.file h2{margin:0;padding:.7rem 1rem;font-size:13px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#f6f8fa;border-bottom:1px solid #d8dee4;word-break:break-all}
+    \\.filepct{padding:.4rem 1rem;font-size:13px;font-weight:600;border-bottom:1px solid #eaecef}
+    \\.filepct span{font-weight:400;opacity:.65}
+    \\.unavail{padding:.6rem 1rem;opacity:.7;font-style:italic}
+    \\table.source{border-collapse:collapse;width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;overflow-x:auto}
+    \\table.source td{padding:0 .5rem;vertical-align:top}
+    \\td.ln,td.hc{text-align:right;color:#8c959f;user-select:none;width:1%;white-space:nowrap}
+    \\td.src{white-space:pre;width:100%}
+    \\tr.hit{background:rgba(45,164,78,.12)}tr.miss{background:rgba(229,83,75,.14)}
+    \\tr.hit td.hc{color:#1a7f37}tr.miss td.hc{color:#cf222e;font-weight:600}
+    \\.k{color:#cf222e}.s{color:#0a3069}.n{color:#0550ae}.b{color:#8250df}.c{color:#6e7781;font-style:italic}
+    \\footer{padding:1.5rem 2rem;font-size:12px;opacity:.55}
+    \\@media (prefers-color-scheme:dark){
+    \\body{background:#0d1117;color:#c9d1d9}
+    \\header,section.file{border-color:#30363d}
+    \\table.files th,table.files td,.filepct,.overall span{border-color:#21262d}
+    \\.high{color:#3fb950}.mid{color:#d29922}.low{color:#f85149}
+    \\section.file h2{background:#161b22;border-color:#30363d}
+    \\td.bar .track{background:#21262d}
+    \\.k{color:#ff7b72}.s{color:#a5d6ff}.n{color:#79c0ff}.b{color:#d2a8ff}.c{color:#8b949e}
+    \\}
+    \\
+;
+
 fn writeFoot(writer: *std.Io.Writer) !void {
     try writer.writeAll("<footer>Generated by <a href=\"https://github.com/ericsssan/zcov\">zig-cov</a></footer>\n</body>\n</html>\n");
 }
 
 // ---------------------------------------------------------------------------
-// Tests (in-memory; no I/O so they run in the report_tests binary)
+// Tests
 // ---------------------------------------------------------------------------
+
+test "html-pages writes deterministic links and rejects an existing output root" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(src_path);
+    const source = try std.fs.path.join(alloc, &.{ src_path, "Demo.zig" });
+    defer alloc.free(source);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Demo.zig", .data = "const sample = 1;\n" });
+    const report = try std.fs.path.join(alloc, &.{ src_path, "report" });
+    defer alloc.free(report);
+
+    var lines = [_]coverage.LineCoverage{.{ .line = 1, .hit_count = 1 }};
+    // Deliberately unsorted. The paths share a case-folded basename and
+    // include an absolute path, parent traversal, and HTML metacharacters.
+    var files = [_]coverage.FileCoverage{
+        .{ .path = "other/demo.zig", .lines = &lines, .functions = &.{} },
+        .{ .path = source, .lines = &lines, .functions = &.{} },
+        .{ .path = "../<outside>.zig", .lines = &lines, .functions = &.{} },
+    };
+    const data: coverage.CoverageData = .{
+        .allocator = alloc,
+        .files = &files,
+        .summary = .{ .lines_found = 3, .lines_hit = 3, .functions_found = 0, .functions_hit = 0 },
+    };
+    try writePages(alloc, io, report, &data);
+    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, io, report, &data));
+
+    const dir = try tmp.dir.openDir(io, "report", .{});
+    defer dir.close(io);
+    var buf: [4096]u8 = undefined;
+    const index = try dir.readFile(io, "index.html", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, index, "href=\"style.css\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, index, "<section") == null);
+    const sorted = try sortedFiles(alloc, &data);
+    defer alloc.free(sorted);
+    for (sorted, [_][]const u8{ "file-0.html", "file-1.html", "file-2.html" }) |fc, name| {
+        var expected = std.Io.Writer.Allocating.init(alloc);
+        defer expected.deinit();
+        try expected.writer.print("href=\"{s}\">", .{name});
+        try escape(&expected.writer, fc.path);
+        try std.testing.expect(std.mem.indexOf(u8, index, expected.written()) != null);
+        var page_buf: [4096]u8 = undefined;
+        const page = try dir.readFile(io, name, &page_buf);
+        try std.testing.expect(std.mem.indexOf(u8, page, "href=\"index.html\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "class=\"hit\"") != null);
+        try std.testing.expectEqual(std.mem.eql(u8, fc.path, source), std.mem.indexOf(u8, page, "sample") != null);
+    }
+    try std.testing.expect((try dir.readFile(io, "style.css", &buf)).len > 0);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "<outside>.zig", .{}));
+}
+
+test "html-pages refuses an output symlink" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.symLink(io, "outside", "report", .{ .is_directory = true });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const report = try std.fs.path.join(alloc, &.{ root, "report" });
+    defer alloc.free(report);
+    const data: coverage.CoverageData = .{
+        .allocator = alloc,
+        .files = &.{},
+        .summary = .{ .lines_found = 0, .lines_hit = 0, .functions_found = 0, .functions_hit = 0 },
+    };
+    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, io, report, &data));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/index.html", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/style.css", .{}));
+}
 
 test "highlightSource highlights keywords, numbers, and comments" {
     const alloc = std.testing.allocator;
@@ -404,7 +564,7 @@ test "writeHead emits a self-contained document shell" {
     const alloc = std.testing.allocator;
     var buf = std.Io.Writer.Allocating.init(alloc);
     defer buf.deinit();
-    try writeHead(&buf.writer);
+    try writeHead(&buf.writer, .single);
     const out = buf.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "<!DOCTYPE html>") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "<style>") != null);
@@ -427,7 +587,7 @@ test "writeOverview lists files with coverage" {
         .files = @constCast(&[_]coverage.FileCoverage{fc}),
         .summary = .{ .lines_found = 2, .lines_hit = 1, .functions_found = 0, .functions_hit = 0 },
     };
-    try writeOverview(&buf.writer, &data, &.{&data.files[0]});
+    try writeOverview(&buf.writer, &data, &.{&data.files[0]}, .single);
     const out = buf.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "src/demo.zig") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "50.0%") != null);

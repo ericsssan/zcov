@@ -6,10 +6,10 @@
 //!   zig-cov --help
 //!
 //! Options:
-//!   --format=summary|lcov|html|json|cobertura|github
+//!   --format=summary|lcov|html|html-pages|json|cobertura|github
 //!                             Output format (default: summary)
 //!   --output=<path>           Output file path (default: stdout for summary,
-//!                             coverage.html for html)
+//!                             coverage.html for html, coverage/ for html-pages)
 //!   --fail-under=<pct>        Exit 1 if line coverage is below this %
 //!                             (every format)
 //!   --color=on|off|auto       Terminal color (default: auto)
@@ -117,10 +117,11 @@ fn printUsage() void {
         \\  report   Generate report from existing .zcov file(s)
         \\
         \\Options:
-        \\  --format=summary|lcov|html|json|cobertura|github
+        \\  --format=summary|lcov|html|html-pages|json|cobertura|github
         \\                            Output format (default: summary;
         \\                            github = Actions inline annotations)
         \\  --output=<path>           Output file (html defaults to coverage.html;
+        \\                            html-pages needs a new directory, default coverage;
         \\                            others go to stdout unless set)
         \\  --fail-under=<pct>        Exit 1 if line coverage below threshold
         \\  --color=on|off|auto       Terminal color (default: auto)
@@ -146,7 +147,7 @@ fn printUsage() void {
 // Parsed options
 // ---------------------------------------------------------------------------
 
-const Format = enum { summary, lcov, html, json, cobertura, github };
+const Format = enum { summary, lcov, html, html_pages, json, cobertura, github };
 
 const Opts = struct {
     format: Format = .summary,
@@ -231,6 +232,8 @@ fn parseOpts(gpa: std.mem.Allocator, raw_args: []const []const u8) !Opts {
                 opts.format = .summary;
             } else if (std.mem.eql(u8, val, "html")) {
                 opts.format = .html;
+            } else if (std.mem.eql(u8, val, "html-pages")) {
+                opts.format = .html_pages;
             } else if (std.mem.eql(u8, val, "json")) {
                 opts.format = .json;
             } else if (std.mem.eql(u8, val, "cobertura")) {
@@ -526,6 +529,16 @@ fn writeReport(
             try file_fw.interface.flush();
             std.debug.print("zig-cov: wrote HTML report to {s}\n", .{out_path});
         },
+        .html_pages => {
+            const out_path = opts.output orelse "coverage";
+            html_report.writePages(gpa, io, out_path, cov_data) catch |err| {
+                if (err == error.PathAlreadyExists) {
+                    std.debug.print("zig-cov: html-pages requires a new output directory: {s}\n", .{out_path});
+                }
+                return err;
+            };
+            std.debug.print("zig-cov: wrote HTML report to {s}/index.html\n", .{out_path});
+        },
     }
     const pct = cov_data.summary.linePercent();
     if (opts.fail_under == 0 or pct >= opts.fail_under) return .pass;
@@ -624,6 +637,7 @@ test "parse opts - every format value maps to its enum" {
         .{ .arg = "--format=summary", .want = .summary },
         .{ .arg = "--format=lcov", .want = .lcov },
         .{ .arg = "--format=html", .want = .html },
+        .{ .arg = "--format=html-pages", .want = .html_pages },
         .{ .arg = "--format=json", .want = .json },
         .{ .arg = "--format=cobertura", .want = .cobertura },
         .{ .arg = "--format=github", .want = .github },
@@ -826,11 +840,20 @@ fn expectFailUnder(format: Format) !void {
     try std.testing.expectEqual(Outcome.below_threshold, try writeReport(alloc, io, &buf.writer, &data, &opts, null));
     try std.testing.expectEqual(exit_below_threshold, Outcome.below_threshold.exitCode());
     // At or above it, and with no threshold, it passes.
-    tmp.dir.deleteFile(io, "report.out") catch {};
+    try removeThresholdReport(tmp.dir, io, format);
     opts.fail_under = 50;
     try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null));
     opts.fail_under = 0;
+    try removeThresholdReport(tmp.dir, io, format);
     try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null));
+}
+
+fn removeThresholdReport(dir: std.Io.Dir, io: std.Io, format: Format) !void {
+    if (format == .html_pages) {
+        try dir.deleteTree(io, "report.out");
+    } else {
+        dir.deleteFile(io, "report.out") catch {};
+    }
 }
 
 test "fail-under applies to lcov" {
@@ -841,6 +864,10 @@ test "fail-under applies to json" {
 }
 test "fail-under applies to html" {
     try expectFailUnder(.html);
+}
+
+test "fail-under applies to html-pages" {
+    try expectFailUnder(.html_pages);
 }
 test "fail-under applies to cobertura" {
     try expectFailUnder(.cobertura);
