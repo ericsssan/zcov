@@ -102,3 +102,24 @@ jobs:
           # Coverage reporting must never be the reason a build goes red; the
           # upload is informational. (Also the default, set explicitly.)
           fail_ci_if_error: false
+
+  zig-master:
+    name: Zig master canary
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Zig master
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: master
+          use-cache: false
+
+      - name: Build with Zig master
+        run: zig build -j4
+
+      - name: Report canary failure
+        if: ${{ failure() }}
+        run: echo '::warning title=Zig master canary failed::See the failed step in the Zig master canary job for details.'
