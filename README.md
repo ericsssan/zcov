@@ -348,17 +348,21 @@ miss; lines with no generated code are absent.
   "version": 5,
   "tool": "zig-cov",
   "summary": {
-    "lines_found": 819, "lines_hit": 301, "line_percent": 36.75,
-    "lines_unsettled": 12,
-    "functions_found": 0, "functions_hit": 0, "function_percent": null,
-    "blocks_found": 512, "blocks_hit": 190, "block_percent": 37.11
+    "lines_found": 3, "lines_hit": 2, "line_percent": 66.67,
+    "lines_unsettled": 0,
+    "functions_found": 2, "functions_hit": 1, "function_percent": 50.00,
+    "blocks_found": 3, "blocks_hit": 2, "block_percent": 66.67
   },
   "files": [
     {
       "path": "clap/parsers.zig",
-      "lines_found": 57, "lines_hit": 16, "line_percent": 28.07,
-      "lines": [ {"line": 12, "hits": 3}, {"line": 13, "hits": 0} ],
-      "functions": [ {"name": "parseInt", "line": 12, "hits": 3} ]
+      "lines_found": 3, "lines_hit": 2, "line_percent": 66.67,
+      "lines": [ {"line": 12, "hits": 3}, {"line": 13, "hits": 0}, {"line": 15, "hits": 3} ],
+      "functions": [
+        {"name": "parseInt", "line": 12, "hits": 3},
+        {"name": "parseFloat", "line": 13, "hits": 0},
+        {"name": "skipSpace", "line": 15, "hits": null}
+      ]
     }
   ]
 }
