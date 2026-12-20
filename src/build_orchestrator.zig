@@ -245,8 +245,7 @@ const wrapper_source = @embedFile("build_wrapper.zig");
 /// so no signal can leave it behind. Returns the file name, relative to
 /// `project_dir`, or null when the project's build.zig is to be run directly:
 ///
-///  * it declares the `coverage-rt` option (the manual setup), so it decides
-///    what gets instrumented, as before;
+///  * it mentions `coverage-rt` as a string literal, which signals manual setup;
 ///  * it calls `b.lazyImport`, which only compiles when the project's own
 ///    build.zig is the build script `zig build` runs;
 ///  * the wrapper cannot be written (a read-only checkout, a full disk).
@@ -284,11 +283,10 @@ fn setUpWrapper(
     defer allocator.free(build_zig);
     switch (scanBuildZig(build_zig)) {
         .wrap => {},
-        // The optional setup (README, Setup): build.zig instruments its tests itself.
         .manual_setup => {
             std.debug.print(
-                "zig-cov: build.zig declares the coverage-rt option; running it directly, so it chooses\n" ++
-                    "         which tests are instrumented (README, Setup)\n",
+                "zig-cov: build.zig mentions coverage-rt; running it directly. This requires\n" ++
+                    "         manual coverage setup in build.zig (README, Setup).\n",
                 .{},
             );
             return null;
@@ -333,8 +331,8 @@ fn setUpWrapper(
 const BuildZigKind = enum { wrap, manual_setup, lazy_import };
 
 /// Decide how to run a project's build.zig from its tokens, so that comments
-/// and spacing do not matter: `"coverage-rt"` as a string literal means the
-/// optional setup is there (README, Setup), and a call to `lazyImport` cannot
+/// and spacing do not matter: `"coverage-rt"` as a string literal signals the
+/// optional setup (README, Setup), and a call to `lazyImport` cannot
 /// run under the wrapper (see build_wrapper.zig).
 fn scanBuildZig(source: [:0]const u8) BuildZigKind {
     var tokenizer: std.zig.Tokenizer = .init(source);
