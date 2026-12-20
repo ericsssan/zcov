@@ -250,6 +250,12 @@ zig-cov test --fail-under=80
 zig-cov test -- --summary all
 ```
 
+Sorting the multi-page HTML index requires JavaScript. The Lines and Functions
+columns sort measured coverage by the exact fraction of items covered. Ties
+preserve the original file path order, and rows with unmeasured coverage sort
+last in both directions. The Branches column currently shows “not measured”
+for every file.
+
 If tests fail or crash, `zig-cov test` still writes the report for everything
 that ran, then exits with `zig build test`'s exit code, so CI still goes red.
 

@@ -79,6 +79,7 @@ pub fn writePages(
     var fw = index.writer(io, &buf);
     try writeHead(&fw.interface, .pages);
     try writeOverview(&fw.interface, data, sorted, .pages);
+    try fw.interface.writeAll(sort_script);
     try writeFoot(&fw.interface);
     try fw.interface.flush();
 }
@@ -118,16 +119,22 @@ fn readSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
 // Per-file line statistics
 // ---------------------------------------------------------------------------
 
-const Stats = struct { hit: usize, found: usize, pct: f64 };
+const Stats = struct {
+    hit: usize,
+    found: usize,
+
+    fn percent(self: Stats) f64 {
+        if (self.found == 0) return 100.0;
+        return @as(f64, @floatFromInt(self.hit)) / @as(f64, @floatFromInt(self.found)) * 100.0;
+    }
+};
 
 fn lineStats(fc: *const coverage.FileCoverage) Stats {
     var hit: usize = 0;
     for (fc.lines) |lc| if (lc.hit_count > 0) {
         hit += 1;
     };
-    const found = fc.lines.len;
-    const pct: f64 = if (found == 0) 100.0 else @as(f64, @floatFromInt(hit)) / @as(f64, @floatFromInt(found)) * 100.0;
-    return .{ .hit = hit, .found = found, .pct = pct };
+    return .{ .hit = hit, .found = fc.lines.len };
 }
 
 /// CSS class bucketing a percentage into high/mid/low (matches summary colors).
@@ -154,10 +161,17 @@ fn writeOverview(
         .{ pctClass(total_pct), total_pct, data.summary.lines_hit, data.summary.lines_found },
     );
 
-    try writer.writeAll("<table class=\"files\">\n<thead><tr><th>File</th><th>Coverage</th><th class=\"num\">Lines</th></tr></thead>\n<tbody>\n");
+    switch (layout) {
+        .single => try writer.writeAll("<table class=\"files\">\n<thead><tr><th>File</th><th>Coverage</th><th class=\"num\">Lines</th></tr></thead>\n<tbody>\n"),
+        .pages => {
+            try writer.writeAll("<table class=\"files\" id=\"file-coverage\">\n<thead><tr><th scope=\"col\">File</th>");
+            for ([_][]const u8{ "Lines", "Branches", "Functions" }) |label| {
+                try writer.print("<th scope=\"col\" class=\"num\"><button type=\"button\" disabled>{s}<span aria-hidden=\"true\"></span></button></th>", .{label});
+            }
+            try writer.writeAll("</tr></thead>\n<tbody>\n");
+        },
+    }
     for (sorted, 0..) |fc, idx| {
-        const st = lineStats(fc);
-        const cls = pctClass(st.pct);
         try writer.writeAll("<tr><td class=\"path\"><a href=\"");
         switch (layout) {
             .single => try writer.print("#f{d}", .{idx}),
@@ -168,13 +182,78 @@ fn writeOverview(
         }
         try writer.writeAll("\">");
         try escape(writer, fc.path);
-        try writer.print(
-            "</a></td><td class=\"bar {s}\"><div class=\"track\"><div class=\"fill\" style=\"width:{d:.1}%\"></div></div><span>{d:.1}%</span></td><td class=\"num\">{d}/{d}</td></tr>\n",
-            .{ cls, st.pct, st.pct, st.hit, st.found },
-        );
+        try writer.writeAll("</a></td>");
+        const lines = lineStats(fc);
+        switch (layout) {
+            .single => try writer.print(
+                "<td class=\"bar {s}\"><div class=\"track\"><div class=\"fill\" style=\"width:{d:.1}%\"></div></div><span>{d:.1}%</span></td><td class=\"num\">{d}/{d}</td>",
+                .{ pctClass(lines.percent()), lines.percent(), lines.percent(), lines.hit, lines.found },
+            ),
+            .pages => {
+                var functions: Stats = .{ .hit = 0, .found = fc.functions.len };
+                for (fc.functions) |function| {
+                    if (function.hit_count > 0) functions.hit += 1;
+                }
+                try writeCoverageCell(writer, lines);
+                // The coverage model has no per-file branch counts.
+                try writeCoverageCell(writer, .{ .hit = 0, .found = 0 });
+                try writeCoverageCell(writer, functions);
+            },
+        }
+        try writer.writeAll("</tr>\n");
     }
     try writer.writeAll("</tbody>\n</table>\n");
 }
+
+fn writeCoverageCell(writer: *std.Io.Writer, stats: Stats) !void {
+    if (stats.found == 0) return writer.writeAll("<td class=\"num\">not measured</td>");
+    const pct = stats.percent();
+    try writer.print(
+        "<td class=\"num {s}\" data-ratio=\"{d}/{d}\">{d:.1}% ({d}/{d})</td>",
+        .{ pctClass(pct), stats.hit, stats.found, pct, stats.hit, stats.found },
+    );
+}
+
+const sort_script =
+    \\<script>
+    \\(() => {
+    \\  const table = document.getElementById("file-coverage");
+    \\  const body = table.tBodies[0];
+    \\  const rows = Array.from(body.rows);
+    \\  const headers = Array.from(table.tHead.rows[0].cells).slice(1);
+    \\  headers.forEach((header) => {
+    \\    const button = header.querySelector("button");
+    \\    button.disabled = false;
+    \\    button.addEventListener("click", () => {
+    \\      const ascending = header.getAttribute("aria-sort") === "descending";
+    \\      const sorted = rows.map((row, index) => {
+    \\        const ratio = row.cells[header.cellIndex].dataset.ratio;
+    \\        return { row, index, counts: ratio ? ratio.split("/").map(BigInt) : null };
+    \\      });
+    \\      sorted.sort((a, b) => {
+    \\        if (!a.counts || !b.counts) {
+    \\          if (a.counts) return -1;
+    \\          if (b.counts) return 1;
+    \\          return a.index - b.index;
+    \\        }
+    \\        const left = a.counts[0] * b.counts[1];
+    \\        const right = b.counts[0] * a.counts[1];
+    \\        const order = left < right ? -1 : left > right ? 1 : 0;
+    \\        return (ascending ? order : -order) || a.index - b.index;
+    \\      });
+    \\      for (const entry of sorted) body.appendChild(entry.row);
+    \\      for (const column of headers) {
+    \\        column.removeAttribute("aria-sort");
+    \\        column.querySelector("span").textContent = "";
+    \\      }
+    \\      header.setAttribute("aria-sort", ascending ? "ascending" : "descending");
+    \\      button.querySelector("span").textContent = ascending ? " ↑" : " ↓";
+    \\    });
+    \\  });
+    \\})();
+    \\</script>
+    \\
+;
 
 // ---------------------------------------------------------------------------
 // Per-file source section
@@ -192,7 +271,7 @@ fn renderFile(
     try escape(writer, fc.path);
     try writer.print(
         "</h2>\n<div class=\"filepct {s}\">{d:.1}% <span>({d}/{d} lines)</span></div>\n",
-        .{ pctClass(st.pct), st.pct, st.hit, st.found },
+        .{ pctClass(st.percent()), st.percent(), st.hit, st.found },
     );
 
     if (source) |src| {
@@ -419,17 +498,21 @@ test "html-pages writes deterministic links and rejects an existing output root"
     defer alloc.free(report);
 
     var lines = [_]coverage.LineCoverage{.{ .line = 1, .hit_count = 1 }};
+    var functions = [_]coverage.FunctionCoverage{
+        .{ .name = "hit", .start_line = 1, .hit_count = 7 },
+        .{ .name = "miss", .start_line = 2, .hit_count = 0 },
+    };
     // Deliberately unsorted. The paths share a case-folded basename and
     // include an absolute path, parent traversal, and HTML metacharacters.
     var files = [_]coverage.FileCoverage{
         .{ .path = "other/demo.zig", .lines = &lines, .functions = &.{} },
-        .{ .path = source, .lines = &lines, .functions = &.{} },
+        .{ .path = source, .lines = &lines, .functions = &functions },
         .{ .path = "../<outside>.zig", .lines = &lines, .functions = &.{} },
     };
     const data: coverage.CoverageData = .{
         .allocator = alloc,
         .files = &files,
-        .summary = .{ .lines_found = 3, .lines_hit = 3, .functions_found = 0, .functions_hit = 0 },
+        .summary = .{ .lines_found = 3, .lines_hit = 3, .functions_found = 2, .functions_hit = 1 },
     };
     try writePages(alloc, io, report, &data);
     try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, io, report, &data));
@@ -440,6 +523,10 @@ test "html-pages writes deterministic links and rejects an existing output root"
     const index = try dir.readFile(io, "index.html", &buf);
     try std.testing.expect(std.mem.indexOf(u8, index, "href=\"style.css\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, index, "<section") == null);
+    try std.testing.expect(std.mem.indexOf(u8, index, sort_script) != null);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, index, "data-ratio=\"1/1\">100.0% (1/1)"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, index, "data-ratio=\"1/2\">50.0% (1/2)"));
+    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, index, ">not measured</td>"));
     const sorted = try sortedFiles(alloc, &data);
     defer alloc.free(sorted);
     for (sorted, [_][]const u8{ "file-0.html", "file-1.html", "file-2.html" }) |fc, name| {
@@ -451,6 +538,7 @@ test "html-pages writes deterministic links and rejects an existing output root"
         var page_buf: [4096]u8 = undefined;
         const page = try dir.readFile(io, name, &page_buf);
         try std.testing.expect(std.mem.indexOf(u8, page, "href=\"index.html\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, "<script>") == null);
         try std.testing.expect(std.mem.indexOf(u8, page, "class=\"hit\"") != null);
         try std.testing.expectEqual(std.mem.eql(u8, fc.path, source), std.mem.indexOf(u8, page, "sample") != null);
     }
