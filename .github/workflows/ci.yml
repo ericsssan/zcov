@@ -41,21 +41,8 @@ jobs:
       - name: Test
         run: zig build test
 
-      - name: Cover the zig init fuzz test
-        run: |
-          cov="$PWD/zig-out/bin/zig-cov"
-          fixture=$(mktemp -d)
-          trap 'rm -rf "$fixture"' EXIT
-          cd "$fixture"
-          zig init
-          "$cov" test --format=lcov --output=coverage.lcov -- -j4
-          # The generated fuzz callback must execute even with an empty corpus.
-          fuzz_line=$(awk '/while \(!smith\.eos\(\)\)/ { print NR; exit }' src/main.zig)
-          awk -F '[:,]' -v line="$fuzz_line" '
-            $1 == "SF" { main = $2 == "src/main.zig" }
-            main && $1 == "DA" && $2 == line && $3 > 0 { hit = 1 }
-            END { exit !hit }
-          ' coverage.lcov
+      - name: Check coverage formats on zig init
+        run: sh scripts/test-zig-init.sh "$PWD/zig-out/bin/zig-cov"
 
       # 32-bit targets: full cross-build; the runtime tests run under QEMU below.
       - name: Cross-build (32-bit)
