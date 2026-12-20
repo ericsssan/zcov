@@ -231,6 +231,9 @@ zig-cov test --format=lcov --output=coverage.lcov
 # Self-contained HTML report (source view with syntax highlighting)
 zig-cov test --format=html --output=coverage.html
 
+# Multi-page HTML report (open coverage/index.html)
+zig-cov test --format=html-pages --output=coverage
+
 # JSON for scripting (stdout by default, so it pipes)
 zig-cov test --format=json | jq '.summary.line_percent'
 
@@ -277,8 +280,8 @@ zig-cov report --format=lcov *.zcov
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--format=summary\|lcov\|html\|json\|cobertura\|github` | `summary` | Output format |
-| `--output=<path>` | stdout | Output file (all formats go to stdout except `html`, which defaults to `coverage.html`) |
+| `--format=summary\|lcov\|html\|html-pages\|json\|cobertura\|github` | `summary` | Output format |
+| `--output=<path>` | Varies by format | Output file (HTML defaults to `coverage.html`, others to stdout) or a new directory for `html-pages` (defaults to `coverage`) |
 | `--fail-under=<pct>` | `0` | Exit 1 if line coverage is below this percentage (every format) |
 | `--color=on\|off\|auto` | `auto` | Terminal colour in summary output |
 | `--project=<dir>` | `.` | Directory containing `build.zig` |
