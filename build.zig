@@ -119,6 +119,7 @@ pub fn build(b: *std.Build) void {
     // Builds the sample project under test/sample/ with coverage and verifies
     // that the full pipeline (sancov → .zcov → DWARF → report) is correct.
     const itest_options = b.addOptions();
+    itest_options.addOptionPathUntracked("cache_dir", .cache_root);
     itest_options.addOptionPath("rt_lib_path", rt_obj.getEmittedBin());
     itest_options.addOptionPathUntracked("sample_dir", b.path("test/sample"));
     itest_options.addOptionPathUntracked("failing_dir", b.path("test/failing"));

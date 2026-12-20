@@ -43,15 +43,16 @@ pub fn main(init: std.process.Init) !void {
 
     var step: u32 = 0;
 
-    // Create a fresh temp dir to collect .zcov output from the sample binary.
-    // Never an existing one: a stale dir left by a crashed run would hand its
-    // old .zcov files to this run.
+    // Keep fixtures and child scratch files in the local build cache so a
+    // killed run leaves them alongside the other disposable build artifacts.
+    const cache_dir = try std.Io.Dir.cwd().realPathFileAlloc(io, build_options.cache_dir, gpa);
+    defer gpa.free(cache_dir);
     var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    removeStaleDirs(io);
-    const zcov_dir = try makeFreshDir(io, &tmp_buf);
+    const zcov_dir = try makeFreshDir(io, cache_dir, &tmp_buf);
     defer std.Io.Dir.deleteTree(.cwd(), io, zcov_dir) catch {};
     // fail() exits without running the defer above; it removes this instead.
     fail_cleanup = .{ .io = io, .dir = zcov_dir };
+    try init.environ_map.put("TMPDIR", zcov_dir);
 
     try checkFunctionCoverage(gpa, io, init.environ_map, zcov_dir);
     std.debug.print("PASS function coverage across LCOV, JSON and HTML\n", .{});
@@ -577,7 +578,7 @@ fn runCli(
 
     std.debug.print("running: {s} test --format=lcov {s} {s}\n", .{ cli, project_arg, output_arg });
     const result = try std.process.run(gpa, io, .{
-        .argv = &.{ cli, "test", "--format=lcov", project_arg, output_arg },
+        .argv = &.{ cli, "test", "--format=lcov", project_arg, output_arg, "--", "-j4" },
         .environ_map = &env,
     });
     defer gpa.free(result.stdout);
@@ -629,7 +630,7 @@ fn interruptCli(
 
     std.debug.print("running and interrupting: {s} test {s}\n", .{ cli, project_arg });
     var child = try std.process.spawn(io, .{
-        .argv = &.{ cli, "test", project_arg },
+        .argv = &.{ cli, "test", project_arg, "--", "-j4" },
         .environ_map = &env,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -684,7 +685,7 @@ fn hangUpCli(
     std.posix.sigaction(.HUP, &ign, &prev);
     std.debug.print("running with SIGHUP ignored, then sending it: {s} test --format=lcov {s} {s}\n", .{ cli, project_arg, output_arg });
     var child = std.process.spawn(io, .{
-        .argv = &.{ cli, "test", "--format=lcov", project_arg, output_arg },
+        .argv = &.{ cli, "test", "--format=lcov", project_arg, output_arg, "--", "-j4" },
         .environ_map = &env,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -699,15 +700,15 @@ fn hangUpCli(
     return child.wait(io);
 }
 
-/// Create a new directory `/tmp/zig-cov-itest-<random>` in `buf` and return
-/// its path. Never reuses an existing directory.
-fn makeFreshDir(io: std.Io, buf: []u8) ![]const u8 {
+/// Create a private scratch directory under the absolute local cache path.
+/// Never reuses a directory left by another run.
+fn makeFreshDir(io: std.Io, cache_dir: []const u8, buf: []u8) ![]const u8 {
     var attempt: usize = 0;
     while (attempt < 16) : (attempt += 1) {
         var raw: [8]u8 = undefined;
         io.random(&raw);
         const name = std.fmt.bytesToHex(raw, .lower);
-        const path = try std.fmt.bufPrint(buf, "/tmp/zig-cov-itest-{s}", .{&name});
+        const path = try std.fmt.bufPrint(buf, "{s}/zig-cov-itest-{s}", .{ cache_dir, &name });
         std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |e| switch (e) {
             error.PathAlreadyExists => continue,
             else => return e,
@@ -715,22 +716,6 @@ fn makeFreshDir(io: std.Io, buf: []u8) ![]const u8 {
         return path;
     }
     return error.PathAlreadyExists;
-}
-
-/// Remove `/tmp/zig-cov-itest-*` directories more than a day old. A run
-/// killed outright (SIGKILL, a CI timeout) cannot remove its own; one that old
-/// is not a run still in progress.
-fn removeStaleDirs(io: std.Io) void {
-    var tmp = std.Io.Dir.cwd().openDir(io, "/tmp", .{ .iterate = true }) catch return;
-    defer tmp.close(io);
-    const now = std.Io.Clock.real.now(io);
-    var it = tmp.iterate();
-    while (it.next(io) catch return) |entry| {
-        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, "zig-cov-itest-")) continue;
-        const st = tmp.statFile(io, entry.name, .{}) catch continue;
-        if (st.mtime.durationTo(now).toSeconds() < std.time.s_per_day) continue;
-        tmp.deleteTree(io, entry.name) catch {};
-    }
 }
 
 /// Wait up to a minute until zig-cov has written its wrapper build script into
@@ -855,7 +840,7 @@ fn checkFunctionCoverage(
     const dir = try std.fs.path.join(gpa, &.{ temp_dir, "functions" });
     defer gpa.free(dir);
     try std.Io.Dir.cwd().createDir(io, dir, .default_dir);
-    try runWithCoverage(gpa, io, env, build_options.function_coverage_dir, dir, "functions", &.{"-j4"});
+    try runWithCoverage(gpa, io, env, build_options.function_coverage_dir, dir, "functions", &.{});
     const files = try collectZcovFiles(gpa, io, dir);
     defer {
         for (files) |f| gpa.free(f);
@@ -1076,7 +1061,7 @@ fn runWithCoverage(
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ build_options.zig_exe, "build", "test", "-Dcoverage=true", rt_arg });
+    try argv.appendSlice(gpa, &.{ build_options.zig_exe, "build", "test", "-j4", "-Dcoverage=true", rt_arg });
     try argv.appendSlice(gpa, extra);
     std.debug.print("running: {s} build test -Dcoverage=true {s}\n", .{ build_options.zig_exe, rt_arg });
 
