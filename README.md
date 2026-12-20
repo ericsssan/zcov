@@ -162,6 +162,12 @@ runner that runs `std.testing.fuzz` as an ordinary unit test. The callback
 runs once for each supplied corpus entry and once with an empty input, just
 as it does in a plain unit test run. This keeps the coverage counters without
 starting a fuzzing campaign. Use `zig build test --fuzz` to fuzz the project.
+
+If the installed default runner lacks the expected source markers, automatic
+coverage aborts with `zig-cov: unsupported default Zig test runner at <path>`,
+even for projects without fuzz tests. The CI check for coverage of the
+`zig init` template exercises Zig `0.18.0-dev.1708+99ab0934a`.
+
 Projects with a custom runner, a per-test Zig library override, or the
 optional setup below control their own test runner.
 
