@@ -70,11 +70,12 @@ pub fn write(
     }
 }
 
-// Each function record occupies one line. Escape '%' too, so a literal
-// escape sequence remains distinct from a line break in the original name.
+// LCOV function records use commas as field separators and occupy one line.
+// Escape '%' too, so literal escape sequences keep their own identities.
 fn writeFunctionName(writer: *std.Io.Writer, name: []const u8) !void {
     for (name) |ch| switch (ch) {
         '%' => try writer.writeAll("%25"),
+        ',' => try writer.writeAll("%2C"),
         '\r' => try writer.writeAll("%0D"),
         '\n' => try writer.writeAll("%0A"),
         else => try writer.writeByte(ch),
@@ -154,14 +155,14 @@ test "lcov function coverage output" {
     try std.testing.expect(std.mem.indexOf(u8, out, "FNH:1") != null);
 }
 
-test "lcov function names preserve record boundaries and measured totals" {
+test "lcov function names preserve identities, record boundaries and measured totals" {
     const alloc = std.testing.allocator;
     var buf = std.Io.Writer.Allocating.init(alloc);
     defer buf.deinit();
 
     const functions = [_]coverage.FunctionCoverage{
-        .{ .name = "parse\nend_of_record", .start_line = 1, .hit_count = 2 },
-        .{ .name = "parse%0Aend_of_record", .start_line = 2, .hit_count = 0 },
+        .{ .name = "7,parse\nend_of_record", .start_line = 1, .hit_count = 2 },
+        .{ .name = "7%2Cparse%0Aend_of_record", .start_line = 2, .hit_count = 0 },
         .{ .name = "check\r\nFNF:999", .start_line = 3, .hit_count = 1 },
         .{ .name = "inline\nSF:extra.zig", .start_line = 4, .hit_count = null },
     };
@@ -180,11 +181,11 @@ test "lcov function names preserve record boundaries and measured totals" {
     try std.testing.expectEqualStrings(
         \\TN:
         \\SF:a.zig
-        \\FN:1,parse%0Aend_of_record
-        \\FN:2,parse%250Aend_of_record
+        \\FN:1,7%2Cparse%0Aend_of_record
+        \\FN:2,7%252Cparse%250Aend_of_record
         \\FN:3,check%0D%0AFNF:999
-        \\FNDA:2,parse%0Aend_of_record
-        \\FNDA:0,parse%250Aend_of_record
+        \\FNDA:2,7%2Cparse%0Aend_of_record
+        \\FNDA:0,7%252Cparse%250Aend_of_record
         \\FNDA:1,check%0D%0AFNF:999
         \\FNF:3
         \\FNH:2
