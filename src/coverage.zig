@@ -20,12 +20,13 @@ pub const LineCoverage = struct {
 };
 
 pub const FunctionCoverage = struct {
-    /// Mangled function name as it appears in DWARF.
+    /// Linkage name when available, otherwise the name from DWARF.
     name: []const u8,
-    /// 1-based line number where the function starts.
+    /// 1-based source line of the body entry or the inline call site.
     start_line: u32,
-    /// Number of times the function was called (approximated from its first line).
-    hit_count: u32,
+    /// Largest observed entry count (8-bit counter, modulo 256).
+    /// Null when there was no identifiable concrete entry counter.
+    hit_count: ?u32,
 };
 
 pub const FileCoverage = struct {
@@ -36,6 +37,16 @@ pub const FileCoverage = struct {
     lines: []LineCoverage,
     /// Functions defined in this file.
     functions: []FunctionCoverage,
+
+    pub fn functionCounts(self: FileCoverage) struct { found: usize, hit: usize } {
+        var found: usize = 0;
+        var hit: usize = 0;
+        for (self.functions) |f| if (f.hit_count) |count| {
+            found += 1;
+            if (count > 0) hit += 1;
+        };
+        return .{ .found = found, .hit = hit };
+    }
 };
 
 pub const Summary = struct {
@@ -95,6 +106,8 @@ pub const Builder = struct {
     /// well as address so that several test binaries, or repeated runs of one,
     /// merge into a union instead of being counted twice.
     block_map: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u64, bool)),
+    /// file_path → function records. Keys are borrowed from file_map.
+    function_map: std.StringHashMapUnmanaged(std.ArrayList(FunctionCoverage)) = .empty,
     /// file_path → lines whose status could not be settled.
     unsettled_map: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, void)),
 
@@ -128,6 +141,13 @@ pub const Builder = struct {
             entry.value_ptr.deinit(self.allocator);
         }
         self.unsettled_map.deinit(self.allocator);
+
+        var fit = self.function_map.valueIterator();
+        while (fit.next()) |functions| {
+            for (functions.items) |f| self.allocator.free(f.name);
+            functions.deinit(self.allocator);
+        }
+        self.function_map.deinit(self.allocator);
     }
 
     /// Record that whether `line` in `file_path` ran could not be settled. It
@@ -174,25 +194,50 @@ pub const Builder = struct {
 
     /// Get (creating if needed, initialized to 0) the hit-count slot for a line.
     fn getOrPutLine(self: *Builder, file_path: []const u8, line: u32) !*u32 {
+        const lines = try self.getOrPutFile(file_path);
+        const count_gop = try lines.getOrPut(self.allocator, line);
+        if (!count_gop.found_existing) count_gop.value_ptr.* = 0;
+        return count_gop.value_ptr;
+    }
+
+    fn getOrPutFile(self: *Builder, file_path: []const u8) !*std.AutoHashMapUnmanaged(u32, u32) {
         const gop = try self.file_map.getOrPut(self.allocator, file_path);
         if (!gop.found_existing) {
             errdefer _ = self.file_map.remove(file_path);
             gop.key_ptr.* = try self.allocator.dupe(u8, file_path);
             gop.value_ptr.* = .empty;
         }
-        const count_gop = try gop.value_ptr.getOrPut(self.allocator, line);
-        if (!count_gop.found_existing) {
-            count_gop.value_ptr.* = 0;
+        return gop.value_ptr;
+    }
+
+    pub fn recordFunction(self: *Builder, path: []const u8, record: FunctionCoverage) !void {
+        _ = try self.getOrPutFile(path);
+        // Reuse the path owned by file_map, including files with no settled lines.
+        const key = self.file_map.getKey(path).?;
+        const gop = try self.function_map.getOrPut(self.allocator, key);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        const functions = gop.value_ptr;
+        for (functions.items) |*f| {
+            if (f.start_line != record.start_line or !std.mem.eql(u8, f.name, record.name)) continue;
+            if (record.hit_count) |count| f.hit_count = @max(f.hit_count orelse 0, count);
+            return;
         }
-        return count_gop.value_ptr;
+        const name = try self.allocator.dupe(u8, record.name);
+        errdefer self.allocator.free(name);
+        try functions.append(self.allocator, .{ .name = name, .start_line = record.start_line, .hit_count = record.hit_count });
     }
 
     /// Produce the final CoverageData. Caller owns the result (call deinit).
-    /// `all_lines`: optional map of file_path → sorted list of all coverable line numbers.
-    /// When provided, lines not in `file_map` are included with hit_count = 0.
     pub fn build(self: *Builder) !CoverageData {
         var files: std.ArrayList(FileCoverage) = .empty;
-        errdefer files.deinit(self.allocator);
+        errdefer {
+            for (files.items) |file| {
+                self.allocator.free(file.lines);
+                for (file.functions) |f| self.allocator.free(f.name);
+                self.allocator.free(file.functions);
+            }
+            files.deinit(self.allocator);
+        }
 
         var summary = Summary{
             .lines_found = 0,
@@ -245,11 +290,35 @@ pub const Builder = struct {
                 if (lc.hit_count > 0) summary.lines_hit += 1;
             }
 
-            try files.append(self.allocator, .{
+            const originals = if (self.function_map.get(path)) |list| list.items else &.{};
+            const functions = try self.allocator.alloc(FunctionCoverage, originals.len);
+            var copied: usize = 0;
+            errdefer {
+                for (functions[0..copied]) |f| self.allocator.free(f.name);
+                self.allocator.free(functions);
+            }
+            for (originals, functions) |src, *dst| {
+                dst.* = src;
+                dst.name = try self.allocator.dupe(u8, src.name);
+                copied += 1;
+            }
+            std.mem.sort(FunctionCoverage, functions, {}, struct {
+                fn lessThan(_: void, a: FunctionCoverage, b: FunctionCoverage) bool {
+                    if (a.start_line != b.start_line) return a.start_line < b.start_line;
+                    return std.mem.lessThan(u8, a.name, b.name);
+                }
+            }.lessThan);
+
+            try files.ensureUnusedCapacity(self.allocator, 1);
+            const file: FileCoverage = .{
                 .path = path,
                 .lines = try lines.toOwnedSlice(self.allocator),
-                .functions = &.{},
-            });
+                .functions = functions,
+            };
+            const function_counts = file.functionCounts();
+            summary.functions_found += @intCast(function_counts.found);
+            summary.functions_hit += @intCast(function_counts.hit);
+            files.appendAssumeCapacity(file);
         }
 
         return CoverageData{

@@ -37,16 +37,20 @@ pub fn write(
         try writer.writeAll("TN:\n"); // test name (empty = default)
         try writer.print("SF:{s}\n", .{paths.relativize(fc.path, opts.source_root)});
 
-        // Function coverage (DA lines, then FN/FNDA)
-        for (fc.functions) |fn_cov| {
-            try writer.print("FN:{d},{s}\n", .{ fn_cov.start_line, fn_cov.name });
+        // An FN without an FNDA can be interpreted as an uncovered function.
+        // LCOV only gets the measured subset.
+        const functions = fc.functionCounts();
+        if (functions.found > 0) {
+            for (fc.functions) |f| {
+                if (f.hit_count == null) continue;
+                try writer.print("FN:{d},{s}\n", .{ f.start_line, f.name });
+            }
+            for (fc.functions) |f| {
+                const count = f.hit_count orelse continue;
+                try writer.print("FNDA:{d},{s}\n", .{ count, f.name });
+            }
+            try writer.print("FNF:{d}\nFNH:{d}\n", .{ functions.found, functions.hit });
         }
-        for (fc.functions) |fn_cov| {
-            try writer.print("FNDA:{d},{s}\n", .{ fn_cov.hit_count, fn_cov.name });
-        }
-        try writer.print("FNF:{d}\n", .{fc.functions.len});
-        const fns_hit = countHitFunctions(fc.functions);
-        try writer.print("FNH:{d}\n", .{fns_hit});
 
         // Line coverage
         for (fc.lines) |lc| {
@@ -62,14 +66,6 @@ pub fn write(
 
         try writer.writeAll("end_of_record\n");
     }
-}
-
-fn countHitFunctions(functions: []const coverage.FunctionCoverage) usize {
-    var count: usize = 0;
-    for (functions) |f| if (f.hit_count > 0) {
-        count += 1;
-    };
-    return count;
 }
 
 test "lcov basic output" {

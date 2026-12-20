@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const branches = @import("../branches.zig");
 const cfg_binary = @import("../cfg/binary.zig");
 const flow = @import("../cfg/flow.zig");
+const FunctionCoverage = @import("../coverage.zig").FunctionCoverage;
 
 pub const ResolvedLocation = struct {
     /// Absolute or relative path to the source file.
@@ -17,6 +18,11 @@ pub const ResolvedLocation = struct {
     line: u32,
     /// 1-based column (0 = unknown).
     column: u32,
+};
+
+pub const ResolvedFunction = struct {
+    file: []const u8,
+    coverage: FunctionCoverage,
 };
 
 pub const ResolveError = std.debug.Info.LoadError || std.debug.Info.ResolveAddressesError || error{
@@ -55,8 +61,7 @@ pub fn resolveAddresses(
     return resolvePcs(allocator, io, &info, slide, pcs);
 }
 
-/// Result of `analyze`: resolved hits (parallel to the input PCs) plus every
-/// coverable line found in the binary's DWARF line tables.
+/// Line, block, and function records resolved from one coverage capture.
 pub const Analysis = struct {
     /// One entry per input PC, in input order.
     hits: []ResolvedLocation,
@@ -72,6 +77,7 @@ pub const Analysis = struct {
     /// whose error path ran). Reported as a count, so the figures do not hide
     /// how much they leave out.
     unsettled: []ResolvedLocation = &.{},
+    functions: []ResolvedFunction = &.{},
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *Analysis) void {
@@ -79,6 +85,7 @@ pub const Analysis = struct {
         freeLocations(self.allocator, self.coverable);
         freeLocations(self.allocator, self.blocks);
         freeLocations(self.allocator, self.unsettled);
+        freeFunctions(self.allocator, self.functions);
         self.* = undefined;
     }
 };
@@ -168,9 +175,7 @@ pub fn analyze(
     // would invalidate the `*Dwarf` pointers used below as object identity.
     // Touching every address first means no later step inserts, so the pointers
     // taken afterwards stay valid.
-    if (block_pcs.len > 0) {
-        for (block_pcs) |pc| _ = translate(&info, allocator, io, vaddrOf(pc, slide));
-    }
+    for (block_pcs) |pc| _ = translate(&info, allocator, io, vaddrOf(pc, slide));
     if (image) |im| for (flow_fns.items) |fi| {
         _ = translate(&info, allocator, io, im.functions[fi].addr);
     };
@@ -189,6 +194,27 @@ pub fn analyze(
         try resolvePcs(allocator, io, &info, slide, block_pcs);
     errdefer freeLocations(allocator, blocks);
 
+    // Record only probes at the linked function entry. A counter inside the
+    // body cannot establish the entry count, even if its line is also the
+    // first source line of the function.
+    var function_entries: std.AutoHashMapUnmanaged(AddrKey, FunctionEntry) = .empty;
+    defer function_entries.deinit(allocator);
+    if (image) |im| for (block_pcs, counts) |pc, count| {
+        const addr = vaddrOf(pc, slide);
+        const f = im.functions[cfg_binary.find(im.functions, addr) orelse continue];
+        if (f.addr != addr or f.name.len == 0) continue;
+        const key = translate(&info, allocator, io, addr) orelse continue;
+        const entry = try function_entries.getOrPut(allocator, key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .{ .name = f.name, .count = count };
+        } else {
+            // A single physical entry must have a single counter.
+            entry.value_ptr.count = null;
+        }
+    };
+    const functions = try enumerateFunctions(allocator, &info, &function_entries);
+    errdefer freeFunctions(allocator, functions);
+
     if (block_pcs.len == 0 or coverable.len != coverable_keys.items.len) {
         // No instrumentation found, an object format we cannot decode, or the
         // enumeration bailed part way: mark just the lines the PCs resolved to.
@@ -196,7 +222,7 @@ pub fn analyze(
         errdefer freeLocations(allocator, hits);
         hits = try dropPastEof(allocator, io, hits);
         coverable = try dropPastEof(allocator, io, coverable);
-        return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .allocator = allocator };
+        return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .functions = functions, .allocator = allocator };
     }
 
     // Map both the executed PCs and every block start into DWARF address space.
@@ -270,7 +296,7 @@ pub fn analyze(
     hits = try dropPastEof(allocator, io, hits);
     coverable = try dropPastEof(allocator, io, coverable);
     left_out = try dropPastEof(allocator, io, left_out);
-    return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .allocator = allocator };
+    return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .functions = functions, .allocator = allocator };
 }
 
 // ---------------------------------------------------------------------------
@@ -964,6 +990,89 @@ fn enumerateDwarf(
             const path = try sourcePath(allocator, cu, slc, entry.file) orelse continue;
             try out.append(allocator, .{ .file = path, .line = entry.line, .column = entry.column });
             try keys.append(allocator, .{ .obj = obj, .addr = addr });
+        }
+    }
+}
+
+const FunctionEntry = struct {
+    name: []const u8,
+    count: ?u32,
+};
+
+fn freeFunctions(allocator: std.mem.Allocator, functions: []ResolvedFunction) void {
+    for (functions) |f| {
+        allocator.free(f.file);
+        allocator.free(f.coverage.name);
+    }
+    allocator.free(functions);
+}
+
+fn enumerateFunctions(
+    allocator: std.mem.Allocator,
+    info: *std.debug.Info,
+    entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
+) error{OutOfMemory}![]ResolvedFunction {
+    var out: std.ArrayList(ResolvedFunction) = .empty;
+    errdefer {
+        for (out.items) |f| {
+            allocator.free(f.file);
+            allocator.free(f.coverage.name);
+        }
+        out.deinit(allocator);
+    }
+    switch (info.impl) {
+        .elf => |*ef| if (ef.dwarf) |*d| try enumerateDwarfFunctions(allocator, d, entries, &out),
+        .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
+            const of = &(maybe_of.* catch continue);
+            try enumerateDwarfFunctions(allocator, &of.dwarf, entries, &out);
+        },
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn enumerateDwarfFunctions(
+    allocator: std.mem.Allocator,
+    d: *const std.debug.Dwarf,
+    entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
+    out: *std.ArrayList(ResolvedFunction),
+) error{OutOfMemory}!void {
+    for (d.compile_units.items(.compile_unit)) |*cu| {
+        // The line enumeration has already populated these caches.
+        const slc = if (cu.src_loc_cache) |*cache| cache else continue;
+        if (cu.funcs_by_pc.len == 0) continue;
+        const top_level_start = @backingInt(cu.funcs_start);
+        for (cu.funcs_by_pc.items(.low_pc), cu.funcs_by_pc.items(.high_pc), cu.funcs_by_pc.items(.func), 0..) |low, high, fi, i| {
+            if (low >= high) continue;
+            const f = cu.funcs.items[@backingInt(fi)];
+            const debug_name = std.mem.span(f.name) orelse continue;
+            const concrete = i >= top_level_start;
+            const entry = if (concrete) entries.get(.{ .obj = @intFromPtr(d), .addr = low }) else null;
+            const row = if (concrete) row: {
+                // Require a row inside the body. A lookup backwards across
+                // the boundary could land in a different function.
+                var n = std.sort.lowerBound(u64, slc.line_table.keys(), low, std.debug.Dwarf.order_u64);
+                while (n < slc.line_table.count() and slc.line_table.keys()[n] < high) : (n += 1) {
+                    const row = slc.line_table.values()[n];
+                    if (!row.isInvalid() and row.line != 0) break :row row;
+                }
+                continue;
+            } else f.call_loc orelse continue;
+            // For inline instances use the DWARF call site. Zig can stamp the
+            // inline body's first line-table row with the caller's line number
+            // paired with the callee's file.
+            if (row.isInvalid() or row.line == 0) continue;
+            const file = try sourcePath(allocator, cu, slc, row.file) orelse continue;
+            errdefer allocator.free(file);
+            const name = try allocator.dupe(u8, if (entry) |e| e.name else debug_name);
+            errdefer allocator.free(name);
+            try out.append(allocator, .{
+                .file = file,
+                .coverage = .{
+                    .name = name,
+                    .start_line = row.line,
+                    .hit_count = if (entry) |e| e.count else null,
+                },
+            });
         }
     }
 }

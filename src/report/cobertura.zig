@@ -125,18 +125,19 @@ fn writeClass(writer: *std.Io.Writer, e: Entry) !void {
     try writer.print("\" line-rate=\"{d:.4}\" branch-rate=\"0.0\" complexity=\"0\">\n", .{rate(hit, found)});
 
     // Methods.
-    if (e.fc.functions.len == 0) {
+    if (e.fc.functionCounts().found == 0) {
         try writer.writeAll("          <methods/>\n");
     } else {
         try writer.writeAll("          <methods>\n");
         for (e.fc.functions) |fn_cov| {
+            const count = fn_cov.hit_count orelse continue;
             try writer.writeAll("            <method name=\"");
             try escape(writer, fn_cov.name);
             try writer.print(
                 "\" signature=\"\" line-rate=\"{d:.4}\" branch-rate=\"0.0\">\n" ++
                     "              <lines><line number=\"{d}\" hits=\"{d}\"/></lines>\n" ++
                     "            </method>\n",
-                .{ rate(if (fn_cov.hit_count > 0) 1 else 0, 1), fn_cov.start_line, fn_cov.hit_count },
+                .{ rate(if (count > 0) 1 else 0, 1), fn_cov.start_line, count },
             );
         }
         try writer.writeAll("          </methods>\n");
