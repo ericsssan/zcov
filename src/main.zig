@@ -531,7 +531,7 @@ fn writeReport(
         },
         .html_pages => {
             const out_path = opts.output orelse "coverage";
-            html_report.writePages(gpa, io, out_path, cov_data) catch |err| {
+            html_report.writePages(gpa, io, out_path, cov_data, project_abs) catch |err| {
                 if (err == error.PathAlreadyExists) {
                     std.debug.print("zig-cov: html-pages requires a new output directory: {s}\n", .{out_path});
                 }

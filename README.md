@@ -250,6 +250,13 @@ zig-cov test --fail-under=80
 zig-cov test -- --summary all
 ```
 
+The multi-page report mirrors the project tree under `files/`. For example,
+`src/math.zig` opens at `files/src/math.zig.html`. Absolute paths outside the
+project and relative paths from debug info have separate prefixes under
+`files/`. The report uses lowercase ASCII filenames, escaping bytes such as
+uppercase letters, spaces, and Unicode as `~hh` (two hexadecimal digits).
+The index displays the original paths.
+
 Sorting the multi-page HTML index requires JavaScript. The Lines and Functions
 columns sort measured coverage by the exact fraction of items covered. Ties
 preserve the original file path order, and rows with unmeasured coverage sort
