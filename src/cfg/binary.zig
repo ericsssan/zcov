@@ -19,6 +19,7 @@ pub const Function = struct {
     /// Virtual address of the first instruction, as linked.
     addr: u64,
     code: []const u8,
+    name: []const u8 = "",
     file_offset: usize = 0,
     /// Sorted, non-overlapping ranges in file coordinates.
     data: []const DataRange = &.{},
@@ -56,6 +57,12 @@ fn int(comptime T: type, file: []const u8, off: u64) ?T {
     return std.mem.readInt(T, file[@intCast(off)..][0..n], .little);
 }
 
+fn symbolName(strings: []const u8, offset: u32) []const u8 {
+    if (offset >= strings.len) return "";
+    const end = std.mem.indexOfScalarPos(u8, strings, offset, 0) orelse return "";
+    return strings[offset..end];
+}
+
 fn loadElf(gpa: std.mem.Allocator, file: []const u8) !?Image {
     if (file[4] != 2 or file[5] != 1) return null; // ELFCLASS64, little endian
     const arch: Arch = switch (int(u16, file, 0x12) orelse return null) {
@@ -90,6 +97,14 @@ fn loadElf(gpa: std.mem.Allocator, file: []const u8) !?Image {
     for (0..shnum) |s| {
         const h = shoff +| s *| shentsize;
         if ((int(u32, file, h +| 4) orelse return null) != 2) continue; // SHT_SYMTAB
+        const str_idx = int(u32, file, h +| 40) orelse continue;
+        const str_header = shoff +| @as(u64, str_idx) *| shentsize;
+        const str_off = int(u64, file, str_header +| 24) orelse 0;
+        const str_size = int(u64, file, str_header +| 32) orelse 0;
+        const strings = if (str_idx > 0 and str_idx < shnum and str_off <= file.len and str_size <= file.len - str_off)
+            file[@intCast(str_off)..][0..@intCast(str_size)]
+        else
+            "";
         const sym_off = int(u64, file, h +| 24) orelse return null;
         const sym_size = int(u64, file, h +| 32) orelse return null;
         // The table must lie inside the file: a huge sh_size would otherwise
@@ -112,7 +127,11 @@ fn loadElf(gpa: std.mem.Allocator, file: []const u8) !?Image {
             if (value < sec.addr or value - sec.addr > sec.size or sec.size - (value - sec.addr) < size) continue;
             const start = sec.off +| (value - sec.addr);
             if (start > file.len or file.len - start < size) continue;
-            try out.append(gpa, .{ .addr = value, .code = file[@intCast(start)..][0..@intCast(size)] });
+            try out.append(gpa, .{
+                .addr = value,
+                .code = file[@intCast(start)..][0..@intCast(size)],
+                .name = symbolName(strings, int(u32, file, p) orelse 0),
+            });
         }
         // An ELF file has at most one SHT_SYMTAB. Stopping here also keeps a
         // crafted file with thousands of headers naming one table linear.
@@ -135,6 +154,8 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     defer sections.deinit(gpa);
     var symoff: u64 = 0;
     var nsyms: u64 = 0;
+    var stroff: u64 = 0;
+    var strsize: u64 = 0;
     var dice_off: u64 = 0;
     var dice_size: u64 = 0;
 
@@ -161,6 +182,8 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
             0x2 => { // LC_SYMTAB
                 symoff = int(u32, file, lc +| 8) orelse return null;
                 nsyms = int(u32, file, lc +| 12) orelse return null;
+                stroff = int(u32, file, lc +| 16) orelse return null;
+                strsize = int(u32, file, lc +| 20) orelse return null;
             },
             0x29 => { // LC_DATA_IN_CODE
                 if (size < 16) return null;
@@ -198,7 +221,11 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     }
 
     // Symbol starts, per section. Only defined, non-debugging symbols.
-    const Start = struct { addr: u64, sect: u8 };
+    const strings = if (stroff <= file.len and strsize <= file.len - stroff)
+        file[@intCast(stroff)..][0..@intCast(strsize)]
+    else
+        "";
+    const Start = struct { addr: u64, sect: u8, name: []const u8 };
     var starts: std.ArrayList(Start) = .empty;
     defer starts.deinit(gpa);
     for (0..std.math.cast(usize, nsyms) orelse return null) |k| {
@@ -209,11 +236,18 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
         const n_sect = int(u8, file, p +| 5) orelse return null;
         if (n_sect == 0 or n_sect > sections.items.len) continue;
         if (!sections.items[n_sect - 1].exec) continue;
-        try starts.append(gpa, .{ .addr = int(u64, file, p +| 8) orelse return null, .sect = n_sect });
+        const name = symbolName(strings, int(u32, file, p) orelse 0);
+        try starts.append(gpa, .{
+            .addr = int(u64, file, p +| 8) orelse return null,
+            .sect = n_sect,
+            .name = if (std.mem.startsWith(u8, name, "_")) name[1..] else name,
+        });
     }
     std.mem.sort(Start, starts.items, {}, struct {
         fn lt(_: void, a: Start, b: Start) bool {
-            return a.addr < b.addr;
+            if (a.addr != b.addr) return a.addr < b.addr;
+            // Prefer the qualified Zig symbol when an exported alias shares it.
+            return a.name.len < b.name.len;
         }
     }.lt);
 
@@ -246,6 +280,7 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
         }
         try out.append(gpa, .{
             .addr = st.addr,
+            .name = st.name,
             .code = file[@intCast(off)..file_end],
             .file_offset = @intCast(off),
             .data = data.items[first..last],
@@ -267,6 +302,7 @@ fn finishImage(gpa: std.mem.Allocator, arch: Arch, out: *std.ArrayList(Function)
             const prev = &out.items[kept - 1];
             if (f.addr == prev.addr) {
                 if (f.code.len > prev.code.len) prev.code = f.code;
+                if (f.name.len > prev.name.len) prev.name = f.name;
                 continue;
             }
             if (prev.addr +| prev.code.len > f.addr) prev.code = prev.code[0..@intCast(f.addr - prev.addr)];

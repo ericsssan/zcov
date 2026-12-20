@@ -24,6 +24,9 @@ const build_options = @import("build_options");
 const zcov_format = @import("runtime/zcov_format.zig");
 const resolver = @import("dwarf/resolver.zig");
 const coverage_mod = @import("coverage.zig");
+const lcov = @import("report/lcov.zig");
+const json = @import("report/json.zig");
+const html = @import("report/html.zig");
 
 // Expected line numbers in test/sample/src/math.zig — must match the file exactly.
 const LINE_ADD: u32 = 2; // return a + b;
@@ -49,6 +52,9 @@ pub fn main(init: std.process.Init) !void {
     defer std.Io.Dir.deleteTree(.cwd(), io, zcov_dir) catch {};
     // fail() exits without running the defer above; it removes this instead.
     fail_cleanup = .{ .io = io, .dir = zcov_dir };
+
+    try checkFunctionCoverage(gpa, io, init.environ_map, zcov_dir);
+    std.debug.print("PASS function coverage across LCOV, JSON and HTML\n", .{});
 
     // Step 1: build and run the sample project with coverage instrumentation.
     try runWithCoverage(gpa, io, init.environ_map, build_options.sample_dir, zcov_dir, "1", &.{});
@@ -838,6 +844,88 @@ fn lineCount(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !u32 {
     var n: u32 = @intCast(std.mem.count(u8, src, "\n"));
     if (src.len > 0 and src[src.len - 1] != '\n') n += 1;
     return n;
+}
+
+fn checkFunctionCoverage(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *std.process.Environ.Map,
+    temp_dir: []const u8,
+) !void {
+    const dir = try std.fs.path.join(gpa, &.{ temp_dir, "functions" });
+    defer gpa.free(dir);
+    try std.Io.Dir.cwd().createDir(io, dir, .default_dir);
+    try runWithCoverage(gpa, io, env, build_options.function_coverage_dir, dir, "functions", &.{"-j4"});
+    const files = try collectZcovFiles(gpa, io, dir);
+    defer {
+        for (files) |f| gpa.free(f);
+        gpa.free(files);
+    }
+    check(files.len == 1, "function coverage fixture should produce one capture");
+    var capture = try zcov_format.read(gpa, io, files[0]);
+    defer capture.deinit();
+    var analysis = try resolver.analyze(gpa, io, capture.bin_path, capture.slide, capture.pcs, capture.counts);
+    defer analysis.deinit();
+
+    var pair = coverage_mod.Builder.init(gpa);
+    defer pair.deinit();
+    var advanced = coverage_mod.Builder.init(gpa);
+    defer advanced.deinit();
+    for (analysis.functions) |f| {
+        if (std.mem.endsWith(u8, f.file, "/src/pair.zig")) {
+            try pair.recordFunction(f.file, f.coverage);
+        } else if (std.mem.endsWith(u8, f.file, "/src/advanced.zig") or
+            std.mem.endsWith(u8, f.file, "/src/unmeasured.zig"))
+        {
+            try advanced.recordFunction(f.file, f.coverage);
+        }
+    }
+
+    var pair_data = try pair.build();
+    defer pair_data.deinit();
+    check(pair_data.summary.functions_found == 2 and pair_data.summary.functions_hit == 1, "expected one of two concrete functions covered");
+    var output = std.Io.Writer.Allocating.init(gpa);
+    defer output.deinit();
+    try lcov.write(gpa, &output.writer, &pair_data, .{});
+    check(contains(output.written(), "FNF:2\nFNH:1\n"), "LCOV reports one of two functions covered");
+    check(contains(output.written(), "FNDA:1,pair.called\n"), "LCOV reports the called function's entry count");
+    check(contains(output.written(), "FNDA:0,pair.uncalled\n"), "LCOV reports the uncalled function's zero count");
+    output.clearRetainingCapacity();
+    try json.write(gpa, &output.writer, &pair_data, .{});
+    check(contains(output.written(), "\"functions_found\": 2,") and
+        contains(output.written(), "\"functions_hit\": 1,"), "JSON reports one of two functions covered");
+    output.clearRetainingCapacity();
+    try html.write(gpa, io, &output.writer, &pair_data);
+    check(contains(output.written(), "1/2 functions"), "HTML reports one of two functions covered");
+    check(contains(output.written(), "<code>pair.uncalled</code>") and
+        contains(output.written(), "src/pair.zig:5</span>"), "HTML names the uncovered function and its source location");
+
+    var advanced_data = try advanced.build();
+    defer advanced_data.deinit();
+    check(advanced_data.summary.functions_found == 6 and advanced_data.summary.functions_hit == 3, "inline-only and unresolved functions must stay out of the measured totals");
+    var generics_hit: usize = 0;
+    var generics_missed: usize = 0;
+    for (advanced_data.files) |file| for (file.functions) |f| {
+        if (contains(f.name, "advanced.generic")) {
+            const hits = f.hit_count orelse fail("generic instantiation lacks an entry count");
+            if (hits > 0) generics_hit += 1 else generics_missed += 1;
+        }
+    };
+    check(generics_hit == 1 and generics_missed == 1, "generic instances need separate entry verdicts");
+
+    output.clearRetainingCapacity();
+    try lcov.write(gpa, &output.writer, &advanced_data, .{});
+    check(contains(output.written(), "FNDA:1,advanced.A.same\n") and
+        contains(output.written(), "FNDA:0,advanced.B.same\n"), "same-named functions need separate entry counts");
+    check(!contains(output.written(), "onlyInline") and !contains(output.written(), "withoutCounter"), "LCOV should omit inline and unresolved function records");
+    output.clearRetainingCapacity();
+    try json.write(gpa, &output.writer, &advanced_data, .{});
+    check(contains(output.written(), "\"name\": \"onlyInline\", \"line\": 24, \"hits\": null"), "JSON reports the inline call site as unmeasured");
+    check(contains(output.written(), "\"name\": \"withoutCounter\", \"line\": 1, \"hits\": null"), "JSON reports the function without an entry counter as unmeasured");
+}
+
+fn contains(haystack: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, haystack, needle) != null;
 }
 
 /// Build and run test/accuracy with coverage, report it the way `zig-cov`

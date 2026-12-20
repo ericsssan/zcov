@@ -346,20 +346,24 @@ miss; lines with no generated code are absent.
 
 ```json
 {
-  "version": 4,
+  "version": 5,
   "tool": "zig-cov",
   "summary": {
-    "lines_found": 819, "lines_hit": 301, "line_percent": 36.75,
-    "lines_unsettled": 12,
-    "functions_found": 0, "functions_hit": 0, "function_percent": null,
-    "blocks_found": 512, "blocks_hit": 190, "block_percent": 37.11
+    "lines_found": 3, "lines_hit": 2, "line_percent": 66.67,
+    "lines_unsettled": 0,
+    "functions_found": 2, "functions_hit": 1, "function_percent": 50.00,
+    "blocks_found": 3, "blocks_hit": 2, "block_percent": 66.67
   },
   "files": [
     {
       "path": "clap/parsers.zig",
-      "lines_found": 57, "lines_hit": 16, "line_percent": 28.07,
-      "lines": [ {"line": 12, "hits": 3}, {"line": 13, "hits": 0} ],
-      "functions": [ {"name": "parseInt", "line": 12, "hits": 3} ]
+      "lines_found": 3, "lines_hit": 2, "line_percent": 66.67,
+      "lines": [ {"line": 12, "hits": 3}, {"line": 13, "hits": 0}, {"line": 15, "hits": 3} ],
+      "functions": [
+        {"name": "parseInt", "line": 12, "hits": 3},
+        {"name": "parseFloat", "line": 13, "hits": 0},
+        {"name": "skipSpace", "line": 15, "hits": null}
+      ]
     }
   ]
 }
@@ -373,10 +377,23 @@ by plain prefix, so a file reached through a symlink or a `..` path that does no
 resolve under that prefix also stays absolute. (Version 4 made paths relative;
 version 3 printed them absolute.) The summary table uses the same relative
 paths, and shortens a long one in the middle so the file name stays visible.
-zig-cov does not measure function coverage yet: `function_percent` is `null`
-and the `functions` arrays are empty. `lines_unsettled` counts lines left out
-of `lines_found` because the counters could not settle whether they ran (see
-Limitations).
+Function entries with `"hits": null` are unmeasured (schema version 5).
+The function totals omit them, and `function_percent` is `null` when no
+function could be measured. `lines_unsettled` counts lines left out of
+`lines_found` because the counters could not settle whether they ran.
+
+## Function coverage
+
+In supported Debug test binaries, zig-cov matches a concrete DWARF function
+range and its linked symbol to an entry counter. Coverage uses the observed
+8-bit entry count, which wraps at 256. When reports combine runs of the same
+function, they keep the largest observed count. Linkage names distinguish
+functions with the same source name and separately emitted generic instances.
+
+Functions without an identifiable entry counter and inline instances are
+unmeasured. Inline instances are listed at their DWARF call sites. LCOV
+includes only measured function records. HTML lists uncovered and unmeasured
+functions with their source locations. `--fail-under` uses line coverage.
 
 ## Cobertura XML
 
@@ -542,7 +559,9 @@ zig build bench
   - A function zig-cov cannot decode (an architecture other than AArch64 or x86-64, or an instruction its decoder does not know) falls back to address order, where a line is hit if the last counter before it ran. That method has the old errors: lines after a successful `try` read as missed, and lines after code that left early can read as hit.
 
   On a hand-labelled fixture of 164 lines (Debug, identical on macOS and Linux, AArch64 and x86-64), zig-cov misreports one line, a loop body that ran exactly 256 times, and leaves out 16 it cannot settle, 13 of them in switch prongs. Address order alone misreported 34, 7 of them untested lines reported as covered. The integration test pins these cases (`test/accuracy`).
-- **No function coverage.** The Functions column reads "not measured".
+- **Function coverage is supported for Debug test builds.** Optimized function
+  coverage has not been validated. A function with neither emitted debug
+  information nor a recorded inline site is absent from function reports.
 - **C and C++ sources are not measured.** With `fuzz` on, C code fails to link (`undefined symbol: __sanitizer_cov_trace_const_cmp4`). Supplying those callbacks does not help: clang gives C code counters but no table of the addresses they belong to, and Zig's fuzzer runtime stops the test at start ("pc counters length and pcs length do not match"). zig-cov therefore moves the C sources of each module in a test to a module of their own, with the same C settings and `fuzz = false`, which the original module imports. The test builds and runs, and all of its Zig code is measured; only the C code is not. With the optional setup you do this yourself: put C sources in a module of their own with `fuzz = false` and import it. Setting `fuzz = false` on a module that also has Zig code is not enough: the modules it imports inherit it and drop out of the report.
 - **No Windows support yet.** Three concrete gaps need fixing before Windows works:
   1. `std.debug.Info.load` only handles `.elf` and `.macho` — `.coff` (Windows PE) hits an `UnsupportedDebugInfo` error at runtime (`src/dwarf/resolver.zig`)

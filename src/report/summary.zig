@@ -72,17 +72,13 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
         };
         const lpct: f64 = if (lf == 0) 100.0 else @as(f64, @floatFromInt(lh)) / @as(f64, @floatFromInt(lf)) * 100.0;
 
-        const ff = fc.functions.len;
-        var fh: usize = 0;
-        for (fc.functions) |fn_cov| if (fn_cov.hit_count > 0) {
-            fh += 1;
-        };
+        const functions = fc.functionCounts();
         // Trim long paths to fit column
         var trim_buf: [COL_FILE]u8 = undefined;
         const display_path = trimPath(&trim_buf, paths.relativize(fc.path, opts.source_root), COL_FILE - 2);
         try writePadded(writer, display_path, COL_FILE);
         try writePercent(writer, lpct, lh, lf, COL_LINES, opts.color);
-        try writeFunctions(writer, fh, ff, opts.color);
+        try writeFunctions(writer, functions.hit, functions.found, opts.color);
         try writer.writeByte('\n');
     }
 

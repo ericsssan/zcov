@@ -4,7 +4,7 @@
 //!
 //! ```json
 //! {
-//!   "version": 4,
+//!   "version": 5,
 //!   "tool": "zig-cov",
 //!   "summary": { "lines_found": 4, "lines_hit": 3, "line_percent": 75.00, ... },
 //!   "files": [
@@ -29,7 +29,8 @@ const paths = @import("paths.zig");
 /// Schema version. Bump on any incompatible change to the document shape.
 /// 3: `function_percent` is null when no function data was collected.
 /// 4: `path` is relative to the project root (absolute only outside it).
-pub const schema_version = 4;
+/// 5: function entries have nullable `hits` for unmeasured functions.
+pub const schema_version = 5;
 
 pub const Options = struct {
     /// Project root stripped from file paths, as in the LCOV and Cobertura
@@ -61,8 +62,7 @@ pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const covera
     try writer.print("    \"lines_unsettled\": {d},\n", .{data.summary.lines_unsettled});
     try writer.print("    \"functions_found\": {d},\n", .{data.summary.functions_found});
     try writer.print("    \"functions_hit\": {d},\n", .{data.summary.functions_hit});
-    // zig-cov does not collect function data yet. With none found, null says
-    // "not measured"; 100.00 would say "every function covered".
+    // Null denotes the absence of measured functions.
     if (data.summary.functions_found == 0) {
         try writer.writeAll("    \"function_percent\": null,\n");
     } else {
@@ -100,7 +100,12 @@ pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const covera
             if (j > 0) try writer.writeByte(',');
             try writer.writeAll("\n        {\"name\": ");
             try writeString(writer, fn_cov.name);
-            try writer.print(", \"line\": {d}, \"hits\": {d}}}", .{ fn_cov.start_line, fn_cov.hit_count });
+            try writer.print(", \"line\": {d}, \"hits\": ", .{fn_cov.start_line});
+            if (fn_cov.hit_count) |count| {
+                try writer.print("{d}}}", .{count});
+            } else {
+                try writer.writeAll("null}");
+            }
         }
         try writer.writeAll(if (fc.functions.len == 0) "]\n" else "\n      ]\n");
 

@@ -252,9 +252,14 @@ fn writeOverview(
     const total_pct = data.summary.linePercent();
     try writer.writeAll("<header>\n<h1>Coverage Report</h1>\n");
     try writer.print(
-        "<div class=\"overall {s}\">{d:.1}% <span>({d}/{d} lines)</span></div>\n</header>\n",
+        "<div class=\"overall {s}\">{d:.1}% <span>({d}/{d} lines)</span></div>\n",
         .{ pctClass(total_pct), total_pct, data.summary.lines_hit, data.summary.lines_found },
     );
+
+    if (data.summary.functions_found > 0) {
+        try writer.print("<p>{d}/{d} functions</p>\n", .{ data.summary.functions_hit, data.summary.functions_found });
+    }
+    try writer.writeAll("</header>\n");
 
     switch (layout) {
         .single => try writer.writeAll("<table class=\"files\">\n<thead><tr><th>File</th><th>Coverage</th><th class=\"num\">Lines</th></tr></thead>\n<tbody>\n"),
@@ -282,14 +287,11 @@ fn writeOverview(
                 .{ pctClass(lines.percent()), lines.percent(), lines.percent(), lines.hit, lines.found },
             ),
             .pages => {
-                var functions: Stats = .{ .hit = 0, .found = fc.functions.len };
-                for (fc.functions) |function| {
-                    if (function.hit_count > 0) functions.hit += 1;
-                }
+                const functions = fc.functionCounts();
                 try writeCoverageCell(writer, lines);
                 // The coverage model has no per-file branch counts.
                 try writeCoverageCell(writer, .{ .hit = 0, .found = 0 });
-                try writeCoverageCell(writer, functions);
+                try writeCoverageCell(writer, .{ .hit = functions.hit, .found = functions.found });
             },
         }
         try writer.writeAll("</tr>\n");
@@ -365,6 +367,25 @@ fn renderFile(
         "</h2>\n<div class=\"filepct {s}\">{d:.1}% <span>({d}/{d} lines)</span></div>\n",
         .{ pctClass(st.percent()), st.percent(), st.hit, st.found },
     );
+
+    if (fc.functions.len > 0) {
+        const functions = fc.functionCounts();
+        if (functions.found > 0) try writer.print("<p>{d}/{d} functions covered</p>\n", .{ functions.hit, functions.found });
+        for ([_]bool{ true, false }) |measured| {
+            const count = if (measured) functions.found - functions.hit else fc.functions.len - functions.found;
+            if (count == 0) continue;
+            try writer.print("<h3>{s}</h3>\n<ul>\n", .{if (measured) "Uncovered functions" else "Unmeasured functions"});
+            for (fc.functions) |f| {
+                if ((f.hit_count != null) != measured or (f.hit_count orelse 0) > 0) continue;
+                try writer.writeAll("<li><code>");
+                try escape(writer, f.name);
+                try writer.writeAll("</code> <span>");
+                try escape(writer, fc.path);
+                try writer.print(":{d}</span></li>\n", .{f.start_line});
+            }
+            try writer.writeAll("</ul>\n");
+        }
+    }
 
     if (source) |src| {
         // Map of coverable line -> hit count. Presence = coverable.

@@ -37,16 +37,22 @@ pub fn write(
         try writer.writeAll("TN:\n"); // test name (empty = default)
         try writer.print("SF:{s}\n", .{paths.relativize(fc.path, opts.source_root)});
 
-        // Function coverage (DA lines, then FN/FNDA)
-        for (fc.functions) |fn_cov| {
-            try writer.print("FN:{d},{s}\n", .{ fn_cov.start_line, fn_cov.name });
+        // An FN without an FNDA can be interpreted as an uncovered function.
+        // LCOV only gets the measured subset.
+        const functions = fc.functionCounts();
+        if (functions.found > 0) {
+            for (fc.functions) |f| {
+                if (f.hit_count == null) continue;
+                try writer.print("FN:{d},", .{f.start_line});
+                try writeFunctionName(writer, f.name);
+            }
+            for (fc.functions) |f| {
+                const count = f.hit_count orelse continue;
+                try writer.print("FNDA:{d},", .{count});
+                try writeFunctionName(writer, f.name);
+            }
+            try writer.print("FNF:{d}\nFNH:{d}\n", .{ functions.found, functions.hit });
         }
-        for (fc.functions) |fn_cov| {
-            try writer.print("FNDA:{d},{s}\n", .{ fn_cov.hit_count, fn_cov.name });
-        }
-        try writer.print("FNF:{d}\n", .{fc.functions.len});
-        const fns_hit = countHitFunctions(fc.functions);
-        try writer.print("FNH:{d}\n", .{fns_hit});
 
         // Line coverage
         for (fc.lines) |lc| {
@@ -64,12 +70,17 @@ pub fn write(
     }
 }
 
-fn countHitFunctions(functions: []const coverage.FunctionCoverage) usize {
-    var count: usize = 0;
-    for (functions) |f| if (f.hit_count > 0) {
-        count += 1;
+// LCOV function records use commas as field separators and occupy one line.
+// Escape '%' too, so literal escape sequences keep their own identities.
+fn writeFunctionName(writer: *std.Io.Writer, name: []const u8) !void {
+    for (name) |ch| switch (ch) {
+        '%' => try writer.writeAll("%25"),
+        ',' => try writer.writeAll("%2C"),
+        '\r' => try writer.writeAll("%0D"),
+        '\n' => try writer.writeAll("%0A"),
+        else => try writer.writeByte(ch),
     };
-    return count;
+    try writer.writeByte('\n');
 }
 
 test "lcov basic output" {
@@ -142,6 +153,54 @@ test "lcov function coverage output" {
     try std.testing.expect(std.mem.indexOf(u8, out, "FNDA:0,unusedFunc") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "FNF:2") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "FNH:1") != null);
+}
+
+test "lcov function names preserve identities, record boundaries and measured totals" {
+    const alloc = std.testing.allocator;
+    var buf = std.Io.Writer.Allocating.init(alloc);
+    defer buf.deinit();
+
+    const functions = [_]coverage.FunctionCoverage{
+        .{ .name = "7,parse\nend_of_record", .start_line = 1, .hit_count = 2 },
+        .{ .name = "7%2Cparse%0Aend_of_record", .start_line = 2, .hit_count = 0 },
+        .{ .name = "check\r\nFNF:999", .start_line = 3, .hit_count = 1 },
+        .{ .name = "inline\nSF:extra.zig", .start_line = 4, .hit_count = null },
+    };
+    const lines = [_]coverage.LineCoverage{.{ .line = 1, .hit_count = 2 }};
+    const files = [_]coverage.FileCoverage{
+        .{ .path = "a.zig", .lines = @constCast(&lines), .functions = @constCast(&functions) },
+        .{ .path = "b.zig", .lines = @constCast(&lines), .functions = &.{} },
+    };
+    const data: coverage.CoverageData = .{
+        .allocator = alloc,
+        .files = @constCast(&files),
+        .summary = .{ .lines_found = 2, .lines_hit = 2, .functions_found = 3, .functions_hit = 2 },
+    };
+
+    try write(alloc, &buf.writer, &data, .{});
+    try std.testing.expectEqualStrings(
+        \\TN:
+        \\SF:a.zig
+        \\FN:1,7%2Cparse%0Aend_of_record
+        \\FN:2,7%252Cparse%250Aend_of_record
+        \\FN:3,check%0D%0AFNF:999
+        \\FNDA:2,7%2Cparse%0Aend_of_record
+        \\FNDA:0,7%252Cparse%250Aend_of_record
+        \\FNDA:1,check%0D%0AFNF:999
+        \\FNF:3
+        \\FNH:2
+        \\DA:1,2
+        \\LF:1
+        \\LH:1
+        \\end_of_record
+        \\TN:
+        \\SF:b.zig
+        \\DA:1,2
+        \\LF:1
+        \\LH:1
+        \\end_of_record
+        \\
+    , buf.written());
 }
 
 test "lcov multiple files each get their own end_of_record" {

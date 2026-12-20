@@ -590,6 +590,11 @@ fn processZcovFile(
         }
     }
 
+    for (analysis.functions) |function| {
+        if (!filter.accept(function.file)) continue;
+        try builder.recordFunction(function.file, function.coverage);
+    }
+
     for (analysis.coverable) |loc| {
         if (loc.line == 0) continue;
         if (!filter.accept(loc.file)) continue;
