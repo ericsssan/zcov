@@ -250,6 +250,15 @@ zig-cov test --fail-under=80
 zig-cov test -- --summary all
 ```
 
+When a recorded source path matches the project directory lexically at a path
+component boundary, the multi-page report strips the project prefix. For
+example, with project directory `/project`, `/project/src/math.zig` opens at
+`files/src/math.zig.html`. Other absolute spellings go under `files/~a/`,
+and relative spellings go under `files/~r/`. The report escapes `.` and
+`..` components as literal path data. It uses lowercase ASCII filenames,
+escaping bytes such as uppercase letters, spaces, and Unicode as `~hh`
+(two hexadecimal digits). The index displays the original paths.
+
 Sorting the multi-page HTML index requires JavaScript. The Lines and Functions
 columns sort measured coverage by the exact fraction of items covered. Ties
 preserve the original file path order, and rows with unmeasured coverage sort

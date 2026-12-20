@@ -27,25 +27,30 @@ pub fn write(
     const sorted = try sortedFiles(gpa, data);
     defer gpa.free(sorted);
 
-    try writeHead(writer, .single);
-    try writeOverview(writer, data, sorted, .single);
+    try writeHead(writer, null);
+    try writeOverview(writer, data, sorted, null);
     for (sorted, 0..) |fc, idx| try writeSource(gpa, io, writer, fc, idx);
     try writeFoot(writer);
 }
 
 const Layout = enum { single, pages };
 
-/// Create a fresh report directory. Every output is a fixed ASCII basename
-/// opened exclusively relative to its directory handle. Source paths only
-/// supply display text and the location to read for annotation.
+/// Create a fresh report directory with portable, source-tree-style page URLs.
 pub fn writePages(
     gpa: std.mem.Allocator,
     io: std.Io,
     out_path: []const u8,
     data: *const coverage.CoverageData,
+    source_root: ?[]const u8,
 ) !void {
     const sorted = try sortedFiles(gpa, data);
     defer gpa.free(sorted);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const page_paths = try arena.allocator().alloc([]const u8, sorted.len);
+    for (sorted, page_paths) |fc, *path| {
+        path.* = try pagePath(arena.allocator(), fc.path, source_root);
+    }
 
     const cwd = std.Io.Dir.cwd();
     try cwd.createDir(io, out_path, .default_dir);
@@ -58,15 +63,17 @@ pub fn writePages(
         .flags = .{ .exclusive = true },
     });
 
-    for (sorted, 0..) |fc, idx| {
-        var name_buf: [32]u8 = undefined;
-        const file = try out.createFile(io, pageName(&name_buf, idx), .{ .exclusive = true });
+    for (sorted, page_paths, 0..) |fc, path, idx| {
+        const depth = std.mem.count(u8, path, "/");
+        const file = try createPage(out, io, path);
         defer file.close(io);
         var buf: [4096]u8 = undefined;
         var fw = file.writer(io, &buf);
         const writer = &fw.interface;
-        try writeHead(writer, .pages);
-        try writer.writeAll("<header><a href=\"index.html\">Coverage Report</a></header>\n");
+        try writeHead(writer, depth);
+        try writer.writeAll("<header><a href=\"");
+        try writeRootLink(writer, depth, "index.html");
+        try writer.writeAll("\">Coverage Report</a></header>\n");
         try writeSource(gpa, io, writer, fc, idx);
         try writeFoot(writer);
         try writer.flush();
@@ -77,15 +84,102 @@ pub fn writePages(
     defer index.close(io);
     var buf: [4096]u8 = undefined;
     var fw = index.writer(io, &buf);
-    try writeHead(&fw.interface, .pages);
-    try writeOverview(&fw.interface, data, sorted, .pages);
+    try writeHead(&fw.interface, 0);
+    try writeOverview(&fw.interface, data, sorted, page_paths);
     try fw.interface.writeAll(sort_script);
     try writeFoot(&fw.interface);
     try fw.interface.flush();
 }
 
-fn pageName(buf: *[32]u8, idx: usize) []const u8 {
-    return std.fmt.bufPrint(buf, "file-{d}.html", .{idx}) catch unreachable;
+fn pagePath(gpa: std.mem.Allocator, path: []const u8, source_root: ?[]const u8) ![]u8 {
+    var result = std.Io.Writer.Allocating.init(gpa);
+    defer result.deinit();
+    try result.writer.writeAll("files/");
+
+    // Keep distinct spellings in distinct namespaces. Strip only the exact
+    // project prefix and preserve all remaining components, even empty ones.
+    const root = source_root orelse "";
+    const in_project = root.len != 0 and path.len > root.len and
+        std.mem.startsWith(u8, path, root) and (root[root.len - 1] == '/' or path[root.len] == '/');
+    const relative = if (in_project) path[root.len + @as(usize, @intFromBool(root[root.len - 1] != '/')) ..] else blk: {
+        const absolute = std.mem.startsWith(u8, path, "/");
+        try result.writer.writeAll(if (absolute) "~a/" else "~r/");
+        break :blk if (absolute) path[1..] else path;
+    };
+
+    var components = std.mem.splitScalar(u8, relative, '/');
+    while (components.next()) |component| {
+        const leaf = components.peek() == null;
+        try writePageComponent(&result.writer, component, leaf);
+        try result.writer.writeAll(if (leaf) ".html" else "/");
+    }
+    return result.toOwnedSlice();
+}
+
+fn writePageComponent(writer: *std.Io.Writer, component: []const u8, leaf: bool) !void {
+    if (component.len == 0) return writer.writeAll("~empty");
+
+    // At most 240 bytes after escaping. The markers cannot occur in ordinary
+    // components and keep a split name distinct from actual directories.
+    const chunk_size = 80;
+    var rest = component;
+    while (rest.len > chunk_size) {
+        try writer.writeAll("~p");
+        try writePageChunk(writer, rest[0..chunk_size], false);
+        try writer.writeByte('/');
+        rest = rest[chunk_size..];
+    }
+    if (rest.len != component.len) try writer.writeAll("~s");
+    try writePageChunk(writer, rest, leaf);
+}
+
+fn writePageChunk(writer: *std.Io.Writer, chunk: []const u8, leaf: bool) !void {
+    const stem = chunk[0 .. std.mem.indexOfScalar(u8, chunk, '.') orelse chunk.len];
+    const device = std.mem.eql(u8, stem, "con") or std.mem.eql(u8, stem, "prn") or
+        std.mem.eql(u8, stem, "aux") or std.mem.eql(u8, stem, "nul") or
+        (stem.len == 4 and stem[3] >= '0' and stem[3] <= '9' and
+            (std.mem.startsWith(u8, stem, "com") or std.mem.startsWith(u8, stem, "lpt")));
+    // File names always end in .html. Reserve that suffix for files.
+    const html_dot = if (!leaf and std.mem.endsWith(u8, chunk, ".html")) chunk.len - 5 else chunk.len;
+    const hex = "0123456789abcdef";
+    for (chunk, 0..) |byte, i| {
+        const safe = switch (byte) {
+            'a'...'z', '0'...'9', '-', '_' => !(i == 0 and device),
+            '.' => i != 0 and i + 1 != chunk.len and i != html_dot,
+            else => false,
+        };
+        // Using only lowercase ASCII and no URL delimiters makes the disk path
+        // and href identical, even on case-folding or normalizing filesystems.
+        if (safe) {
+            try writer.writeByte(byte);
+        } else {
+            try writer.writeAll(&.{ '~', hex[byte >> 4], hex[byte & 15] });
+        }
+    }
+}
+
+fn createPage(root: std.Io.Dir, io: std.Io, path: []const u8) !std.Io.File {
+    var parent = root;
+    defer if (parent.handle != root.handle) parent.close(io);
+
+    // Open one component at a time so no intermediate symlink is followed.
+    var components = std.mem.splitScalar(u8, path, '/');
+    while (components.next()) |component| {
+        if (components.peek() == null) return parent.createFile(io, component, .{ .exclusive = true });
+        parent.createDir(io, component, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        const child = try parent.openDir(io, component, .{ .follow_symlinks = false });
+        if (parent.handle != root.handle) parent.close(io);
+        parent = child;
+    }
+    unreachable;
+}
+
+fn writeRootLink(writer: *std.Io.Writer, depth: usize, name: []const u8) !void {
+    for (0..depth) |_| try writer.writeAll("../");
+    try writer.writeAll(name);
 }
 
 fn sortedFiles(gpa: std.mem.Allocator, data: *const coverage.CoverageData) ![]*const coverage.FileCoverage {
@@ -152,8 +246,9 @@ fn writeOverview(
     writer: *std.Io.Writer,
     data: *const coverage.CoverageData,
     sorted: []const *const coverage.FileCoverage,
-    layout: Layout,
+    page_paths: ?[]const []const u8,
 ) !void {
+    const layout: Layout = if (page_paths == null) .single else .pages;
     const total_pct = data.summary.linePercent();
     try writer.writeAll("<header>\n<h1>Coverage Report</h1>\n");
     try writer.print(
@@ -175,10 +270,7 @@ fn writeOverview(
         try writer.writeAll("<tr><td class=\"path\"><a href=\"");
         switch (layout) {
             .single => try writer.print("#f{d}", .{idx}),
-            .pages => {
-                var name_buf: [32]u8 = undefined;
-                try writer.writeAll(pageName(&name_buf, idx));
-            },
+            .pages => try writer.writeAll(page_paths.?[idx]),
         }
         try writer.writeAll("\">");
         try escape(writer, fc.path);
@@ -407,7 +499,7 @@ fn escape(w: *std.Io.Writer, text: []const u8) !void {
 // Static shell (head + styles, footer)
 // ---------------------------------------------------------------------------
 
-fn writeHead(writer: *std.Io.Writer, layout: Layout) !void {
+fn writeHead(writer: *std.Io.Writer, depth: ?usize) !void {
     try writer.writeAll(
         \\<!DOCTYPE html>
         \\<html lang="en">
@@ -417,13 +509,14 @@ fn writeHead(writer: *std.Io.Writer, layout: Layout) !void {
         \\<title>zig-cov coverage</title>
         \\
     );
-    switch (layout) {
-        .single => {
-            try writer.writeAll("<style>\n");
-            try writer.writeAll(styles);
-            try writer.writeAll("</style>\n");
-        },
-        .pages => try writer.writeAll("<link rel=\"stylesheet\" href=\"style.css\">\n"),
+    if (depth) |levels| {
+        try writer.writeAll("<link rel=\"stylesheet\" href=\"");
+        try writeRootLink(writer, levels, "style.css");
+        try writer.writeAll("\">\n");
+    } else {
+        try writer.writeAll("<style>\n");
+        try writer.writeAll(styles);
+        try writer.writeAll("</style>\n");
     }
     try writer.writeAll(
         \\</head>
@@ -502,8 +595,7 @@ test "html-pages writes deterministic links and rejects an existing output root"
         .{ .name = "hit", .start_line = 1, .hit_count = 7 },
         .{ .name = "miss", .start_line = 2, .hit_count = 0 },
     };
-    // Deliberately unsorted. The paths share a case-folded basename and
-    // include an absolute path, parent traversal, and HTML metacharacters.
+    // Deliberately unsorted, with source pages at different depths.
     var files = [_]coverage.FileCoverage{
         .{ .path = "other/demo.zig", .lines = &lines, .functions = &.{} },
         .{ .path = source, .lines = &lines, .functions = &functions },
@@ -514,8 +606,8 @@ test "html-pages writes deterministic links and rejects an existing output root"
         .files = &files,
         .summary = .{ .lines_found = 3, .lines_hit = 3, .functions_found = 2, .functions_hit = 1 },
     };
-    try writePages(alloc, io, report, &data);
-    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, io, report, &data));
+    try writePages(alloc, io, report, &data, src_path);
+    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, io, report, &data, src_path));
 
     const dir = try tmp.dir.openDir(io, "report", .{});
     defer dir.close(io);
@@ -529,15 +621,27 @@ test "html-pages writes deterministic links and rejects an existing output root"
     try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, index, ">not measured</td>"));
     const sorted = try sortedFiles(alloc, &data);
     defer alloc.free(sorted);
-    for (sorted, [_][]const u8{ "file-0.html", "file-1.html", "file-2.html" }) |fc, name| {
+    const names = [_][]const u8{
+        "files/~r/~2e~2e/~3coutside~3e.zig.html",
+        "files/~44emo.zig.html",
+        "files/~r/other/demo.zig.html",
+    };
+    var index_tail = index;
+    for (sorted, names) |fc, name| {
         var expected = std.Io.Writer.Allocating.init(alloc);
         defer expected.deinit();
         try expected.writer.print("href=\"{s}\">", .{name});
         try escape(&expected.writer, fc.path);
-        try std.testing.expect(std.mem.indexOf(u8, index, expected.written()) != null);
+        const offset = std.mem.indexOf(u8, index_tail, expected.written()) orelse return error.TestExpectedEqual;
+        index_tail = index_tail[offset + expected.written().len ..];
         var page_buf: [4096]u8 = undefined;
         const page = try dir.readFile(io, name, &page_buf);
-        try std.testing.expect(std.mem.indexOf(u8, page, "href=\"index.html\"") != null);
+        const prefix = if (std.mem.eql(u8, fc.path, source)) "../" else "../../../";
+        for ([_][]const u8{ "style.css", "index.html" }) |target| {
+            var link_buf: [64]u8 = undefined;
+            const link = try std.fmt.bufPrint(&link_buf, "href=\"{s}{s}\"", .{ prefix, target });
+            try std.testing.expect(std.mem.indexOf(u8, page, link) != null);
+        }
         try std.testing.expect(std.mem.indexOf(u8, page, "<script>") == null);
         try std.testing.expect(std.mem.indexOf(u8, page, "class=\"hit\"") != null);
         try std.testing.expectEqual(std.mem.eql(u8, fc.path, source), std.mem.indexOf(u8, page, "sample") != null);
@@ -562,9 +666,58 @@ test "html-pages refuses an output symlink" {
         .files = &.{},
         .summary = .{ .lines_found = 0, .lines_hit = 0, .functions_found = 0, .functions_hit = 0 },
     };
-    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, io, report, &data));
+    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, io, report, &data, null));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/index.html", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/style.css", .{}));
+}
+
+test "html-pages uses distinct portable source tree paths" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const long_chunk: [80]u8 = @splat('x');
+    const cases = [_]struct { source: []const u8, page: []const u8 }{
+        .{ .source = "/proj/src/foo.zig", .page = "files/src/foo.zig.html" },
+        .{ .source = "/proj/src/Foo.zig", .page = "files/src/~46oo.zig.html" },
+        .{ .source = "/proj/src/~46oo.zig", .page = "files/src/~7e46oo.zig.html" },
+        .{ .source = "/proj/src/foo.zig.html/x", .page = "files/src/foo.zig~2ehtml/x.html" },
+        .{ .source = "/proj/src/foo.zig/x", .page = "files/src/foo.zig/x.html" },
+        .{ .source = "/proj/src/é.zig", .page = "files/src/~c3~a9.zig.html" },
+        .{ .source = "/proj/src/e\u{0301}.zig", .page = "files/src/e~cc~81.zig.html" },
+        .{ .source = "/proj/src/a%2f #?&\"\\.zig", .page = "files/src/a~252f~20~23~3f~26~22~5c.zig.html" },
+        .{ .source = "/proj/con/lpt1.zig", .page = "files/~63on/~6cpt1.zig.html" },
+        .{ .source = "/proj/index.html/style.css", .page = "files/index~2ehtml/style.css.html" },
+        .{ .source = "/proj/src//foo.zig", .page = "files/src/~empty/foo.zig.html" },
+        .{ .source = "/proj/../src/foo.zig", .page = "files/~2e~2e/src/foo.zig.html" },
+        .{ .source = "/project/src/foo.zig", .page = "files/~a/project/src/foo.zig.html" },
+        .{ .source = "src/foo.zig", .page = "files/~r/src/foo.zig.html" },
+        .{ .source = "src/foo.zig.", .page = "files/~r/src/foo.zig~2e.html" },
+        .{ .source = "/proj/" ++ long_chunk ++ "x", .page = "files/~p" ++ long_chunk ++ "/~sx.html" },
+    };
+    for (cases) |case| {
+        const path = try pagePath(alloc, case.source, "/proj");
+        defer alloc.free(path);
+        try std.testing.expectEqualStrings(case.page, path);
+        const file = try createPage(tmp.dir, io, path);
+        file.close(io);
+    }
+}
+
+test "html-pages refuses symlinks inside the output tree" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "files", .default_dir);
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.symLink(io, "../outside", "files/src", .{ .is_directory = true });
+    if (createPage(tmp.dir, io, "files/src/page.html")) |file| {
+        file.close(io);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expect(err == error.NotDir or err == error.SymLinkLoop);
+    try tmp.dir.symLink(io, "../outside/page.html", "files/page.html", .{});
+    try std.testing.expectError(error.PathAlreadyExists, createPage(tmp.dir, io, "files/page.html"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/page.html", .{}));
 }
 
 test "highlightSource highlights keywords, numbers, and comments" {
@@ -652,7 +805,7 @@ test "writeHead emits a self-contained document shell" {
     const alloc = std.testing.allocator;
     var buf = std.Io.Writer.Allocating.init(alloc);
     defer buf.deinit();
-    try writeHead(&buf.writer, .single);
+    try writeHead(&buf.writer, null);
     const out = buf.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "<!DOCTYPE html>") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "<style>") != null);
@@ -675,7 +828,7 @@ test "writeOverview lists files with coverage" {
         .files = @constCast(&[_]coverage.FileCoverage{fc}),
         .summary = .{ .lines_found = 2, .lines_hit = 1, .functions_found = 0, .functions_hit = 0 },
     };
-    try writeOverview(&buf.writer, &data, &.{&data.files[0]}, .single);
+    try writeOverview(&buf.writer, &data, &.{&data.files[0]}, null);
     const out = buf.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "src/demo.zig") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "50.0%") != null);
