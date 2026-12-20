@@ -120,9 +120,9 @@ zig-cov skips the wrapper and runs
 `zig build test -Dcoverage=true -Dcoverage-rt=<path>` on your own `build.zig`
 in these cases:
 
-- Your `build.zig` declares the `coverage-rt` option (the optional setup
-  below): zig-cov looks for the string literal `"coverage-rt"` outside
-  comments. Your build then decides what gets instrumented, as before.
+- Your `build.zig` contains the exact string literal `"coverage-rt"` outside
+  comments. That literal triggers the bypass, and the build script still
+  needs to implement the manual coverage setup below.
 - Your `build.zig` calls `b.lazyImport`. That call only compiles when your
   `build.zig` is the build script `zig build` runs, so it cannot work under the
   wrapper. Such a project needs the optional setup; without it, the run fails
@@ -190,9 +190,10 @@ unit_tests.root_module.addObjectFile(.{ .cwd_relative = "<path to zig-cov-rt.o>"
 Every step with `kind == .test` that any top-level step depends on is
 instrumented, including tests from dependencies that your steps pull in. If
 you want to choose for yourself (for instance to leave one test binary
-uninstrumented), declare the two options zig-cov passes and instrument the
-steps you want. When your `build.zig` declares `coverage-rt`, the wrapper leaves
-every step as your build function set it up:
+uninstrumented), configure coverage manually. When `build.zig` contains the
+exact string literal `"coverage-rt"` outside comments, zig-cov bypasses the
+wrapper. Your build script still needs to declare both options zig-cov passes
+and instrument the steps you want:
 
 ```zig
 const coverage = b.option(bool, "coverage", "Enable zig-cov") orelse false;
