@@ -133,14 +133,11 @@ in these cases:
 - Your `build.zig` is over 16 MiB, too large for zig-cov to check. zig-cov
   says so.
 
-Instrumented test binaries take turns: two of them starting together race in
-Zig's fuzzer setup on macOS, and one dies with "failed to create file
-'tmp/libfuzzer.log'". `zig-cov test` sets `ZIG_COV_LOCK` to a lock file, and
-the runtime in each instrumented binary holds that lock from before `main`
-until the process exits. The build graph is left as it is, so a binary whose
-tests fail or crash does not stop the others from running and being measured.
-This works the same with the optional setup below; nothing needs to be added
-for it.
+Instrumented test binaries take turns. `zig-cov test` sets `ZIG_COV_LOCK`
+to a lock file, and each instrumented binary holds it from before `main`
+until the process exits. This also protects tests that initialize Zig's fuzzer,
+which can race on `tmp/libfuzzer.log` on macOS. A binary whose tests fail or
+crash does not stop the others from running and being measured.
 
 Arguments after `--` still go to `zig build`.
 
@@ -159,6 +156,15 @@ If the root module imports itself, or sits in an import cycle, the modules in
 that cycle are copied with it. C and C++ sources are compiled without
 instrumentation (see Limitations).
 
+For tests using the default Zig test runner and standard library, including
+the fresh `zig init` template, the wrapper uses a copy of the installed test
+runner that runs `std.testing.fuzz` as an ordinary unit test. The callback
+runs once for each supplied corpus entry and once with an empty input, just
+as it does in a plain unit test run. This keeps the coverage counters without
+starting a fuzzing campaign. Use `zig build test --fuzz` to fuzz the project.
+Projects with a custom runner, a per-test Zig library override, or the
+optional setup below control their own test runner.
+
 ```zig
 unit_tests.use_llvm = true;                  // required (see note below)
 unit_tests.root_module.fuzz = true;          // emits counters + PC table
@@ -167,7 +173,7 @@ unit_tests.root_module.addObjectFile(.{ .cwd_relative = "<path to zig-cov-rt.o>"
 ```
 
 > **Why these three?**
-> - `fuzz`: this is the switch that makes LLVM emit inline 8-bit counters and the table of block addresses they belong to (`__sancov_cntrs` / `__sancov_pcs1`), which is what the zig-cov runtime reads. It is the only coverage instrumentation Zig's build system exposes. Note it also makes the test binary require the build runner — `zig build test` is fine, but the binary can no longer be executed standalone.
+> - `fuzz`: this switch makes LLVM emit the inline 8-bit counters and their table of block addresses (`__sancov_cntrs` / `__sancov_pcs1`) that zig-cov reads. It also makes Zig's default test binary require the build runner. With the optional setup and Zig's unmodified runner, calling `std.testing.fuzz` in an instrumented binary can crash. Use the wrapper for those tests, or leave their binaries uninstrumented when configuring coverage manually.
 > - `use_llvm`: instrumentation is only emitted by the LLVM backend. The self-hosted backends emit **none**, silently, so forcing LLVM is required.
 > - `link_libc`: the runtime writes the `.zcov` from a libc `atexit` handler (and uses `fopen`). Without libc, `std.process.exit` exits via a raw syscall on Linux and the handler never runs.
 >

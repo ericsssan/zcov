@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) !void {
 
 const Walk = struct {
     rt_path: []const u8,
+    coverage_runner: ?std.Build.LazyPath = null,
     seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty,
     /// "name (target)" of each test compile left alone for its target.
     foreign: std.ArrayList([]const u8) = .empty,
@@ -99,6 +100,44 @@ fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
     root.link_libc = true;
     root.addObjectFile(.{ .cwd_relative = walk.rt_path });
     excludeCSources(b, root);
+
+    if (compile.test_runner == null and compile.zig_lib_dir == null) {
+        const runner = walk.coverage_runner orelse runner: {
+            const path = try makeCoverageRunner(b);
+            walk.coverage_runner = path;
+            break :runner path;
+        };
+        compile.test_runner = .{ .path = runner, .mode = .server };
+        runner.addStepDependencies(step);
+    }
+}
+
+/// Retain the selected Zig's test protocol and normal fuzz smoke-test path.
+/// The compiler still needs fuzz enabled to emit the inline counters, but
+/// coverage runs do not enter the fuzzer or report tests for a fuzz campaign.
+fn makeCoverageRunner(b: *std.Build) !std.Build.LazyPath {
+    const gpa = b.allocator;
+    const env = b.run(&.{ b.graph.zig_exe, "env" });
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const zig = try std.zon.parse.fromSlice(struct { lib_dir: []const u8 }, .{
+        .gpa = gpa,
+        .arena = gpa,
+        .source = try gpa.dupeSentinel(u8, env, 0),
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    });
+    const path = b.pathJoin(&.{ zig.lib_dir, "compiler", "test_runner.zig" });
+    b.dependOnFileContents(.{ .cwd_relative = path });
+    const source = try std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, gpa, .limited(128 * 1024));
+    const fuzz_guard = "if (builtin.fuzz) {";
+    const mark_fuzz_test = "is_fuzz_test = true;";
+    if (std.mem.count(u8, source, fuzz_guard) != 2 or std.mem.count(u8, source, mark_fuzz_test) != 1) {
+        std.debug.print("zig-cov: unsupported default Zig test runner at {s}\n", .{path});
+        return error.UnsupportedTestRunner;
+    }
+    const smoke_only = try std.mem.replaceOwned(u8, gpa, source, fuzz_guard, "if (false) {");
+    const runner = try std.mem.replaceOwned(u8, gpa, smoke_only, mark_fuzz_test, "is_fuzz_test = false;");
+    return b.addWriteFiles().add("zig-cov-test-runner.zig", runner);
 }
 
 /// Copy `orig` for one test compile, together with every module it imports
