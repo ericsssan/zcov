@@ -16,6 +16,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- `.zcov` publication returns a write error on filesystems that support neither hard links nor no-replace rename. ([#56](https://github.com/ericsssan/zcov/pull/56))
 - Ctrl-C, SIGTERM or SIGHUP no longer leave zig-cov's private `zig-cov-<random>` temp dir (with its Zig cache, `.zcov` files and lock) in `$TMPDIR`: the signal handler removes it as well as the wrapper build script, then still ends with the signal. On Linux the handler makes the fork system call itself rather than calling glibc's fork, and `rm` is looked up in `$PATH` when zig-cov starts (NixOS has no `/bin/rm`). The handlers are now armed as soon as the temp dir exists, also when the project's own build.zig runs without the wrapper. (Fixes [#8](https://github.com/ericsssan/zcov/issues/8))
 - The summary table shows paths relative to the project directory, and shortens a long path in the middle (`src/very/.../module.zig`) instead of cutting it from the left, so the file name stays visible. Rows are now ordered by the relative path shown, so files outside the project directory (absolute paths) sort first. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
 
