@@ -72,7 +72,7 @@ pub const tmp_suffix = ".tmp";
 ///
 /// Uses only open(2), write(2), fsync(2), close(2), fstat(2)/fstatat(2)
 /// (statx(2) on Linux), link(2), unlink(2), faccessat(2), clock_gettime(2) and
-/// renameat2(2) / renamex_np(2) / rename(2), with no allocation and no stdio
+/// renameat2(2) / renamex_np(2), with no allocation and no stdio
 /// buffering, so the runtime can call it from a signal handler.
 ///
 /// The data goes to a temporary name unique to this writer (see `tmp_suffix`)
@@ -109,16 +109,13 @@ pub const tmp_suffix = ".tmp";
 /// leaves it alone. The move is link(2), which fails rather than replace. On a
 /// filesystem without hard links it falls back to a rename that refuses to
 /// replace (renameat2(RENAME_NOREPLACE) on Linux, renamex_np(RENAME_EXCL) on
-/// macOS); only where that is unsupported too (ENOSYS, EINVAL, ENOTSUP) does
-/// it check, without following symlinks, that `path` does not exist and then
-/// rename(2). That last fallback is racy: a file created at `path` between the
-/// check and the rename is replaced.
+/// macOS). If neither operation can publish the file, the write fails and
+/// removes its temporary file.
 ///
 /// The early check for an existing `path` at the start is only an
 /// optimisation and treats any error other than "exists" as absent (musl's
 /// faccessat(AT_SYMLINK_NOFOLLOW) returns EINVAL on kernels before 5.8); link
-/// and the no-replace rename are what decide. Only the racy last fallback
-/// fails closed when it cannot tell whether `path` exists.
+/// and the no-replace rename are what decide.
 pub fn write(
     path: [:0]const u8,
     slide: i64,
@@ -342,6 +339,8 @@ const test_hooks = struct {
     var clock_fails: bool = false;
     var fsync_errno: ?std.posix.E = null;
     var close_fails: bool = false;
+    var link_errno: ?std.posix.E = null;
+    var rename_errno: ?std.posix.E = null;
 };
 
 /// Skip fsync before publishing and rely on the close error alone. Set once
@@ -481,15 +480,6 @@ fn existsNoFollow(path: [:0]const u8) WriteError!bool {
     };
 }
 
-/// Like existsNoFollow but via statx/fstatat(AT_SYMLINK_NOFOLLOW), which work
-/// where faccessat's flag does not. Fails closed: only ENOENT is absent.
-fn existsNoFollowStat(path: [:0]const u8) WriteError!bool {
-    return switch (statId(std.c.AT.FDCWD, path.ptr, false)) {
-        .id => true,
-        .err => |e| if (e == .NOENT) false else error.WriteError,
-    };
-}
-
 /// ENOTSUP and EOPNOTSUPP are distinct on macOS and equal on Linux.
 fn isNotSupported(e: std.posix.E) bool {
     if (e == .OPNOTSUPP) return true;
@@ -500,12 +490,17 @@ fn isNotSupported(e: std.posix.E) bool {
 /// Move the complete temporary file to its final name without replacing
 /// anything there. The caller removes `tmp_path` on failure.
 fn publish(tmp_path: [:0]const u8, path: [:0]const u8) WriteError!void {
-    if (std.c.link(tmp_path.ptr, path.ptr) == 0) {
-        _ = std.c.unlink(tmp_path.ptr);
-        return;
-    }
-    const link_err = std.posix.errno(-1);
+    const link_err: std.posix.E = if (builtin.is_test and test_hooks.link_errno != null)
+        test_hooks.link_errno.?
+    else if (std.c.link(tmp_path.ptr, path.ptr) == 0)
+        .SUCCESS
+    else
+        std.posix.errno(-1);
     switch (link_err) {
+        .SUCCESS => {
+            _ = std.c.unlink(tmp_path.ptr);
+            return;
+        },
         .EXIST => return error.FileExists,
         // No hard links on this filesystem (FAT, some network shares).
         .PERM, .NOSYS, .MLINK => {},
@@ -514,17 +509,14 @@ fn publish(tmp_path: [:0]const u8, path: [:0]const u8) WriteError!void {
     switch (renameNoReplace(tmp_path, path)) {
         .SUCCESS => return,
         .EXIST => return error.FileExists,
-        .NOSYS, .INVAL => {},
-        else => |e| if (!isNotSupported(e)) return error.WriteError,
+        else => return error.WriteError,
     }
-    // No atomic no-replace rename either: check, then rename (racy).
-    if (try existsNoFollowStat(path)) return error.FileExists;
-    if (rename(tmp_path.ptr, path.ptr) != 0) return error.WriteError;
 }
 
 /// rename(2) that fails with EEXIST rather than replace; ENOSYS where the
 /// platform has no such call.
 fn renameNoReplace(old: [:0]const u8, new: [:0]const u8) std.posix.E {
+    if (builtin.is_test) if (test_hooks.rename_errno) |e| return e;
     switch (builtin.os.tag) {
         .linux => {
             const rc = linux.renameat2(linux.AT.FDCWD, old.ptr, linux.AT.FDCWD, new.ptr, .{ .NOREPLACE = true });
@@ -1074,7 +1066,7 @@ test "zcov_format write works when statx is unavailable (ENOSYS/EPERM) and facce
             try std.testing.expectError(error.FileExists, write(path, 0, "/bin/y", &pcs, &[_]u8{ 0, 0 }));
             try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
             // The fstatat fallback still sees through to the right answer.
-            try std.testing.expect(try existsNoFollowStat(path));
+            try std.testing.expect(pathIdNoFollow(path) != null);
             var data = try read(std.testing.allocator, io, path);
             defer data.deinit();
             try std.testing.expectEqualStrings("/bin/x", data.bin_path);
@@ -1093,17 +1085,21 @@ test "zcov_format write works when statx is unavailable (ENOSYS/EPERM) and facce
     try std.testing.expectEqual(via_statx, via_fstatat);
 }
 
-test "zcov_format existsNoFollowStat fails closed on errors other than ENOENT" {
+test "zcov_format removes its temporary file when exclusive publication is unavailable" {
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const missing = try tmpPath(&tmp, &path_buf, "missing");
-    try std.testing.expect(!try existsNoFollowStat(missing));
-    if (builtin.os.tag == .linux) {
-        defer test_hooks.statx_errno = null;
-        test_hooks.statx_errno = .IO;
-        try std.testing.expectError(error.WriteError, existsNoFollowStat(missing));
-    }
+    const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
+
+    test_hooks.link_errno = .OPNOTSUPP;
+    defer test_hooks.link_errno = null;
+    test_hooks.rename_errno = .NOSYS;
+    defer test_hooks.rename_errno = null;
+
+    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &.{0x10}, &.{1}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "coverage-1.zcov", .{}));
+    try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
 
 test "zcov_format names stay per-writer when the clock cannot be read" {

@@ -490,19 +490,20 @@ SIGABRT (a panic or crash) or SIGTERM, so a crashed test keeps its coverage. A
 process killed with SIGKILL, which is what `zig build --test-timeout` uses,
 writes nothing.
 
-The runtime creates each `.zcov` with `O_EXCL`: if a file already exists at
-that path it prints an error and leaves it alone rather than replacing it. When
-two fatal signals overlap, only the first writes; the second waits for that
-write to finish, for at most 5 s. So in the worst case, a SIGTERM or SIGABRT on
-one thread while another thread's write is blocked (for example on a hung NFS
-mount) holds the process up for 5 s before it dies, and that run's `.zcov` is
-lost.
+If a file already exists at the final path, the runtime prints an error and
+leaves it alone. When two fatal signals overlap, only the first writes and
+the second waits up to 5 s for that write to finish. If a SIGTERM or SIGABRT
+arrives on one thread while another thread's write is blocked (for example
+on a hung NFS mount), the process can take up to 5 s to die and lose that
+run's `.zcov`.
 
-Each `.zcov` is written to a temporary name unique to that writer
-(`coverage-<pid>.zcov.<unique>.tmp`) and linked to `coverage-<pid>.zcov` only
-once complete, so a partial file is never visible under the final name, and
-two writers with the same PID (containers sharing an output directory) never
-touch each other's files: the first complete one wins. Leftover `*.zcov.*.tmp`
+Each writer opens a unique temporary file with `O_EXCL`
+(`coverage-<pid>.zcov.<unique>.tmp`). Once complete, it publishes
+`coverage-<pid>.zcov` with a hard link or an atomic rename that refuses to
+replace the destination. If the filesystem supports neither operation, the
+runtime reports a write error and removes its temporary file. A partial file
+is never visible under the final name. If two writers share a PID and output
+directory, the first to publish wins. Leftover `*.zcov.*.tmp`
 files from writers that were killed mid-write are harmless (zig-cov reads only
 `*.zcov` and never reuses them) and can be removed at any time
 (`rm coverage-*.zcov.*.tmp`).
