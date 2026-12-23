@@ -190,9 +190,9 @@ fn copyRoot(b: *std.Build, orig: *std.Build.Module) *std.Build.Module {
 /// length and pcs length do not match"), and the counters would no longer
 /// line up with the table zig-cov reads. Each module that holds C sources has
 /// them moved to a module of their own that it imports, with the same C
-/// settings and `fuzz = false`. The module itself is left as it was, so its
-/// Zig code, and the modules it imports (which inherit from the root, not from
-/// it), are still measured.
+/// settings and `fuzz = false`. The original module keeps its fuzz setting,
+/// preserving instrumentation for its Zig code and any imports that inherit
+/// that setting.
 fn excludeCSources(b: *std.Build, root: *std.Build.Module) void {
     const gpa = b.allocator;
     for (importGraph(gpa, root).keys()) |m| {
