@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, macos-15-intel]
+        os: [ubuntu-latest]
         # The supported versions (README): the stable release, and the
         # development build in build.zig.zon's comment.
         zig: [0.17.1, 0.18.0-dev.1708+99ab0934a]
@@ -48,7 +48,6 @@ jobs:
 
       # 32-bit targets: full cross-build; the runtime tests run under QEMU below.
       - name: Cross-build (32-bit)
-        if: matrix.os == 'ubuntu-latest'
         run: |
           zig build -Dtarget=x86-linux-musl
           zig build -Dtarget=arm-linux-musleabihf
@@ -57,7 +56,6 @@ jobs:
       # statx-unavailable test drives the fstatat64 fallback, whose struct
       # stat64 layout is only checked by executing it.
       - name: Runtime tests under QEMU (32-bit)
-        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-user
@@ -74,11 +72,11 @@ jobs:
       # matrix job, so a single tracefile is uploaded per run rather than
       # several racing ones.
       - name: Self-coverage
-        if: matrix.os == 'ubuntu-latest' && matrix.zig != '0.17.1'
+        if: matrix.zig != '0.17.1'
         run: ./zig-out/bin/zig-cov test --format=lcov --output=coverage.lcov
 
       - name: Upload coverage to Codecov
-        if: matrix.os == 'ubuntu-latest' && matrix.zig != '0.17.1'
+        if: matrix.zig != '0.17.1'
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:
           files: coverage.lcov

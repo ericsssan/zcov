@@ -66,7 +66,8 @@ zig-cov supports these Zig versions, on Linux and macOS:
 - `0.17.1`, the stable release
 - `0.18.0-dev.1708+99ab0934a`, a development build
 
-CI builds and tests zig-cov with both. Newer development builds may not work.
+CI builds and tests zig-cov with both on Linux; macOS is not run in CI. Newer
+development builds may not work.
 Build zig-cov with the same Zig version as the project you measure.
 
 The two versions compile the same code differently, so their reports for one
