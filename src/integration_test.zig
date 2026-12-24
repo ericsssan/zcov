@@ -538,7 +538,72 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] C sources build uninstrumented and every Zig module around them is measured\n", .{step});
 
+    try checkExcludeTests(gpa, io, init.environ_map, cli, zcov_dir);
+    step += 1;
+    std.debug.print("PASS [{d}] --exclude-tests leaves test blocks out of the report and --fail-under\n", .{step});
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
+}
+
+/// Run test/exclude-tests with and without `--exclude-tests`. Its code ends at
+/// line 10 and everything after is tests, so the two differ in which lines and
+/// functions they report and on which side of a threshold they fall.
+fn checkExcludeTests(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    temp_dir: []const u8,
+) !void {
+    const lcov_path = try std.fs.path.join(gpa, &.{ temp_dir, "exclude-tests.lcov" });
+    defer gpa.free(lcov_path);
+    const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{build_options.exclude_tests_dir});
+    defer gpa.free(project_arg);
+    const output_arg = try std.fmt.allocPrint(gpa, "--output={s}", .{lcov_path});
+    defer gpa.free(output_arg);
+    var env = try cliEnv(gpa, parent_env);
+    defer env.deinit();
+
+    for ([_]bool{ false, true }) |exclude| {
+        const result = try std.process.run(gpa, io, .{
+            .argv = &.{
+                cli,
+                "test",
+                "--format=lcov",
+                "--fail-under=70",
+                project_arg,
+                output_arg,
+                // Unknown arguments before `--` go to `zig build`, so the
+                // default run repeats a harmless one.
+                if (exclude) "--exclude-tests" else "-j4",
+                "--",
+                "-j4",
+            },
+            .environ_map = &env,
+        });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        if (result.stderr.len > 0) std.debug.print("[zig-cov stderr]\n{s}\n", .{result.stderr});
+        const code = switch (result.term) {
+            .exited => |c| c,
+            else => fail("exclude-tests: zig-cov terminated abnormally"),
+        };
+        check(code == @as(u8, if (exclude) 1 else 0), "exclude-tests: --fail-under=70 must pass with the test lines and fail without them");
+
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        check((report.hits("src/root.zig", 4) orelse 0) > 0, "exclude-tests: code run by a test must stay a hit");
+        check(report.hits("src/root.zig", 9) == 0, "exclude-tests: code no test runs must stay a miss");
+        var test_lines: u32 = 0;
+        var line: u32 = 12;
+        while (line <= 32) : (line += 1) {
+            if (report.hits("src/root.zig", line) != null) test_lines += 1;
+        }
+        check((test_lines == 0) == exclude, "exclude-tests: test lines must be reported exactly when not excluded");
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, lcov_path, gpa, .limited(1024 * 1024));
+        defer gpa.free(text);
+        check(contains(text, "root.test") != exclude, "exclude-tests: test functions must be reported exactly when not excluded");
+    }
 }
 
 /// Copy the CLI and zig-cov-rt.o into `<dir>/bin/`. Returns the CLI's path.

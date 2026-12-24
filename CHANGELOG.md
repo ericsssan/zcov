@@ -6,6 +6,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Added
 
+- `--exclude-tests` leaves lines inside `test` blocks out of every report format and out of `--fail-under`. (Fixes [#60](https://github.com/ericsssan/zcov/issues/60))
 - Zig 0.17.1 is supported alongside 0.18.0-dev.1708+99ab0934a, from the same sources and with the same coverage features. CI runs the build, unit tests, integration tests and the `zig init` check on both. The start lines that 0.17.1 records wrongly for some generic functions are corrected from the source. (Fixes [#58](https://github.com/ericsssan/zcov/issues/58))
 
 ### Breaking
