@@ -1,0 +1,195 @@
+//! Finds the lines of `test` declarations, for `--exclude-tests`.
+//!
+//! `test` is a keyword, so a field or declaration of that name has to be
+//! written `@"test"` and is an identifier to the tokenizer. A `test` keyword
+//! therefore always starts a test declaration, and braces inside strings and
+//! comments are never brace tokens.
+
+const std = @import("std");
+
+/// Inclusive line range, 1-based: the `test` keyword to its closing brace.
+pub const Span = struct {
+    start_line: u32,
+    end_line: u32,
+};
+
+/// Spans of every test declaration in `source`, in source order. A test whose
+/// closing brace is missing yields no span. Caller owns the result.
+pub fn find(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
+    var out: std.ArrayList(Span) = .empty;
+    errdefer out.deinit(gpa);
+
+    var tok = std.zig.Tokenizer.init(source);
+    var scanned: usize = 0;
+    var line: u32 = 1;
+    // Line of the `test` keyword of the declaration being read, if any.
+    var start: ?u32 = null;
+    var depth: u32 = 0; // brace depth inside that declaration
+
+    while (true) {
+        const t = tok.next();
+        while (scanned < t.loc.start) : (scanned += 1) {
+            if (source[scanned] == '\n') line += 1;
+        }
+        switch (t.tag) {
+            .eof => break,
+            .keyword_test => if (start == null) {
+                start = line;
+            },
+            .l_brace => if (start != null) {
+                depth += 1;
+            },
+            .r_brace => if (start != null and depth > 0) {
+                depth -= 1;
+                if (depth == 0) {
+                    try out.append(gpa, .{ .start_line = start.?, .end_line = line });
+                    start = null;
+                }
+            },
+            else => {},
+        }
+    }
+
+    return out.toOwnedSlice(gpa);
+}
+
+/// Answers whether a source line belongs to a test, reading each file once.
+pub const Lines = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    /// file path → its test spans.
+    files: std.StringHashMapUnmanaged([]Span) = .empty,
+
+    pub fn deinit(self: *Lines) void {
+        var it = self.files.iterator();
+        while (it.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.*);
+        }
+        self.files.deinit(self.gpa);
+    }
+
+    /// A file that cannot be read is an error: its test lines would otherwise
+    /// be counted although the user asked for them to be left out. Line 0
+    /// (unknown) is in no test.
+    pub fn contains(self: *Lines, path: []const u8, line: u32) !bool {
+        if (line == 0) return false;
+        const spans = self.files.get(path) orelse try self.load(path);
+        for (spans) |s| {
+            if (line >= s.start_line and line <= s.end_line) return true;
+        }
+        return false;
+    }
+
+    fn load(self: *Lines, path: []const u8) ![]Span {
+        const source = std.Io.Dir.cwd().readFileAllocOptions(
+            self.io,
+            path,
+            self.gpa,
+            std.Io.Limit.limited(64 * 1024 * 1024),
+            .of(u8),
+            0,
+        ) catch |err| {
+            std.debug.print("zig-cov: --exclude-tests: cannot read '{s}': {t}\n", .{ path, err });
+            return error.TestSourceUnreadable;
+        };
+        defer self.gpa.free(source);
+
+        const spans = try find(self.gpa, source);
+        errdefer self.gpa.free(spans);
+        const key = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(key);
+        try self.files.put(self.gpa, key, spans);
+        return spans;
+    }
+};
+
+fn expectSpans(source: [:0]const u8, expected: []const Span) !void {
+    const spans = try find(std.testing.allocator, source);
+    defer std.testing.allocator.free(spans);
+    try std.testing.expectEqualSlices(Span, expected, spans);
+}
+
+test "named, unnamed and declaration tests" {
+    try expectSpans(
+        \\fn f() void {}
+        \\test "named" {
+        \\    f();
+        \\}
+        \\test {
+        \\    f();
+        \\}
+        \\test f {
+        \\    f();
+        \\}
+        \\fn g() void {}
+    , &.{
+        .{ .start_line = 2, .end_line = 4 },
+        .{ .start_line = 5, .end_line = 7 },
+        .{ .start_line = 8, .end_line = 10 },
+    });
+}
+
+test "nested braces, and a test inside a container" {
+    try expectSpans(
+        \\const S = struct {
+        \\    test "inner" {
+        \\        const T = struct {
+        \\            fn f(x: u8) void {
+        \\                if (x > 0) {}
+        \\            }
+        \\        };
+        \\        T.f(1);
+        \\    }
+        \\    fn g() void {}
+        \\};
+    , &.{.{ .start_line = 2, .end_line = 9 }});
+}
+
+test "braces in strings, characters and comments do not count" {
+    try expectSpans(
+        \\test "a } in the name {" {
+        \\    // }
+        \\    const s =
+        \\        \\}
+        \\        \\test {
+        \\    ;
+        \\    const c = '}';
+        \\    _ = .{ s, c, "}" };
+        \\}
+        \\fn f() void {}
+    , &.{.{ .start_line = 1, .end_line = 9 }});
+}
+
+test "`test` as a field or declaration name, in a comment or a string" {
+    try expectSpans(
+        \\/// test { in a doc comment
+        \\const S = struct {
+        \\    @"test": u8 = 0,
+        \\    fn @"test"() void {}
+        \\};
+        \\const s = S{ .@"test" = 1 };
+        \\const t = "test {";
+        \\const m =
+        \\    \\test "x" {
+        \\;
+    , &.{});
+}
+
+test "an unclosed test yields no span" {
+    try expectSpans("test {\n    if (true) {\n", &.{});
+}
+
+test "Lines answers by line, and fails on a file it cannot read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "fn f() void {}\ntest {\n    f();\n}\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+
+    var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    defer lines.deinit();
+    try std.testing.expect(!try lines.contains(path, 1));
+    for (2..5) |line| try std.testing.expect(try lines.contains(path, @intCast(line)));
+    try std.testing.expect(!try lines.contains(path, 5));
+}

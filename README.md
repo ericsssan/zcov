@@ -303,12 +303,21 @@ zig-cov report --format=lcov *.zcov
 | `--project=<dir>` | `.` | Directory containing `build.zig` |
 | `--include=<substr>` | — | Only report files matching (repeatable; overrides the default project-dir filter) |
 | `--exclude=<substr>` | — | Drop files matching (repeatable) |
+| `--exclude-tests` | off | Leave lines inside `test` blocks out (see below) |
 | `--max-annotations=<n>` | `10` | Cap for `--format=github` (`0` = no cap) |
 
 By default only files under `--project` are reported — the Zig standard library
 and other out-of-tree files are hidden. To report everything, pass an
 `--include` that matches (e.g. `--include=.zig`); to see the std library too,
 `--include=/std/`.
+
+`--exclude-tests` leaves out every line of a `test` declaration, from the `test`
+keyword to its closing brace, in every format and in `--fail-under`. Functions
+and blocks located there are left out too. Code that a test calls but that is
+declared outside a `test` block, such as a top-level helper, is still counted;
+use `--exclude` for whole files of test code. The sources are read when the
+report is made, so they must be present and unchanged since the tests were
+built.
 
 ## Block coverage
 

@@ -18,6 +18,7 @@
 //!   --include=<substr>        Only report files matching (repeatable;
 //!                             overrides the default project-dir filter)
 //!   --exclude=<substr>        Drop files matching (repeatable)
+//!   --exclude-tests           Leave lines inside `test` blocks out
 //!
 //! Exit codes (see the README):
 //!   0      success
@@ -39,6 +40,7 @@ const json_report = @import("report/json.zig");
 const cobertura_report = @import("report/cobertura.zig");
 const github_report = @import("report/github.zig");
 const orchestrator = @import("build_orchestrator.zig");
+const test_blocks = @import("test_blocks.zig");
 /// Line coverage fell short of --fail-under.
 pub const exit_below_threshold: u8 = 1;
 /// zig-cov's own failure (bad arguments, I/O, internal error). 125 because a
@@ -129,6 +131,7 @@ fn printUsage() void {
         \\  --include=<substr>        Only report files matching (repeatable;
         \\                            overrides the default project-dir filter)
         \\  --exclude=<substr>        Drop files matching (repeatable)
+        \\  --exclude-tests           Leave lines inside `test` blocks out
         \\  --max-annotations=<n>     Cap for --format=github (default 10, 0 = all)
         \\
         \\By default only files under --project are reported (the Zig std library
@@ -160,6 +163,8 @@ const Opts = struct {
     include: std.ArrayList([]const u8) = .empty,
     /// Substrings; files matching any are dropped (applied after include).
     exclude: std.ArrayList([]const u8) = .empty,
+    /// Leave lines inside `test` blocks out of the report.
+    exclude_tests: bool = false,
     /// Cap on annotations emitted by --format=github (0 = unlimited).
     max_annotations: usize = 10,
     extra_args: std.ArrayList([]const u8) = .empty,
@@ -262,6 +267,8 @@ fn parseOpts(gpa: std.mem.Allocator, raw_args: []const []const u8) !Opts {
             try opts.include.append(gpa, arg["--include=".len..]);
         } else if (std.mem.startsWith(u8, arg, "--exclude=")) {
             try opts.exclude.append(gpa, arg["--exclude=".len..]);
+        } else if (std.mem.eql(u8, arg, "--exclude-tests")) {
+            opts.exclude_tests = true;
         } else if (std.mem.startsWith(u8, arg, "--max-annotations=")) {
             const val = arg["--max-annotations=".len..];
             opts.max_annotations = std.fmt.parseInt(usize, val, 10) catch {
@@ -402,8 +409,14 @@ fn generateReport(
         .exclude = opts.exclude.items,
     };
 
+    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .io = io };
+    defer test_lines.deinit();
+    const tests: ?*test_blocks.Lines = if (opts.exclude_tests) &test_lines else null;
+
     for (zcov_files) |zcov_path| {
-        processZcovFile(gpa, io, zcov_path, &builder, filter) catch |err| {
+        processZcovFile(gpa, io, zcov_path, &builder, filter, tests) catch |err| {
+            // A partly filtered report would be wrong, not just incomplete.
+            if (err == error.TestSourceUnreadable) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
         };
     }
@@ -412,9 +425,9 @@ fn generateReport(
     defer cov_data.deinit();
 
     if (cov_data.files.len == 0) {
-        const filtering = opts.include.items.len > 0 or opts.exclude.items.len > 0 or project_prefix != null;
+        const filtering = opts.include.items.len > 0 or opts.exclude.items.len > 0 or opts.exclude_tests or project_prefix != null;
         if (filtering) {
-            std.debug.print("zig-cov: no files to report after filtering — adjust --include/--exclude/--project\n", .{});
+            std.debug.print("zig-cov: no files to report after filtering — adjust --include/--exclude/--exclude-tests/--project\n", .{});
         } else {
             std.debug.print("zig-cov: no coverage data could be resolved\n", .{});
         }
@@ -555,6 +568,7 @@ fn processZcovFile(
     zcov_path: []const u8,
     builder: *coverage.Builder,
     filter: PathFilter,
+    tests: ?*test_blocks.Lines,
 ) !void {
     var data = try zcov_format.read(gpa, io, zcov_path);
     defer data.deinit();
@@ -582,6 +596,7 @@ fn processZcovFile(
     if (analysis.blocks.len == data.counts.len) {
         for (analysis.blocks, data.pcs, data.counts) |loc, pc, count| {
             if (!filter.accept(loc.file)) continue;
+            if (tests) |t| if (try t.contains(loc.file, loc.line)) continue;
             const vaddr = if (data.slide >= 0)
                 pc -| @as(u64, @intCast(data.slide))
             else
@@ -592,21 +607,25 @@ fn processZcovFile(
 
     for (analysis.functions) |function| {
         if (!filter.accept(function.file)) continue;
+        if (tests) |t| if (try t.contains(function.file, function.coverage.start_line)) continue;
         try builder.recordFunction(function.file, function.coverage);
     }
 
     for (analysis.coverable) |loc| {
         if (loc.line == 0) continue;
         if (!filter.accept(loc.file)) continue;
+        if (tests) |t| if (try t.contains(loc.file, loc.line)) continue;
         try builder.recordCoverable(loc.file, loc.line);
     }
     for (analysis.hits) |loc| {
         if (loc.line == 0) continue; // unknown location
         if (!filter.accept(loc.file)) continue;
+        if (tests) |t| if (try t.contains(loc.file, loc.line)) continue;
         try builder.recordHit(loc.file, loc.line);
     }
     for (analysis.unsettled) |loc| {
         if (!filter.accept(loc.file)) continue;
+        if (tests) |t| if (try t.contains(loc.file, loc.line)) continue;
         try builder.recordUnsettled(loc.file, loc.line);
     }
 }
@@ -893,4 +912,5 @@ test "zig-cov's own failure code is distinct from the pass-through codes" {
 
 test {
     _ = orchestrator;
+    _ = test_blocks;
 }

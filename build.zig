@@ -140,6 +140,7 @@ pub fn build(b: *std.Build) void {
     itest_options.addOptionPath("zig_cov_exe", exe.getEmittedBin());
     itest_options.addOptionPathUntracked("accuracy_dir", b.path("test/accuracy"));
     itest_options.addOptionPathUntracked("function_coverage_dir", b.path("test/function-coverage"));
+    itest_options.addOptionPathUntracked("exclude_tests_dir", b.path("test/exclude-tests"));
     itest_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
 
     const itest_exe = b.addExecutable(.{

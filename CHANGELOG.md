@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Added
+
+- `--exclude-tests` leaves lines inside `test` blocks out of every report format and out of `--fail-under`. (Fixes [#60](https://github.com/ericsssan/zcov/issues/60))
+
 ### Breaking
 
 - **JSON report schema version 4:** each file's `path` is now relative to the project directory (the resolved `--project` path, default the current directory), matching LCOV `SF:` and Cobertura `filename`. Files outside it, or reached through a symlink or `..`, keep their absolute path. Files are sorted by the path as written. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
