@@ -27,7 +27,9 @@ pub fn build(b: *std.Build) !void {
     const result = project.build(b);
     if (@typeInfo(@TypeOf(result)) == .error_union) try result;
 
-    const options = &b.package.available_options_map;
+    // Zig 0.18 moved these from `Build` to `Build.Package`.
+    const pkg = if (@hasField(std.Build, "package")) b.package else b;
+    const options = &pkg.available_options_map;
     if (options.contains("coverage-rt")) return;
 
     // Declare the two options ourselves so `zig build` accepts them.
@@ -35,7 +37,7 @@ pub fn build(b: *std.Build) !void {
     const rt_path = b.option([]const u8, "coverage-rt", "Path to zig-cov-rt.o") orelse return;
 
     var walk: Walk = .{ .rt_path = rt_path };
-    for (b.package.top_level_steps.values()) |tls| try instrumentTests(b, &tls.step, &walk);
+    for (pkg.top_level_steps.values()) |tls| try instrumentTests(b, &tls.step, &walk);
 
     if (walk.foreign.items.len != 0) {
         const h = b.graph.host.result;

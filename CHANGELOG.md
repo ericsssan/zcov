@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Added
+
+- Zig 0.17.1 is supported alongside 0.18.0-dev.1708+99ab0934a, from the same sources and with the same coverage features. CI runs the build, unit tests, integration tests and the `zig init` check on both. (Fixes [#58](https://github.com/ericsssan/zcov/issues/58))
+
 ### Breaking
 
 - **JSON report schema version 4:** each file's `path` is now relative to the project directory (the resolved `--project` path, default the current directory), matching LCOV `SF:` and Cobertura `filename`. Files outside it, or reached through a symlink or `..`, keep their absolute path. Files are sorted by the path as written. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))

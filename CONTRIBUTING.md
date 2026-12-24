@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-Zig `0.18.0-dev.1708+99ab0934a` (the `minimum_zig_version`; newer master does not build until [#34](https://github.com/ericsssan/zcov/issues/34) is done). Check with:
+Zig `0.17.1` or `0.18.0-dev.1708+99ab0934a` (newer development builds do not build until [#34](https://github.com/ericsssan/zcov/issues/34) is done). CI runs both, so a change has to work on both. Check with:
 
 ```sh
 zig version
