@@ -98,6 +98,37 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
     return out.toOwnedSlice(gpa);
 }
 
+/// For every function with a body in `source`: the line of its `fn` keyword
+/// (DWARF's `DW_AT_decl_line`) to the line of the body's opening brace.
+/// Allocates the result and the parse tree with `arena`.
+pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, u32) {
+    var out: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    const tree = try std.zig.Ast.parse(arena, source, .{});
+    // Offsets of the newlines, to turn a token's offset into its line.
+    var newlines: std.ArrayList(usize) = .empty;
+    for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
+    const lineOf = struct {
+        fn f(breaks: []const usize, offset: usize) u32 {
+            return @intCast(std.sort.lowerBound(usize, breaks, offset, struct {
+                fn order(a: usize, b: usize) std.math.Order {
+                    return std.math.order(a, b);
+                }
+            }.order) + 1);
+        }
+    }.f;
+    for (0..tree.nodes.len) |i| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (tree.nodeTag(node) != .fn_decl) continue;
+        const proto, const body = tree.nodeData(node).node_and_node;
+        try out.put(
+            arena,
+            lineOf(newlines.items, tree.tokenStart(tree.nodeMainToken(proto))),
+            lineOf(newlines.items, tree.tokenStart(tree.firstToken(body))),
+        );
+    }
+    return out;
+}
+
 /// A 1-based source position, as DWARF line tables give it.
 pub const Pos = struct {
     line: u32,

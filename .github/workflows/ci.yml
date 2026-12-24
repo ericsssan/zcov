@@ -11,23 +11,25 @@ permissions:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, Zig ${{ matrix.zig }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, macos-15-intel]
+        # The supported versions (README): the stable release, and the
+        # development build in build.zig.zon's comment.
+        zig: [0.17.1, 0.18.0-dev.1708+99ab0934a]
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # Pinned to the version the sources build with (minimum_zig_version in
-      # build.zig.zon). Master 0.18.0-dev.1813 broke the build; unpin once the
-      # sources are ported (#34).
-      - name: Install Zig (pinned)
+      # Pinned. Master 0.18.0-dev.1813 broke the build; move the development
+      # pin once the sources are ported (#34).
+      - name: Install Zig ${{ matrix.zig }}
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.18.0-dev.1708+99ab0934a
+          version: ${{ matrix.zig }}
           # Disable cross-run caching: the integration test bakes ephemeral
           # per-run paths (e.g. the zig executable path) into a compiled binary,
           # and restoring a stale .zig-cache across runs makes those paths point
@@ -69,14 +71,14 @@ jobs:
         run: zig build itest
 
       # Dogfooding: measure zig-cov's own test suite with zig-cov. Only on one
-      # matrix job, so a single tracefile is uploaded per run rather than two
-      # racing ones.
+      # matrix job, so a single tracefile is uploaded per run rather than
+      # several racing ones.
       - name: Self-coverage
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.zig != '0.17.1'
         run: ./zig-out/bin/zig-cov test --format=lcov --output=coverage.lcov
 
       - name: Upload coverage to Codecov
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.zig != '0.17.1'
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:
           files: coverage.lcov
