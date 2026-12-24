@@ -10,6 +10,11 @@ const branches = @import("../branches.zig");
 const cfg_binary = @import("../cfg/binary.zig");
 const flow = @import("../cfg/flow.zig");
 const FunctionCoverage = @import("../coverage.zig").FunctionCoverage;
+/// Whether this is 0.17. Development builds of 0.18 sort below 0.18.0, so
+/// only the major and minor numbers are compared.
+const is_0_17 = builtin.zig_version.major == 0 and builtin.zig_version.minor < 18;
+/// Where the DWARF reader comes from: std, or on 0.17 the copy in `std/`.
+const debug = if (is_0_17) @import("std/debug.zig") else std.debug;
 
 pub const ResolvedLocation = struct {
     /// Absolute or relative path to the source file.
@@ -25,7 +30,7 @@ pub const ResolvedFunction = struct {
     coverage: FunctionCoverage,
 };
 
-pub const ResolveError = std.debug.Info.LoadError || std.debug.Info.ResolveAddressesError || error{
+pub const ResolveError = debug.Info.LoadError || debug.Info.ResolveAddressesError || error{
     OutOfMemory,
     NoDebugInfo,
 };
@@ -51,7 +56,7 @@ pub fn resolveAddresses(
     if (pcs.len == 0) return &.{};
 
     // coverage and info must live in this frame: info.coverage points at coverage.
-    var coverage: std.debug.Coverage = .init;
+    var coverage: debug.Coverage = .init;
     defer coverage.deinit(allocator);
     var handle = try openBinary(io, bin_path);
     defer handle.dir.close(io);
@@ -126,12 +131,25 @@ pub fn analyze(
         }
     }
     const pcs = hit_list.items;
-    var coverage: std.debug.Coverage = .init;
+    var coverage: debug.Coverage = .init;
     defer coverage.deinit(allocator);
     var handle = try openBinary(io, bin_path);
     defer handle.dir.close(io);
     var info = try loadInfo(allocator, io, handle.path, &coverage);
     defer deinitDebugFile(&info, allocator, io);
+
+    const vaddrOf = struct {
+        fn f(pc: u64, s: i64) u64 {
+            return if (s >= 0) pc -| @as(u64, @intCast(s)) else pc + @as(u64, @intCast(-s));
+        }
+    }.f;
+
+    // Before any line is looked up: 0.17's line tables need repair.
+    if (is_0_17) {
+        // Loads every Mach-O object file that the blocks lie in.
+        for (block_pcs) |pc| _ = translate(&info, allocator, io, vaddrOf(pc, slide));
+        try repairFunctionStarts(allocator, io, &info);
+    }
 
     // Locations of the blocks that actually executed.
     const hit_starts = if (pcs.len == 0)
@@ -139,12 +157,6 @@ pub fn analyze(
     else
         try resolvePcs(allocator, io, &info, slide, pcs);
     defer freeLocations(allocator, hit_starts);
-
-    const vaddrOf = struct {
-        fn f(pc: u64, s: i64) u64 {
-            return if (s >= 0) pc -| @as(u64, @intCast(s)) else pc + @as(u64, @intCast(-s));
-        }
-    }.f;
 
     // Control flow of the instrumented functions, decoded from the machine
     // code. Best effort: without it every line falls back to address order.
@@ -336,7 +348,7 @@ fn openBinary(io: std.Io, bin_path: []const u8) !OpenedBinary {
 fn resolvePcs(
     allocator: std.mem.Allocator,
     io: std.Io,
-    info: *std.debug.Info,
+    info: *debug.Info,
     slide: i64,
     pcs: []const u64,
 ) ResolveError![]ResolvedLocation {
@@ -366,11 +378,11 @@ const unknown_location: ResolvedLocation = .{ .file = "<unknown>", .line = 0, .c
 fn locate(
     allocator: std.mem.Allocator,
     io: std.Io,
-    info: *std.debug.Info,
+    info: *debug.Info,
     vaddr: u64,
 ) error{OutOfMemory}!ResolvedLocation {
     const key = translate(info, allocator, io, vaddr) orelse return unknown_location;
-    const d: *std.debug.Dwarf = @ptrFromInt(key.obj);
+    const d: *debug.Dwarf = @ptrFromInt(key.obj);
     if (d.compile_units_by_pc.len == 0) {
         d.populateRanges(allocator) catch return unknown_location;
         if (d.compile_units_by_pc.len == 0) return unknown_location;
@@ -404,7 +416,7 @@ const Block = struct {
 
 /// Translate a virtual address in the binary into the DWARF object and address
 /// that describe it. Returns null when no debug info covers the address.
-fn translate(info: *std.debug.Info, gpa: std.mem.Allocator, io: std.Io, vaddr: u64) ?AddrKey {
+fn translate(info: *debug.Info, gpa: std.mem.Allocator, io: std.Io, vaddr: u64) ?AddrKey {
     switch (info.impl) {
         .elf => |*ef| {
             const d = &(ef.dwarf orelse return null);
@@ -717,12 +729,12 @@ const LineKey = struct {
 
 /// `std.debug.Info.load`, except on 32-bit hosts: there std's MachOFile does
 /// not compile, so load ELF directly and never reference the Mach-O path.
-fn loadInfo(gpa: std.mem.Allocator, io: std.Io, path: std.Build.Cache.Path, coverage: *std.debug.Coverage) std.debug.Info.LoadError!std.debug.Info {
-    if (@sizeOf(usize) >= 8) return std.debug.Info.load(gpa, io, path, coverage, builtin.object_format, builtin.cpu.arch);
+fn loadInfo(gpa: std.mem.Allocator, io: std.Io, path: std.Build.Cache.Path, coverage: *debug.Coverage) debug.Info.LoadError!debug.Info {
+    if (@sizeOf(usize) >= 8) return debug.Info.load(gpa, io, path, coverage, builtin.object_format, builtin.cpu.arch);
     if (builtin.object_format != .elf) return error.UnsupportedDebugInfo;
     var file = try path.root_dir.handle.openFile(io, path.sub_path, .{});
     defer file.close(io);
-    var elf_file: std.debug.ElfFile = try .load(gpa, io, file, null, &.none);
+    var elf_file: debug.ElfFile = try .load(gpa, io, file, null, &.none);
     errdefer deinitDebugFile(&elf_file, gpa, io);
     if (elf_file.dwarf == null) return error.MissingDebugInfo;
     try elf_file.dwarf.?.open(gpa, .{});
@@ -740,10 +752,10 @@ fn deinitDebugFile(file: anytype, gpa: std.mem.Allocator, io: std.Io) void {
 }
 
 /// The executable's bytes, as already mapped by the debug-info loader.
-fn mappedBinary(info: *std.debug.Info) []const u8 {
+fn mappedBinary(info: *debug.Info) []const u8 {
     return switch (info.impl) {
         .elf => |*ef| if (@typeInfo(@TypeOf(ef.mapped_file)) == .pointer) ef.mapped_file else ef.mapped_file.memory,
-        .macho => |*mf| if (@hasField(std.debug.MachOFile, "mapped_file")) mf.mapped_file.memory else mf.mapped_memory,
+        .macho => |*mf| if (@hasField(debug.MachOFile, "mapped_file")) mf.mapped_file.memory else mf.mapped_memory,
     };
 }
 
@@ -948,7 +960,7 @@ fn dupeLocations(allocator: std.mem.Allocator, locs: []const ResolvedLocation) !
 /// directory/file strings the address resolver uses, so they match hit paths.
 fn enumerateCoverable(
     allocator: std.mem.Allocator,
-    info: *std.debug.Info,
+    info: *debug.Info,
     keys: *std.ArrayList(AddrKey),
 ) ![]ResolvedLocation {
     var out: std.ArrayList(ResolvedLocation) = .empty;
@@ -974,7 +986,7 @@ fn enumerateCoverable(
 
 fn enumerateDwarf(
     allocator: std.mem.Allocator,
-    d: *std.debug.Dwarf,
+    d: *debug.Dwarf,
     out: *std.ArrayList(ResolvedLocation),
     keys: *std.ArrayList(AddrKey),
 ) !void {
@@ -994,6 +1006,72 @@ fn enumerateDwarf(
     }
 }
 
+/// Zig 0.17 can give the rows before a function's first statement a line from
+/// somewhere else, seen with generic functions: another function's, or one
+/// past the end of the file. The body's rows and `DW_AT_decl_line` are right.
+/// Put those leading rows back on the line of the body's opening brace, where
+/// a correct table (and 0.18) has them.
+fn repairFunctionStarts(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    info: *debug.Info,
+) error{OutOfMemory}!void {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var files: BodyLines = .empty;
+    switch (info.impl) {
+        .elf => |*ef| if (ef.dwarf) |*d| try repairDwarf(arena.allocator(), allocator, io, d, &files),
+        .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
+            const of = &(maybe_of.* catch continue);
+            try repairDwarf(arena.allocator(), allocator, io, &of.dwarf, &files);
+        },
+    }
+}
+
+/// Source path -> `branches.functionBodyLines` of that file.
+const BodyLines = std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, u32));
+
+fn repairDwarf(
+    arena: std.mem.Allocator,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    d: *debug.Dwarf,
+    files: *BodyLines,
+) error{OutOfMemory}!void {
+    for (d.compile_units.items(.compile_unit), 0..) |*cu, i| {
+        if (cu.funcs_by_pc.len == 0) continue;
+        if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, @fromBackingInt(i)) catch continue;
+        const slc = &cu.src_loc_cache.?;
+        const addrs = slc.line_table.keys();
+        const rows = slc.line_table.values();
+        // Only concrete functions: an inline instance starts inside its caller.
+        const top = @backingInt(cu.funcs_start);
+        for (cu.funcs_by_pc.items(.low_pc)[top..], cu.funcs_by_pc.items(.high_pc)[top..], cu.funcs_by_pc.items(.func)[top..]) |low, high, fi| {
+            const decl_line = cu.funcs.items[@backingInt(fi)].decl_line orelse continue;
+            var n = std.sort.lowerBound(u64, addrs, low, debug.Dwarf.order_u64);
+            if (n == addrs.len or addrs[n] != low) continue;
+            const first = rows[n];
+            if (first.isInvalid()) continue;
+            const path = try sourcePath(arena, cu, slc, first.file) orelse continue;
+            if (!std.mem.endsWith(u8, path, ".zig")) continue;
+            const file = try files.getOrPut(arena, path);
+            if (!file.found_existing) {
+                file.value_ptr.* = .empty;
+                if (std.Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src| {
+                    file.value_ptr.* = try branches.functionBodyLines(arena, src);
+                } else |_| {} // unreadable: keep the rows as they are
+            }
+            const line = file.value_ptr.get(decl_line) orelse continue;
+            if (line == first.line) continue;
+            while (n < addrs.len and addrs[n] < high) : (n += 1) {
+                const row = &rows[n];
+                if (row.isInvalid() or row.file != first.file or row.line != first.line) break;
+                row.line = line;
+            }
+        }
+    }
+}
+
 const FunctionEntry = struct {
     name: []const u8,
     count: ?u32,
@@ -1009,7 +1087,7 @@ fn freeFunctions(allocator: std.mem.Allocator, functions: []ResolvedFunction) vo
 
 fn enumerateFunctions(
     allocator: std.mem.Allocator,
-    info: *std.debug.Info,
+    info: *debug.Info,
     entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
 ) error{OutOfMemory}![]ResolvedFunction {
     var out: std.ArrayList(ResolvedFunction) = .empty;
@@ -1032,7 +1110,7 @@ fn enumerateFunctions(
 
 fn enumerateDwarfFunctions(
     allocator: std.mem.Allocator,
-    d: *const std.debug.Dwarf,
+    d: *const debug.Dwarf,
     entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
     out: *std.ArrayList(ResolvedFunction),
 ) error{OutOfMemory}!void {
@@ -1050,7 +1128,7 @@ fn enumerateDwarfFunctions(
             const row = if (concrete) row: {
                 // Require a row inside the body. A lookup backwards across
                 // the boundary could land in a different function.
-                var n = std.sort.lowerBound(u64, slc.line_table.keys(), low, std.debug.Dwarf.order_u64);
+                var n = std.sort.lowerBound(u64, slc.line_table.keys(), low, debug.Dwarf.order_u64);
                 while (n < slc.line_table.count() and slc.line_table.keys()[n] < high) : (n += 1) {
                     const row = slc.line_table.values()[n];
                     if (!row.isInvalid() and row.line != 0) break :row row;
@@ -1081,8 +1159,8 @@ fn enumerateDwarfFunctions(
 /// index is out of range. Caller owns the result.
 fn sourcePath(
     allocator: std.mem.Allocator,
-    cu: *const std.debug.Dwarf.CompileUnit,
-    slc: *const std.debug.Dwarf.CompileUnit.SrcLocCache,
+    cu: *const debug.Dwarf.CompileUnit,
+    slc: *const debug.Dwarf.CompileUnit.SrcLocCache,
     file: u32,
 ) error{OutOfMemory}!?[]u8 {
     // DWARF < 5 file indices are 1-based; >= 5 are 0-based.

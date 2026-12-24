@@ -856,15 +856,27 @@ fn checkFunctionCoverage(
     defer pair.deinit();
     var advanced = coverage_mod.Builder.init(gpa);
     defer advanced.deinit();
+    var generic = coverage_mod.Builder.init(gpa);
+    defer generic.deinit();
+    for (analysis.coverable) |loc| if (std.mem.endsWith(u8, loc.file, "/src/generic.zig")) {
+        try generic.recordCoverable(loc.file, loc.line);
+    };
+    for (analysis.hits) |loc| if (std.mem.endsWith(u8, loc.file, "/src/generic.zig")) {
+        try generic.recordHit(loc.file, loc.line);
+    };
     for (analysis.functions) |f| {
         if (std.mem.endsWith(u8, f.file, "/src/pair.zig")) {
             try pair.recordFunction(f.file, f.coverage);
+        } else if (std.mem.endsWith(u8, f.file, "/src/generic.zig")) {
+            try generic.recordFunction(f.file, f.coverage);
         } else if (std.mem.endsWith(u8, f.file, "/src/advanced.zig") or
             std.mem.endsWith(u8, f.file, "/src/unmeasured.zig"))
         {
             try advanced.recordFunction(f.file, f.coverage);
         }
     }
+
+    try checkGenericLines(gpa, &generic);
 
     var pair_data = try pair.build();
     defer pair_data.deinit();
@@ -907,6 +919,43 @@ fn checkFunctionCoverage(
     try json.write(gpa, &output.writer, &advanced_data, .{});
     check(contains(output.written(), "\"name\": \"onlyInline\", \"line\": 24, \"hits\": null"), "JSON reports the inline call site as unmeasured");
     check(contains(output.written(), "\"name\": \"withoutCounter\", \"line\": 1, \"hits\": null"), "JSON reports the function without an entry counter as unmeasured");
+}
+
+/// Each function of test/function-coverage/src/generic.zig starts on its own
+/// line, and no line outside its bodies is reported. Zig 0.17's line table
+/// says otherwise for the generic ones.
+fn checkGenericLines(gpa: std.mem.Allocator, builder: *coverage_mod.Builder) !void {
+    var data = try builder.build();
+    defer data.deinit();
+    check(data.files.len == 1 and data.files[0].functions.len == 5, "generic.zig should report five functions");
+    for (data.files[0].functions) |f| {
+        const want: u32 = if (contains(f.name, "generic.max"))
+            4
+        else if (contains(f.name, "generic.unused"))
+            11
+        else if (contains(f.name, "generic.same"))
+            15
+        else
+            22; // generic.spread, whose body opens below its `fn` line
+        check(f.start_line == want, "a function in generic.zig starts on the wrong line");
+    }
+    var output = std.Io.Writer.Allocating.init(gpa);
+    defer output.deinit();
+    try lcov.write(gpa, &output.writer, &data, .{});
+    for ([_][]const u8{ "DA:4,", "DA:15,", "DA:22," }) |line| {
+        const at = std.mem.indexOf(u8, output.written(), line) orelse fail("a generic function's first line is missing from generic.zig");
+        check(output.written()[at + line.len] != '0', "a generic function that ran has a first line without hits");
+    }
+    check(contains(output.written(), "DA:11,0\n"), "the unused function's first line must be a miss");
+    var lines = std.mem.splitScalar(u8, output.written(), '\n');
+    while (lines.next()) |text| {
+        if (!std.mem.startsWith(u8, text, "DA:")) continue;
+        const n = try std.fmt.parseInt(u32, text[3..std.mem.indexOfScalar(u8, text, ',').?], 10);
+        switch (n) {
+            4...6, 8, 11, 12, 15, 16, 22, 23 => {},
+            else => fail("generic.zig reports a line that holds no code"),
+        }
+    }
 }
 
 fn contains(haystack: []const u8, needle: []const u8) bool {

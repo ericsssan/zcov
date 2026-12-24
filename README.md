@@ -61,6 +61,19 @@ There is no zig-cov code on the instrumentation hot path: LLVM emits an inline b
 
 ## Installation
 
+zig-cov supports these Zig versions, on Linux and macOS:
+
+- `0.17.1`, the stable release
+- `0.18.0-dev.1708+99ab0934a`, a development build
+
+CI builds and tests zig-cov with both. Newer development builds may not work.
+Build zig-cov with the same Zig version as the project you measure.
+
+The two versions compile the same code differently, so their reports for one
+project can differ: in whether test-body lines and test functions are measured,
+in per-line hit counts and in block totals. Compare coverage figures only
+between runs made with the same version.
+
 ```sh
 git clone https://github.com/ericsssan/zcov
 cd zcov
@@ -166,7 +179,7 @@ starting a fuzzing campaign. Use `zig build test --fuzz` to fuzz the project.
 If the installed default runner lacks the expected source markers, automatic
 coverage aborts with `zig-cov: unsupported default Zig test runner at <path>`,
 even for projects without fuzz tests. The CI check for coverage of the
-`zig init` template exercises Zig `0.18.0-dev.1708+99ab0934a`.
+`zig init` template runs on both supported Zig versions.
 
 Projects with a custom runner, a per-test Zig library override, or the
 optional setup below control their own test runner.
@@ -585,8 +598,9 @@ src/
 │   ├── x86_64.zig            x86-64 instruction-length and branch decoder
 │   └── flow.zig              Basic blocks, and which of them ran
 ├── dwarf/
-│   └── resolver.zig          PC → file:line resolver, line attribution and
-│                             coverable-line enumeration (ELF + Mach-O)
+│   ├── resolver.zig          PC → file:line resolver, line attribution and
+│   │                         coverable-line enumeration (ELF + Mach-O)
+│   └── std/                  DWARF reader for 0.17, from Zig's std (MIT)
 ├── report/
 │   ├── paths.zig             Repo-relative path helper (shared)
 │   ├── lcov.zig              LCOV tracefile writer
@@ -619,6 +633,7 @@ zig build test   # run unit tests
 zig build bench  # run performance benchmarks
 ```
 
-zcov builds with Zig `0.18.0-dev.1708+99ab0934a`, the `minimum_zig_version` in `build.zig.zon` and the version pinned in CI. The build, unit tests, and HTML coverage smoke check also passed on Zig master `0.18.0-dev.1851+6d8f45aa1`.
-
-For Zig 0.17.0 stable, use zcov v0.1.0. zcov v0.2.0 and later require Zig 0.18.0-dev.
+See [Installation](#installation) for the supported Zig versions. On 0.17 the
+DWARF reader is `src/dwarf/std`, copied from the standard library of
+`0.18.0-dev.1708+99ab0934a`, because 0.17's does not record inline call sites
+or each unit's functions.

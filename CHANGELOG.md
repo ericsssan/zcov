@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Added
+
+- Zig 0.17.1 is supported alongside 0.18.0-dev.1708+99ab0934a, from the same sources and with the same coverage features. CI runs the build, unit tests, integration tests and the `zig init` check on both. The start lines that 0.17.1 records wrongly for some generic functions are corrected from the source. (Fixes [#58](https://github.com/ericsssan/zcov/issues/58))
+
 ### Breaking
 
 - **JSON report schema version 4:** each file's `path` is now relative to the project directory (the resolved `--project` path, default the current directory), matching LCOV `SF:` and Cobertura `filename`. Files outside it, or reached through a symlink or `..`, keep their absolute path. Files are sorted by the path as written. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
@@ -20,7 +24,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 - Ctrl-C, SIGTERM or SIGHUP no longer leave zig-cov's private `zig-cov-<random>` temp dir (with its Zig cache, `.zcov` files and lock) in `$TMPDIR`: the signal handler removes it as well as the wrapper build script, then still ends with the signal. On Linux the handler makes the fork system call itself rather than calling glibc's fork, and `rm` is looked up in `$PATH` when zig-cov starts (NixOS has no `/bin/rm`). The handlers are now armed as soon as the temp dir exists, also when the project's own build.zig runs without the wrapper. (Fixes [#8](https://github.com/ericsssan/zcov/issues/8))
 - The summary table shows paths relative to the project directory, and shortens a long path in the middle (`src/very/.../module.zig`) instead of cutting it from the left, so the file name stays visible. Rows are now ordered by the relative path shown, so files outside the project directory (absolute paths) sort first. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
 
-- CI installs Zig 0.18.0-dev.1708+99ab0934a (the `minimum_zig_version`) instead of master, which no longer builds the sources (master 0.18.0-dev.1813 changed HashMap and std.debug.Info).
+- CI installs pinned Zig versions, including 0.18.0-dev.1708+99ab0934a, instead of master, so a change in a new development build cannot break it.
 - A report written to redirected stdout (`>>`, or a file earlier commands already wrote to) is appended at the current position instead of overwriting the file from offset 0. (Fixes [#13](https://github.com/ericsssan/zcov/issues/13))
 - CI runs the runtime tests on 32-bit x86 and arm under qemu-user (new `zig build test-rt` step), so the fstatat64 fallback now executes; a wrong `struct stat64` inode offset fails the statx-unavailable test. (Fixes [#23](https://github.com/ericsssan/zcov/issues/23))
 - 32-bit Linux builds (`x86-linux-musl`, `arm-linux-musleabihf`) compile again, and the runtime widens 32-bit block addresses to u64 when writing `.zcov` instead of reinterpreting the table. (Part of [#23](https://github.com/ericsssan/zcov/issues/23))
