@@ -595,7 +595,7 @@ src/
 ├── dwarf/
 │   ├── resolver.zig          PC → file:line resolver, line attribution and
 │   │                         coverable-line enumeration (ELF + Mach-O)
-│   └── std/                  DWARF reader copied from Zig's std (MIT)
+│   └── std/                  DWARF reader for 0.17, from Zig's std (MIT)
 ├── report/
 │   ├── paths.zig             Repo-relative path helper (shared)
 │   ├── lcov.zig              LCOV tracefile writer
@@ -628,7 +628,7 @@ zig build test   # run unit tests
 zig build bench  # run performance benchmarks
 ```
 
-See [Installation](#installation) for the supported Zig versions. The DWARF
-reader in `src/dwarf/std` is copied from the standard library of
-`0.18.0-dev.1708+99ab0934a` and used on every version, because 0.17's does not
-record inline call sites or each unit's functions.
+See [Installation](#installation) for the supported Zig versions. On 0.17 the
+DWARF reader is `src/dwarf/std`, copied from the standard library of
+`0.18.0-dev.1708+99ab0934a`, because 0.17's does not record inline call sites
+or each unit's functions.

@@ -260,6 +260,9 @@ pub const CompileUnit = struct {
         if (abbrev_code == 0) return null;
         const abbrev = cu.abbrev_table.ptr(dwarf).get(abbrev_code) orelse return bad();
 
+        // A reference into another unit can reach an abbreviation with more
+        // attributes than the buffer was sized for.
+        if (abbrev.attrs.len > attrs_buf.len) return bad();
         const attrs = attrs_buf[0..abbrev.attrs.len];
         for (attrs, abbrev.attrs) |*result_attr, attr| result_attr.* = .{
             .id = attr.id,

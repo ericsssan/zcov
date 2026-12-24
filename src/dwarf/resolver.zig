@@ -1,16 +1,17 @@
 //! Resolves PC addresses to source file:line locations using DWARF debug info,
 //! and enumerates all coverable lines from the DWARF line-number tables.
 //!
-//! Uses Zig's standard library (debug.Info) which supports ELF (Linux)
+//! Uses Zig's standard library (std.debug.Info) which supports ELF (Linux)
 //! and Mach-O (macOS) out of the box.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const branches = @import("../branches.zig");
 const cfg_binary = @import("../cfg/binary.zig");
-const debug = @import("std/debug.zig");
 const flow = @import("../cfg/flow.zig");
 const FunctionCoverage = @import("../coverage.zig").FunctionCoverage;
+/// Where the DWARF reader comes from: std, or on 0.17 the copy in `std/`.
+const debug = if (builtin.zig_version.minor < 18) @import("std/debug.zig") else std.debug;
 
 pub const ResolvedLocation = struct {
     /// Absolute or relative path to the source file.
@@ -57,7 +58,7 @@ pub fn resolveAddresses(
     var handle = try openBinary(io, bin_path);
     defer handle.dir.close(io);
     var info = try loadInfo(allocator, io, handle.path, &coverage);
-    defer info.deinit(allocator);
+    defer deinitDebugFile(&info, allocator, io);
 
     return resolvePcs(allocator, io, &info, slide, pcs);
 }
@@ -132,7 +133,7 @@ pub fn analyze(
     var handle = try openBinary(io, bin_path);
     defer handle.dir.close(io);
     var info = try loadInfo(allocator, io, handle.path, &coverage);
-    defer info.deinit(allocator);
+    defer deinitDebugFile(&info, allocator, io);
 
     // Locations of the blocks that actually executed.
     const hit_starts = if (pcs.len == 0)
@@ -329,7 +330,7 @@ fn openBinary(io: std.Io, bin_path: []const u8) !OpenedBinary {
 /// order; an address no debug info covers comes back as "<unknown>", line 0.
 ///
 /// This does its own compile-unit lookup instead of going through
-/// `debug.Info.resolveAddresses`, because that drops the compile unit's
+/// `std.debug.Info.resolveAddresses`, because that drops the compile unit's
 /// `DW_AT_comp_dir`: a relative directory entry (Linux builds of Zig's std and
 /// compiler_rt use `std`, `compiler_rt`) would come back relative and look
 /// like a project file. `sourcePath` is shared with `enumerateDwarf`, so a hit
@@ -716,7 +717,7 @@ const LineKey = struct {
     };
 };
 
-/// `debug.Info.load`, except on 32-bit hosts: there std's MachOFile does
+/// `std.debug.Info.load`, except on 32-bit hosts: there std's MachOFile does
 /// not compile, so load ELF directly and never reference the Mach-O path.
 fn loadInfo(gpa: std.mem.Allocator, io: std.Io, path: std.Build.Cache.Path, coverage: *debug.Coverage) debug.Info.LoadError!debug.Info {
     if (@sizeOf(usize) >= 8) return debug.Info.load(gpa, io, path, coverage, builtin.object_format, builtin.cpu.arch);
@@ -724,17 +725,27 @@ fn loadInfo(gpa: std.mem.Allocator, io: std.Io, path: std.Build.Cache.Path, cove
     var file = try path.root_dir.handle.openFile(io, path.sub_path, .{});
     defer file.close(io);
     var elf_file: debug.ElfFile = try .load(gpa, io, file, null, &.none);
-    errdefer elf_file.deinit(gpa);
+    errdefer deinitDebugFile(&elf_file, gpa, io);
     if (elf_file.dwarf == null) return error.MissingDebugInfo;
     try elf_file.dwarf.?.open(gpa, .{});
     return .{ .impl = .{ .elf = elf_file }, .coverage = coverage };
 }
 
+// Zig master added an I/O parameter when debug files moved to MemoryMap.
+fn deinitDebugFile(file: anytype, gpa: std.mem.Allocator, io: std.Io) void {
+    const File = @typeInfo(@TypeOf(file)).pointer.child;
+    if (@typeInfo(@TypeOf(File.deinit)).@"fn".param_types.len == 3) {
+        file.deinit(gpa, io);
+    } else {
+        file.deinit(gpa);
+    }
+}
+
 /// The executable's bytes, as already mapped by the debug-info loader.
 fn mappedBinary(info: *debug.Info) []const u8 {
     return switch (info.impl) {
-        .elf => |*ef| ef.mapped_file,
-        .macho => |*mf| mf.mapped_memory,
+        .elf => |*ef| if (@typeInfo(@TypeOf(ef.mapped_file)) == .pointer) ef.mapped_file else ef.mapped_file.memory,
+        .macho => |*mf| if (@hasField(debug.MachOFile, "mapped_file")) mf.mapped_file.memory else mf.mapped_memory,
     };
 }
 
