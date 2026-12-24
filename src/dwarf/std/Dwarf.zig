@@ -290,6 +290,8 @@ pub const CompileUnit = struct {
 
 const Func = struct {
     name: ?[*:0]const u8,
+    /// `DW_AT_decl_line`, used to repair the line table's function starts.
+    decl_line: ?u32,
     call_loc: ?CompileUnit.SrcLocCache.LineEntry,
     callees: Callees,
 
@@ -891,6 +893,7 @@ pub fn open(dwarf: *Dwarf, gpa: Allocator, opts: struct {
                     });
                     try cu.funcs.append(gpa, .{
                         .name = if (name) |n| n else null,
+                        .decl_line = decl_line,
                         .call_loc = call_loc,
                         .callees = undefined,
                     });

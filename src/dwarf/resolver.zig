@@ -10,8 +10,11 @@ const branches = @import("../branches.zig");
 const cfg_binary = @import("../cfg/binary.zig");
 const flow = @import("../cfg/flow.zig");
 const FunctionCoverage = @import("../coverage.zig").FunctionCoverage;
+/// Whether this is 0.17. Development builds of 0.18 sort below 0.18.0, so
+/// only the major and minor numbers are compared.
+const is_0_17 = builtin.zig_version.major == 0 and builtin.zig_version.minor < 18;
 /// Where the DWARF reader comes from: std, or on 0.17 the copy in `std/`.
-const debug = if (builtin.zig_version.minor < 18) @import("std/debug.zig") else std.debug;
+const debug = if (is_0_17) @import("std/debug.zig") else std.debug;
 
 pub const ResolvedLocation = struct {
     /// Absolute or relative path to the source file.
@@ -135,18 +138,25 @@ pub fn analyze(
     var info = try loadInfo(allocator, io, handle.path, &coverage);
     defer deinitDebugFile(&info, allocator, io);
 
+    const vaddrOf = struct {
+        fn f(pc: u64, s: i64) u64 {
+            return if (s >= 0) pc -| @as(u64, @intCast(s)) else pc + @as(u64, @intCast(-s));
+        }
+    }.f;
+
+    // Before any line is looked up: 0.17's line tables need repair.
+    if (is_0_17) {
+        // Loads every Mach-O object file that the blocks lie in.
+        for (block_pcs) |pc| _ = translate(&info, allocator, io, vaddrOf(pc, slide));
+        try repairFunctionStarts(allocator, io, &info);
+    }
+
     // Locations of the blocks that actually executed.
     const hit_starts = if (pcs.len == 0)
         try allocator.alloc(ResolvedLocation, 0)
     else
         try resolvePcs(allocator, io, &info, slide, pcs);
     defer freeLocations(allocator, hit_starts);
-
-    const vaddrOf = struct {
-        fn f(pc: u64, s: i64) u64 {
-            return if (s >= 0) pc -| @as(u64, @intCast(s)) else pc + @as(u64, @intCast(-s));
-        }
-    }.f;
 
     // Control flow of the instrumented functions, decoded from the machine
     // code. Best effort: without it every line falls back to address order.
@@ -992,6 +1002,72 @@ fn enumerateDwarf(
             const path = try sourcePath(allocator, cu, slc, entry.file) orelse continue;
             try out.append(allocator, .{ .file = path, .line = entry.line, .column = entry.column });
             try keys.append(allocator, .{ .obj = obj, .addr = addr });
+        }
+    }
+}
+
+/// Zig 0.17 can give the rows before a function's first statement a line from
+/// somewhere else, seen with generic functions: another function's, or one
+/// past the end of the file. The body's rows and `DW_AT_decl_line` are right.
+/// Put those leading rows back on the line of the body's opening brace, where
+/// a correct table (and 0.18) has them.
+fn repairFunctionStarts(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    info: *debug.Info,
+) error{OutOfMemory}!void {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var files: BodyLines = .empty;
+    switch (info.impl) {
+        .elf => |*ef| if (ef.dwarf) |*d| try repairDwarf(arena.allocator(), allocator, io, d, &files),
+        .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
+            const of = &(maybe_of.* catch continue);
+            try repairDwarf(arena.allocator(), allocator, io, &of.dwarf, &files);
+        },
+    }
+}
+
+/// Source path -> `branches.functionBodyLines` of that file.
+const BodyLines = std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, u32));
+
+fn repairDwarf(
+    arena: std.mem.Allocator,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    d: *debug.Dwarf,
+    files: *BodyLines,
+) error{OutOfMemory}!void {
+    for (d.compile_units.items(.compile_unit), 0..) |*cu, i| {
+        if (cu.funcs_by_pc.len == 0) continue;
+        if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, @fromBackingInt(i)) catch continue;
+        const slc = &cu.src_loc_cache.?;
+        const addrs = slc.line_table.keys();
+        const rows = slc.line_table.values();
+        // Only concrete functions: an inline instance starts inside its caller.
+        const top = @backingInt(cu.funcs_start);
+        for (cu.funcs_by_pc.items(.low_pc)[top..], cu.funcs_by_pc.items(.high_pc)[top..], cu.funcs_by_pc.items(.func)[top..]) |low, high, fi| {
+            const decl_line = cu.funcs.items[@backingInt(fi)].decl_line orelse continue;
+            var n = std.sort.lowerBound(u64, addrs, low, debug.Dwarf.order_u64);
+            if (n == addrs.len or addrs[n] != low) continue;
+            const first = rows[n];
+            if (first.isInvalid()) continue;
+            const path = try sourcePath(arena, cu, slc, first.file) orelse continue;
+            if (!std.mem.endsWith(u8, path, ".zig")) continue;
+            const file = try files.getOrPut(arena, path);
+            if (!file.found_existing) {
+                file.value_ptr.* = .empty;
+                if (std.Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src| {
+                    file.value_ptr.* = try branches.functionBodyLines(arena, src);
+                } else |_| {} // unreadable: keep the rows as they are
+            }
+            const line = file.value_ptr.get(decl_line) orelse continue;
+            if (line == first.line) continue;
+            while (n < addrs.len and addrs[n] < high) : (n += 1) {
+                const row = &rows[n];
+                if (row.isInvalid() or row.file != first.file or row.line != first.line) break;
+                row.line = line;
+            }
         }
     }
 }

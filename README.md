@@ -69,6 +69,11 @@ zig-cov supports these Zig versions, on Linux and macOS:
 CI builds and tests zig-cov with both. Newer development builds may not work.
 Build zig-cov with the same Zig version as the project you measure.
 
+The two versions compile the same code differently, so their reports for one
+project can differ: in whether test-body lines and test functions are measured,
+in per-line hit counts and in block totals. Compare coverage figures only
+between runs made with the same version.
+
 ```sh
 git clone https://github.com/ericsssan/zcov
 cd zcov
