@@ -319,14 +319,14 @@ const OpenedBinary = struct { dir: std.Io.Dir, path: std.Build.Cache.Path };
 
 fn openBinary(io: std.Io, bin_path: []const u8) !OpenedBinary {
     const dirname = std.fs.path.dirname(bin_path) orelse ".";
-    const dir_handle = try std.Io.Dir.openDirAbsolute(io, dirname, .{});
+    const dir_handle = try std.Io.Dir.cwd().openDir(io, dirname, .{});
     return .{
         .dir = dir_handle,
         .path = .{
             .root_dir = .{
                 .handle = dir_handle,
-                // Must be non-null so Cache.Path.toString() produces the full
-                // absolute path. With path=null, toString() emits only the
+                // Must be non-null so Cache.Path.toString() produces the whole
+                // path. With path=null, toString() emits only the
                 // basename, which can accidentally open a same-named directory
                 // in CWD and cause mmap(EINVAL) on macOS.
                 .path = dirname,
