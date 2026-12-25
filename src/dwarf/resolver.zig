@@ -27,6 +27,10 @@ pub const ResolvedLocation = struct {
 
 pub const ResolvedFunction = struct {
     file: []const u8,
+    /// `DW_AT_name`: the declaration's own name, without its containers.
+    decl_name: []const u8,
+    /// Entry address in the binary. Null when there is no entry counter.
+    address: ?u64,
     coverage: FunctionCoverage,
 };
 
@@ -218,7 +222,7 @@ pub fn analyze(
         const key = translate(&info, allocator, io, addr) orelse continue;
         const entry = try function_entries.getOrPut(allocator, key);
         if (!entry.found_existing) {
-            entry.value_ptr.* = .{ .name = f.name, .count = count };
+            entry.value_ptr.* = .{ .name = f.name, .count = count, .address = addr };
         } else {
             // A single physical entry must have a single counter.
             entry.value_ptr.count = null;
@@ -1094,11 +1098,13 @@ fn repairRows(rows: anytype, line: u32) void {
 const FunctionEntry = struct {
     name: []const u8,
     count: ?u32,
+    address: u64,
 };
 
 fn freeFunctions(allocator: std.mem.Allocator, functions: []ResolvedFunction) void {
     for (functions) |f| {
         allocator.free(f.file);
+        allocator.free(f.decl_name);
         allocator.free(f.coverage.name);
     }
     allocator.free(functions);
@@ -1113,6 +1119,7 @@ fn enumerateFunctions(
     errdefer {
         for (out.items) |f| {
             allocator.free(f.file);
+            allocator.free(f.decl_name);
             allocator.free(f.coverage.name);
         }
         out.deinit(allocator);
@@ -1162,8 +1169,12 @@ fn enumerateDwarfFunctions(
             errdefer allocator.free(file);
             const name = try allocator.dupe(u8, if (entry) |e| e.name else debug_name);
             errdefer allocator.free(name);
+            const decl_name = try allocator.dupe(u8, debug_name);
+            errdefer allocator.free(decl_name);
             try out.append(allocator, .{
                 .file = file,
+                .decl_name = decl_name,
+                .address = if (entry) |e| e.address else null,
                 .coverage = .{
                     .name = name,
                     .start_line = row.line,

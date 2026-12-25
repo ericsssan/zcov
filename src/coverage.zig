@@ -97,6 +97,197 @@ pub const CoverageData = struct {
     }
 };
 
+/// One function as one test binary has it.
+pub const FunctionRecord = struct {
+    binary: []const u8,
+    /// Entry address in `binary`; null when there is no entry counter.
+    address: ?u64,
+    /// The declaration's own name, without its containers.
+    decl_name: []const u8,
+    coverage: FunctionCoverage,
+
+    fn sameAs(a: FunctionRecord, b: FunctionRecord) bool {
+        if (a.coverage.start_line != b.coverage.start_line or a.address != b.address) return false;
+        if (!std.mem.eql(u8, a.coverage.name, b.coverage.name)) return false;
+        // Without an address there is nothing to tell binaries apart by, and
+        // nothing is counted.
+        return a.address == null or std.mem.eql(u8, a.binary, b.binary);
+    }
+
+    fn free(self: FunctionRecord, allocator: std.mem.Allocator) void {
+        allocator.free(self.binary);
+        allocator.free(self.decl_name);
+        allocator.free(self.coverage.name);
+    }
+};
+
+/// The length of a compiler-assigned `__func_123` style suffix at the start of
+/// `text`, or 0. The number differs from one test binary to the next.
+fn numberLength(text: []const u8) usize {
+    for ([_][]const u8{ "__func_", "__anon_", "__struct_", "__enum_", "__union_", "__opaque_" }) |prefix| {
+        if (!std.mem.startsWith(u8, text, prefix)) continue;
+        var end = prefix.len;
+        while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        if (end > prefix.len) return end;
+    }
+    return 0;
+}
+
+/// Whether `name` may name different functions in two test binaries, or two
+/// names one function: it carries a compiler-assigned number, or comptime
+/// arguments, which the compiler abbreviates and qualifies by module.
+fn isAmbiguous(name: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, name, '(') != null) return true;
+    for (0..name.len) |i| if (numberLength(name[i..]) > 0) return true;
+    return false;
+}
+
+fn withoutNumbers(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < name.len) {
+        const skip = numberLength(name[i..]);
+        if (skip > 0) {
+            i += skip;
+        } else {
+            try out.append(allocator, name[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Whether `long` is `short` behind more containers, as a file's functions are
+/// when two test binaries have it at different depths below their module roots.
+fn isQualified(long: []const u8, short: []const u8) bool {
+    return long.len > short.len and std.mem.endsWith(u8, long, short) and long[long.len - short.len - 1] == '.';
+}
+
+/// Turn the per-binary records of one file into its functions. Errs towards
+/// fewer hit, except where distinct functions share a name that carries no
+/// number (helper types inside generic type functions), which count as one:
+///
+/// - A function with an unambiguous name is one function in every binary.
+/// - Generic instances cannot be matched across binaries. Those of one
+///   declaration contribute as many hit functions as the one binary that hit
+///   the most, and every miss of every binary.
+///
+/// Caller owns the result and its names.
+fn mergeFunctions(allocator: std.mem.Allocator, records: []const FunctionRecord) ![]FunctionCoverage {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A fixed order, whatever order the captures were read in.
+    const sorted = try arena.dupe(FunctionRecord, records);
+    std.mem.sort(FunctionRecord, sorted, {}, struct {
+        fn lessThan(_: void, a: FunctionRecord, b: FunctionRecord) bool {
+            if (a.coverage.start_line != b.coverage.start_line) return a.coverage.start_line < b.coverage.start_line;
+            switch (std.mem.order(u8, a.binary, b.binary)) {
+                .eq => {},
+                else => |o| return o == .lt,
+            }
+            if ((a.address orelse 0) != (b.address orelse 0)) return (a.address orelse 0) < (b.address orelse 0);
+            return std.mem.lessThan(u8, a.coverage.name, b.coverage.name);
+        }
+    }.lessThan);
+
+    var out: std.ArrayList(FunctionCoverage) = .empty;
+
+    // Unambiguous names.
+    for (sorted) |r| {
+        const count = r.coverage.hit_count orelse continue;
+        if (isAmbiguous(r.coverage.name)) continue;
+        var name = r.coverage.name;
+        for (sorted) |other| {
+            if (other.coverage.start_line != r.coverage.start_line or other.coverage.hit_count == null) continue;
+            if (!isAmbiguous(other.coverage.name) and isQualified(name, other.coverage.name)) name = other.coverage.name;
+        }
+        for (out.items) |*f| {
+            if (f.start_line != r.coverage.start_line or !std.mem.eql(u8, f.name, name)) continue;
+            f.hit_count = @max(f.hit_count.?, count);
+            break;
+        } else try out.append(arena, .{ .name = name, .start_line = r.coverage.start_line, .hit_count = count });
+    }
+
+    // Generic instances, by declaration.
+    var declarations: std.ArrayList(std.ArrayList(FunctionRecord)) = .empty;
+    var indexes: std.StringHashMapUnmanaged(usize) = .empty;
+    for (sorted) |r| {
+        if (r.coverage.hit_count == null or !isAmbiguous(r.coverage.name)) continue;
+        const key = try std.fmt.allocPrint(arena, "{d}:{s}", .{ r.coverage.start_line, try withoutNumbers(arena, r.decl_name) });
+        const index = try indexes.getOrPut(arena, key);
+        if (!index.found_existing) {
+            index.value_ptr.* = declarations.items.len;
+            try declarations.append(arena, .empty);
+        }
+        try declarations.items[index.value_ptr.*].append(arena, r);
+    }
+    for (declarations.items) |instances| {
+        // `sorted` keeps each binary's instances together.
+        var most: []const FunctionRecord = &.{};
+        var most_hit: usize = 0;
+        var start: usize = 0;
+        while (start < instances.items.len) {
+            var end = start;
+            var hit: usize = 0;
+            while (end < instances.items.len and std.mem.eql(u8, instances.items[end].binary, instances.items[start].binary)) : (end += 1) {
+                if (instances.items[end].coverage.hit_count.? > 0) hit += 1;
+            }
+            if (hit > most_hit) {
+                most_hit = hit;
+                most = instances.items[start..end];
+            }
+            start = end;
+        }
+        for (most) |r| if (r.coverage.hit_count.? > 0) try out.append(arena, r.coverage);
+        for (instances.items) |r| if (r.coverage.hit_count.? == 0) try out.append(arena, r.coverage);
+    }
+    for (out.items) |*f| f.name = try withoutNumbers(arena, f.name);
+
+    // Unmeasured functions are listed, once per name.
+    for (sorted) |r| {
+        if (r.coverage.hit_count != null) continue;
+        const name = try withoutNumbers(arena, r.coverage.name);
+        for (out.items) |f| {
+            if (f.start_line == r.coverage.start_line and std.mem.eql(u8, f.name, name)) break;
+        } else try out.append(arena, .{ .name = name, .start_line = r.coverage.start_line, .hit_count = null });
+    }
+
+    // Consumers of LCOV and the like join records by name, so each is unique.
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    for (out.items) |*f| {
+        const base = f.name;
+        var n: usize = 1;
+        while (names.contains(f.name)) {
+            n += 1;
+            f.name = try std.fmt.allocPrint(arena, "{s}#{d}", .{ base, n });
+        }
+        try names.put(arena, f.name, {});
+    }
+
+    std.mem.sort(FunctionCoverage, out.items, {}, struct {
+        fn lessThan(_: void, a: FunctionCoverage, b: FunctionCoverage) bool {
+            if (a.start_line != b.start_line) return a.start_line < b.start_line;
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan);
+
+    const result = try allocator.alloc(FunctionCoverage, out.items.len);
+    var copied: usize = 0;
+    errdefer {
+        for (result[0..copied]) |f| allocator.free(f.name);
+        allocator.free(result);
+    }
+    for (out.items, result) |src, *dst| {
+        dst.* = src;
+        dst.name = try allocator.dupe(u8, src.name);
+        copied += 1;
+    }
+    return result;
+}
+
 /// Builder accumulates per-file line hit counts, then produces CoverageData.
 pub const Builder = struct {
     allocator: std.mem.Allocator,
@@ -106,8 +297,9 @@ pub const Builder = struct {
     /// well as address so that several test binaries, or repeated runs of one,
     /// merge into a union instead of being counted twice.
     block_map: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u64, bool)),
-    /// file_path → function records. Keys are borrowed from file_map.
-    function_map: std.StringHashMapUnmanaged(std.ArrayList(FunctionCoverage)) = .empty,
+    /// file_path → function records, one per function per test binary.
+    /// Keys are borrowed from file_map.
+    function_map: std.StringHashMapUnmanaged(std.ArrayList(FunctionRecord)) = .empty,
     /// file_path → lines whose status could not be settled.
     unsettled_map: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, void)),
 
@@ -144,7 +336,7 @@ pub const Builder = struct {
 
         var fit = self.function_map.valueIterator();
         while (fit.next()) |functions| {
-            for (functions.items) |f| self.allocator.free(f.name);
+            for (functions.items) |f| f.free(self.allocator);
             functions.deinit(self.allocator);
         }
         self.function_map.deinit(self.allocator);
@@ -210,7 +402,8 @@ pub const Builder = struct {
         return gop.value_ptr;
     }
 
-    pub fn recordFunction(self: *Builder, path: []const u8, record: FunctionCoverage) !void {
+    /// Record one function of one test binary. The builder copies the strings.
+    pub fn recordFunction(self: *Builder, path: []const u8, record: FunctionRecord) !void {
         _ = try self.getOrPutFile(path);
         // Reuse the path owned by file_map, including files with no settled lines.
         const key = self.file_map.getKey(path).?;
@@ -218,13 +411,19 @@ pub const Builder = struct {
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         const functions = gop.value_ptr;
         for (functions.items) |*f| {
-            if (f.start_line != record.start_line or !std.mem.eql(u8, f.name, record.name)) continue;
-            if (record.hit_count) |count| f.hit_count = @max(f.hit_count orelse 0, count);
+            // Another run of the same binary.
+            if (!f.sameAs(record)) continue;
+            if (record.coverage.hit_count) |count| f.coverage.hit_count = @max(f.coverage.hit_count orelse 0, count);
             return;
         }
-        const name = try self.allocator.dupe(u8, record.name);
-        errdefer self.allocator.free(name);
-        try functions.append(self.allocator, .{ .name = name, .start_line = record.start_line, .hit_count = record.hit_count });
+        var copy = record;
+        copy.binary = try self.allocator.dupe(u8, record.binary);
+        errdefer self.allocator.free(copy.binary);
+        copy.decl_name = try self.allocator.dupe(u8, record.decl_name);
+        errdefer self.allocator.free(copy.decl_name);
+        copy.coverage.name = try self.allocator.dupe(u8, record.coverage.name);
+        errdefer self.allocator.free(copy.coverage.name);
+        try functions.append(self.allocator, copy);
     }
 
     /// Produce the final CoverageData. Caller owns the result (call deinit).
@@ -290,24 +489,12 @@ pub const Builder = struct {
                 if (lc.hit_count > 0) summary.lines_hit += 1;
             }
 
-            const originals = if (self.function_map.get(path)) |list| list.items else &.{};
-            const functions = try self.allocator.alloc(FunctionCoverage, originals.len);
-            var copied: usize = 0;
+            const records = if (self.function_map.get(path)) |list| list.items else &.{};
+            const functions = try mergeFunctions(self.allocator, records);
             errdefer {
-                for (functions[0..copied]) |f| self.allocator.free(f.name);
+                for (functions) |f| self.allocator.free(f.name);
                 self.allocator.free(functions);
             }
-            for (originals, functions) |src, *dst| {
-                dst.* = src;
-                dst.name = try self.allocator.dupe(u8, src.name);
-                copied += 1;
-            }
-            std.mem.sort(FunctionCoverage, functions, {}, struct {
-                fn lessThan(_: void, a: FunctionCoverage, b: FunctionCoverage) bool {
-                    if (a.start_line != b.start_line) return a.start_line < b.start_line;
-                    return std.mem.lessThan(u8, a.name, b.name);
-                }
-            }.lessThan);
 
             try files.ensureUnusedCapacity(self.allocator, 1);
             const file: FileCoverage = .{
@@ -545,4 +732,55 @@ test "Builder counts unsettled lines that no run reported" {
     defer cov.deinit();
     try std.testing.expectEqual(@as(u32, 2), cov.summary.lines_unsettled);
     try std.testing.expectEqual(@as(u32, 1), cov.summary.lines_found);
+}
+
+fn testRecord(binary: []const u8, address: u64, name: []const u8, decl_name: []const u8, hits: u32) FunctionRecord {
+    return .{ .binary = binary, .address = address, .decl_name = decl_name, .coverage = .{ .name = name, .start_line = 1, .hit_count = hits } };
+}
+
+fn expectFunctions(records: []const FunctionRecord, found: usize, hit: usize) !void {
+    var bldr = Builder.init(std.testing.allocator);
+    defer bldr.deinit();
+    for (records) |r| try bldr.recordFunction("g.zig", r);
+    var cov = try bldr.build();
+    defer cov.deinit();
+    try std.testing.expectEqual(found, cov.summary.functions_found);
+    try std.testing.expectEqual(hit, cov.summary.functions_hit);
+    for (cov.files[0].functions, 0..) |f, i| {
+        for (cov.files[0].functions[i + 1 ..]) |g| try std.testing.expect(!std.mem.eql(u8, f.name, g.name));
+    }
+}
+
+test "one generic instance under two numbers is listed once" {
+    try expectFunctions(&.{
+        testRecord("a", 1, "g.pick__func_959", "pick__func_959", 1),
+        testRecord("b", 1, "g.pick__func_962", "pick__func_962", 1),
+    }, 1, 1);
+}
+
+test "a missed instance survives another with its number" {
+    try expectFunctions(&.{
+        testRecord("a", 1, "g.val__func_960", "val__func_960", 1),
+        testRecord("b", 1, "g.val__func_960", "val__func_960", 0),
+    }, 2, 1);
+}
+
+test "instances of one binary stay apart, and its runs are one" {
+    const records = [_]FunctionRecord{
+        testRecord("a", 1, "g.G(.{ ... }).m", "m", 0),
+        testRecord("a", 2, "g.G(.{ ... }).m", "m", 1),
+        testRecord("a", 1, "g.G(.{ ... }).m", "m", 0),
+    };
+    try expectFunctions(&records, 2, 1);
+}
+
+test "a function under two module paths is one function" {
+    try expectFunctions(&.{
+        testRecord("a", 1, "sub.x.foo", "foo", 0),
+        testRecord("b", 1, "x.foo", "foo", 1),
+    }, 1, 1);
+    try expectFunctions(&.{
+        testRecord("a", 1, "x.A.foo", "foo", 0),
+        testRecord("a", 2, "x.B.foo", "foo", 1),
+    }, 2, 1);
 }

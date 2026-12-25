@@ -621,7 +621,12 @@ fn processZcovFile(
     for (analysis.functions) |function| {
         if (!filter.accept(function.file)) continue;
         if (tests) |t| if (try t.contains(function.file, function.coverage.start_line)) continue;
-        try builder.recordFunction(function.file, function.coverage);
+        try builder.recordFunction(function.file, .{
+            .binary = data.bin_path,
+            .address = function.address,
+            .decl_name = function.decl_name,
+            .coverage = function.coverage,
+        });
     }
 
     for (analysis.coverable) |loc| {
