@@ -49,6 +49,12 @@ pub fn build(b: *std.Build) !void {
         });
         for (walk.foreign.items) |line| std.debug.print("           {s}\n", .{line});
     }
+    // An optimised build removes, merges and moves code, so a line-table row
+    // says less about its line. See README, Limitations.
+    if (walk.optimised != 0) std.debug.print(
+        "zig-cov: note: line figures are approximate for {d} test compile(s) built with optimisation\n",
+        .{walk.optimised},
+    );
 }
 
 const Walk = struct {
@@ -58,6 +64,8 @@ const Walk = struct {
     seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty,
     /// "name (target)" of each test compile left alone for its target.
     foreign: std.ArrayList([]const u8) = .empty,
+    /// Instrumented test compiles that are not Debug builds.
+    optimised: usize = 0,
 };
 
 fn instrumentTests(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
@@ -122,7 +130,13 @@ fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
         return;
     }
 
-    const rt_path = walk.rt_path orelse return;
+    const optimised = (compile.root_module.optimize orelse .debug) != .debug;
+    const rt_path = walk.rt_path orelse {
+        // The manual setup: `fuzz` says the project instrumented this one.
+        if (optimised and compile.root_module.fuzz == true) walk.optimised += 1;
+        return;
+    };
+    if (optimised) walk.optimised += 1;
 
     // A copy of the root module, used by this test alone. The root module is
     // often shared: in the `zig init` template the exe's tests use the exe's

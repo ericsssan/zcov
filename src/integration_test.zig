@@ -317,6 +317,17 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked ({s})\n", .{ step, marked, mode });
     }
 
+    // An optimised build is noted as approximate, with the wrapper
+    // (shared-module) and with the manual setup (accuracy); a Debug one is not.
+    for ([_][]const u8{ build_options.shared_module_dir, build_options.accuracy_dir }) |dir| {
+        for ([_][]const u8{ "Debug", "ReleaseSafe" }) |mode| {
+            const optimised = !std.mem.eql(u8, mode, "Debug");
+            check(try notesOptimised(gpa, io, init.environ_map, cli, dir, mode) == optimised, "the note about approximate line figures is for optimised builds only");
+        }
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] an optimised build is noted as having approximate line figures\n", .{step});
+
     // Step 17: a project with nothing added to its build.zig is measured by
     // `zig-cov test` alone. It has two test binaries; both must be instrumented,
     // and the wrapper build script zig-cov writes into the project must be gone
@@ -643,6 +654,35 @@ fn checkLostCaptures(
             check(contains(result.stderr, "2 coverage capture(s) were lost"), "a capture that cannot be written must count as lost");
         }
     }
+}
+
+/// Whether `zig-cov test`, building `project_dir` in `mode`, says that line
+/// figures are approximate.
+fn notesOptimised(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    project_dir: []const u8,
+    mode: []const u8,
+) !bool {
+    const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project_dir});
+    defer gpa.free(project_arg);
+    const optimize_arg = try std.fmt.allocPrint(gpa, "-Doptimize={s}", .{mode});
+    defer gpa.free(optimize_arg);
+    var env = try cliEnv(gpa, parent_env);
+    defer env.deinit();
+    const result = try std.process.run(gpa, io, .{
+        .argv = &.{ cli, "test", project_arg, "--", optimize_arg, "-j4" },
+        .environ_map = &env,
+    });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("[zig-cov stderr]\n{s}\n", .{result.stderr});
+        fail("zig-cov test failed");
+    }
+    return contains(result.stderr, "line figures are approximate");
 }
 
 /// Run `zig-cov report` from a directory above the test binary, naming the
@@ -1267,7 +1307,7 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
 }
 
 /// Build and run test/accuracy with coverage, report it the way `zig-cov`
-/// does, and compare every `//@H` / `//@M` line. Returns how many were judged.
+/// does, and compare every `//@H` / `//@M` / `//@U` line. Returns how many were judged.
 fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8, mode: []const u8) !usize {
     const tag = try std.fmt.allocPrint(gpa, "accuracy-{s}", .{mode});
     defer gpa.free(tag);
@@ -1309,7 +1349,8 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
 
     var judged: usize = 0;
     var failures: usize = 0;
-    for ([_][]const u8{ "src/cases.zig", "src/root.zig" }) |rel| {
+    for ([_][]const u8{ "src/cases.zig", "src/root.zig", "src/shared.zig" }) |rel| {
+        if (std.mem.eql(u8, rel, "src/shared.zig") and !std.mem.eql(u8, mode, "Debug")) continue;
         const src_path = try std.fs.path.join(gpa, &.{ build_options.accuracy_dir, rel });
         defer gpa.free(src_path);
         const src = try std.Io.Dir.cwd().readFileAlloc(io, src_path, gpa, .limited(1 << 20));
@@ -1324,15 +1365,17 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
             n += 1;
             const want_hit = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@H");
             const want_miss = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@M");
-            if (!want_hit and !want_miss) continue;
+            // Ran, but may be left out as not settled.
+            const want_unmissed = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@U");
+            if (!want_hit and !want_miss and !want_unmissed) continue;
             const hits = lines.get(n) orelse 0;
             // An optimised build folds or drops some lines, and the analysis
             // leaves out what it cannot settle; there only a wrong verdict
             // counts. A Debug build must report every line that ran.
             const absent = !lines.contains(n);
-            if (absent and !std.mem.eql(u8, mode, "Debug")) continue;
+            if (absent and (want_unmissed or !std.mem.eql(u8, mode, "Debug"))) continue;
             judged += 1;
-            if (want_hit and hits == 0) {
+            if ((want_hit or want_unmissed) and hits == 0) {
                 std.debug.print("  {s}:{d} ran but is reported {s}: {s}\n", .{ rel, n, if (lines.contains(n)) "missed" else "absent", std.mem.trim(u8, text, " ") });
                 failures += 1;
             } else if (want_miss and hits > 0) {

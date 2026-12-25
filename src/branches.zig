@@ -108,15 +108,6 @@ pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Au
     // Offsets of the newlines, to turn a token's offset into its line.
     var newlines: std.ArrayList(usize) = .empty;
     for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
-    const lineOf = struct {
-        fn f(breaks: []const usize, offset: usize) u32 {
-            return @intCast(std.sort.lowerBound(usize, breaks, offset, struct {
-                fn order(a: usize, b: usize) std.math.Order {
-                    return std.math.order(a, b);
-                }
-            }.order) + 1);
-        }
-    }.f;
     for (0..tree.nodes.len) |i| {
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (tree.nodeTag(node) != .fn_decl) continue;
@@ -128,6 +119,49 @@ pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Au
         );
     }
     return out;
+}
+
+/// The lines where a line-table row in shared code can pass for the line's own:
+/// the body of a `switch`'s `else` prong, whose last line the join after the
+/// switch carries, and the right side of an `and` or `or`, whose line the code
+/// that runs when it is skipped carries.
+/// Allocates the result and the parse tree with `arena`.
+pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, void) {
+    var out: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    const tree = try std.zig.Ast.parse(arena, source, .{});
+    var newlines: std.ArrayList(usize) = .empty;
+    for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
+    for (0..tree.nodes.len) |i| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
+        var first: u32 = undefined;
+        var last: u32 = undefined;
+        switch (tree.nodeTag(node)) {
+            .bool_and, .bool_or => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                first = lineOf(newlines.items, tree.tokenStart(tree.firstToken(rhs)));
+                last = lineOf(newlines.items, tree.tokenStart(tree.lastToken(rhs)));
+                // A line that also holds the left side runs with it.
+                if (first == lineOf(newlines.items, tree.tokenStart(tree.lastToken(lhs)))) first += 1;
+            },
+            else => {
+                const case = tree.fullSwitchCase(node) orelse continue;
+                if (case.ast.values.len != 0) continue;
+                first = lineOf(newlines.items, tree.tokenStart(tree.firstToken(case.ast.target_expr)));
+                last = lineOf(newlines.items, tree.tokenStart(tree.lastToken(case.ast.target_expr)));
+            },
+        }
+        while (first <= last) : (first += 1) try out.put(arena, first, {});
+    }
+    return out;
+}
+
+/// The 1-based line of `offset`, given the offsets of the newlines.
+fn lineOf(newlines: []const usize, offset: usize) u32 {
+    return @intCast(std.sort.lowerBound(usize, newlines, offset, struct {
+        fn order(a: usize, b: usize) std.math.Order {
+            return std.math.order(a, b);
+        }
+    }.order) + 1);
 }
 
 /// A 1-based source position, as DWARF line tables give it.
@@ -463,4 +497,32 @@ test "functionBodyLines keys on the line the declaration starts on" {
     try std.testing.expectEqual(2, lines.count());
     try std.testing.expectEqual(3, lines.get(2).?);
     try std.testing.expectEqual(8, lines.get(6).?);
+}
+
+test "sharedCodeLines: else prongs and the right sides of and and or" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const lines = try sharedCodeLines(arena.allocator(),
+        \\fn f(a: bool, b: bool, n: u8) void {
+        \\    if (a and
+        \\        b or
+        \\        a) g();
+        \\    if (a and b) g();
+        \\    switch (n) {
+        \\        0 => {
+        \\            g();
+        \\        },
+        \\        else => {
+        \\            g();
+        \\        },
+        \\    }
+        \\}
+    );
+    for (1..15) |line| {
+        const want = switch (line) {
+            3, 4, 10, 11, 12 => true,
+            else => false,
+        };
+        try std.testing.expectEqual(want, lines.contains(@intCast(line)));
+    }
 }

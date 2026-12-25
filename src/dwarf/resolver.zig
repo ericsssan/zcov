@@ -270,6 +270,7 @@ pub fn analyze(
     defer allocator.free(row_regions);
     const states = try attributeRows(allocator, exec_keys.items, block_keys.items, coverable_keys.items, flow_input, row_regions);
     defer allocator.free(states);
+    if (flow_input) |fl| try doubtSharedRows(allocator, io, fl.result, coverable, states, row_regions);
     if (flow_input) |fl| try settleChoices(allocator, fl.result, coverable, states, row_regions);
 
     // The first line each counter block really executes, which tells which
@@ -519,6 +520,92 @@ fn findBodyEntries(
 }
 
 const FlowInput = struct { result: flow.Result, spans: []const Span };
+
+/// A line-table row says where an instruction came from, not that the line ran.
+/// Code with no source of its own (the join after an `else` prong, the test of
+/// an `and`'s result) carries the line written last, and runs when that line
+/// did not. So on the lines where that happens (`branches.sharedCodeLines`), a
+/// function with rows of a line in code not shown to have run keeps its rows in
+/// code that did run only if each of the former is in a block dominated by one
+/// of the latter. A call leads to its error path; a join does not lead back to
+/// the prong before it. The rows that fail this become `unknown`.
+///
+/// Not applied to other lines: a `defer`'s copies sit on paths that do not
+/// dominate one another, and would all be left unsettled.
+fn doubtSharedRows(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    result: flow.Result,
+    coverable: []const ResolvedLocation,
+    states: []RowState,
+    row_regions: []const u32,
+) !void {
+    // Parsed once per file, and only for files with a line in question.
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var files: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, void)) = .empty;
+
+    // Rows of one line in one function, next to each other.
+    var order: std.ArrayList(u32) = .empty;
+    defer order.deinit(allocator);
+    for (row_regions, coverable, 0..) |region, row, i| {
+        if (region != no_region and row.line != 0 and states[i] != .inherited) try order.append(allocator, @intCast(i));
+    }
+    const Ctx = struct {
+        result: flow.Result,
+        coverable: []const ResolvedLocation,
+        row_regions: []const u32,
+
+        fn compare(c: @This(), a: u32, b: u32) std.math.Order {
+            const fa = c.result.regions[c.row_regions[a]].function;
+            const fb = c.result.regions[c.row_regions[b]].function;
+            if (fa != fb) return std.math.order(fa, fb);
+            if (c.coverable[a].line != c.coverable[b].line) return std.math.order(c.coverable[a].line, c.coverable[b].line);
+            return std.mem.order(u8, c.coverable[a].file, c.coverable[b].file);
+        }
+
+        fn lessThan(c: @This(), a: u32, b: u32) bool {
+            return c.compare(a, b) == .lt;
+        }
+    };
+    const ctx: Ctx = .{ .result = result, .coverable = coverable, .row_regions = row_regions };
+    std.mem.sort(u32, order.items, ctx, Ctx.lessThan);
+
+    var start: usize = 0;
+    while (start < order.items.len) {
+        var end = start + 1;
+        while (end < order.items.len and ctx.compare(order.items[start], order.items[end]) == .eq) end += 1;
+        const rows = order.items[start..end];
+        start = end;
+
+        const led_to = for (rows) |row| {
+            const region = row_regions[row];
+            if (states[row] == .hit or !result.reachable(region)) continue;
+            for (rows) |other| {
+                if (states[other] == .hit and result.dominates(row_regions[other], region)) break;
+            } else break false;
+        } else true;
+        if (led_to) continue;
+        const first = coverable[rows[0]];
+        const file = try files.getOrPut(arena, first.file);
+        if (!file.found_existing) {
+            // A source that cannot be read or parsed leaves its rows as they are.
+            file.value_ptr.* = if (std.Io.Dir.cwd().readFileAllocOptions(
+                io,
+                first.file,
+                arena,
+                std.Io.Limit.limited(8 * 1024 * 1024),
+                .of(u8),
+                0,
+            )) |src| try branches.sharedCodeLines(arena, src) else |_| .empty;
+        }
+        if (!file.value_ptr.contains(first.line)) continue;
+        for (rows) |row| {
+            if (states[row] == .hit) states[row] = .unknown;
+        }
+    }
+}
 
 /// Marks as hit the lines that certainly ran although no single block of
 /// theirs did: for each set of regions at least one of which ran (see

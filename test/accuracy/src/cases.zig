@@ -1,6 +1,8 @@
 // Accuracy cases. Every line marked //@H ran and must be reported hit; every
-// line marked //@M never ran and must not be. Unmarked lines are not judged.
-// The tests in root.zig decide what runs; keep the two files in step.
+// line marked //@M never ran and must not be. A line marked //@U ran and may
+// be left out as not settled, but must not be reported missed. Unmarked lines
+// are not judged. The tests in root.zig decide what runs; keep the two files in
+// step.
 
 fn mayFail(x: i32) !i32 {
     if (x < 0) return error.Negative; //@H

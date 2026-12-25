@@ -19,6 +19,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 - A release test build such as `ReleaseSmall` keeps its debug info under the wrapper, unless the project sets `strip = true`.
 - A run step that uses a test binary and calls `clearEnvironment()` no longer loses its coverage under the wrapper. With the optional setup, the `.zcov` it leaves in the project directory is reported.
 - With the optional setup, tests built for another target are listed as not measured. This fails the GitHub Action's `fail-under` once it uses a release with this change.
+- In Debug builds, lines of a multi-line `switch` `else` prong and of the right side of a multi-line `and` or `or` that never ran are no longer reported as run. Where the counters cannot show that such a line ran, it is now left out as not settled. (Part of [#70](https://github.com/ericsssan/zcov/issues/70))
+- `zig-cov test` notes that line figures are approximate when a test is built with optimisation.
 
 ## [0.4.0] - 2026-12-25
 

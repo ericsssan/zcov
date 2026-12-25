@@ -1,7 +1,8 @@
-// Drives src/cases.zig. Every statement in these test bodies runs, so each is
+// Drives src/cases.zig and src/shared.zig. Every statement in these test bodies runs, so each is
 // marked //@H: a `try` that succeeds must not hide the lines after it.
 const std = @import("std");
 const cases = @import("cases.zig");
+const shared = @import("shared.zig");
 const expectEqual = std.testing.expectEqual;
 
 test "try and defer" {
@@ -28,4 +29,14 @@ test "switch prongs whose first statement has a counter" {
     try expectEqual(@as(i32, -1), cases.prongGuardTaken(0x74, 1)); //@H
     try expectEqual(@as(i32, 1), cases.prongDefer(0x74, 5)); //@H
     try expectEqual(@as(i32, 2), try cases.prongErrdefer(0x74, 1)); //@H
+}
+
+test "code shared between paths" {
+    shared.elseLast(0); //@H
+    try expectEqual(@as(u32, 7), shared.elseValue(0)); //@H
+    const s: shared.Triple = .{ .x = 0, .y = 9, .z = 9 };
+    try expectEqual(@as(u32, 0), shared.andSkipped(&s)); //@H
+    try expectEqual(true, shared.orSkipped(&s)); //@H
+    try expectEqual(@as(u32, 1), shared.andRun(&s)); //@H
+    try expectEqual(false, shared.orRun(&s)); //@H
 }
