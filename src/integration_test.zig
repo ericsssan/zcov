@@ -428,6 +428,25 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] a module shared by an exe and two test binaries links once per test and leaves the exe alone\n", .{step});
 
+    // Functions of several test binaries are matched up without ever counting
+    // one that did not run.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "two-binaries.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.two_binaries_dir, lcov_path);
+        check(code == 0, "zig-cov test on the two-binaries project exited non-zero");
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, lcov_path, gpa, .limited(1024 * 1024));
+        defer gpa.free(text);
+        const generics = lcovRecord(text, "src/g.zig");
+        check(contains(generics, "FNF:3\nFNH:2\n"), "two-binaries: expected pick once and two instances of val, one of them missed");
+        check(contains(generics, "FNDA:1,g.pick\n"), "two-binaries: the instance both binaries run must be listed once");
+        check(std.mem.count(u8, generics, "FNDA:0,g.val") == 1 and std.mem.count(u8, generics, "FNDA:1,g.val") == 1, "two-binaries: the instance that never ran must stay a miss");
+        const shared = lcovRecord(text, "src/sub/x.zig");
+        check(std.mem.count(u8, shared, "x.foo\n") == 2 and !contains(shared, "sub.x.foo"), "two-binaries: a function under two module paths must be listed once");
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] functions shared by test binaries are counted once and no miss is lost\n", .{step});
+
     // Step 22: a build.zig with the optional setup that calls b.lazyImport is
     // run directly; under the wrapper it would not compile.
     {
@@ -717,6 +736,17 @@ fn runCli(
     };
 }
 
+/// The LCOV record of the file whose path ends in `path`.
+fn lcovRecord(text: []const u8, path: []const u8) []const u8 {
+    var records = std.mem.splitSequence(u8, text, "end_of_record\n");
+    while (records.next()) |record| {
+        const at = std.mem.indexOf(u8, record, "SF:") orelse continue;
+        const end = std.mem.indexOfScalarPos(u8, record, at, '\n') orelse continue;
+        if (std.mem.endsWith(u8, record[at..end], path)) return record;
+    }
+    fail("a file is missing from the LCOV report");
+}
+
 /// The parent environment with the zig running this build first on PATH, since
 /// zig-cov finds zig on PATH.
 fn cliEnv(gpa: std.mem.Allocator, parent_env: *std.process.Environ.Map) !std.process.Environ.Map {
@@ -993,13 +1023,13 @@ fn checkFunctionCoverage(
     };
     for (analysis.functions) |f| {
         if (std.mem.endsWith(u8, f.file, "/src/pair.zig")) {
-            try pair.recordFunction(f.file, f.coverage);
+            try recordFunction(&pair, capture.bin_path, f);
         } else if (std.mem.endsWith(u8, f.file, "/src/generic.zig")) {
-            try generic.recordFunction(f.file, f.coverage);
+            try recordFunction(&generic, capture.bin_path, f);
         } else if (std.mem.endsWith(u8, f.file, "/src/advanced.zig") or
             std.mem.endsWith(u8, f.file, "/src/unmeasured.zig"))
         {
-            try advanced.recordFunction(f.file, f.coverage);
+            try recordFunction(&advanced, capture.bin_path, f);
         }
     }
 
@@ -1046,6 +1076,15 @@ fn checkFunctionCoverage(
     try json.write(gpa, &output.writer, &advanced_data, .{});
     check(contains(output.written(), "\"name\": \"onlyInline\", \"line\": 24, \"hits\": null"), "JSON reports the inline call site as unmeasured");
     check(contains(output.written(), "\"name\": \"withoutCounter\", \"line\": 1, \"hits\": null"), "JSON reports the function without an entry counter as unmeasured");
+}
+
+fn recordFunction(builder: *coverage_mod.Builder, binary: []const u8, f: resolver.ResolvedFunction) !void {
+    try builder.recordFunction(f.file, .{
+        .binary = binary,
+        .address = f.address,
+        .decl_name = f.decl_name,
+        .coverage = f.coverage,
+    });
 }
 
 /// Each function of test/function-coverage/src/generic.zig starts on its own

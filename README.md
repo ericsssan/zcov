@@ -453,7 +453,16 @@ In supported Debug test binaries, zig-cov matches a concrete DWARF function
 range and its linked symbol to an entry counter. Coverage uses the observed
 8-bit entry count, which wraps at 256. When reports combine runs of the same
 function, they keep the largest observed count. Linkage names distinguish
-functions with the same source name and separately emitted generic instances.
+functions with the same source name and separately emitted generic instances,
+less the compiler's numbers (`__func_123`); a repeated name gets `#2`.
+
+Generic instances, and methods of generic types, cannot be matched across test
+binaries: each binary numbers them differently, and the debug information does
+not record their comptime arguments. For the instances of one declaration, a
+report counts as many hit as the one binary that hit the most, and every miss
+of every binary. So the function figure can be lower than the truth, not higher:
+an instance run by one test binary and only compiled into another is listed as
+both hit and missed, and instances hit by different binaries can be counted once.
 
 Functions without an identifiable entry counter and inline instances are
 unmeasured. Inline instances are listed at their DWARF call sites. LCOV
@@ -622,6 +631,10 @@ zig build bench
   - In optimised builds, a loop header or a `return` that the optimiser merged into neighbouring code can read as missed.
   - Zig's debug info for inline calls sometimes files a line under the wrong source file. Rows that point past the end of a file are dropped; the rest cannot be detected.
   - Functions that are never referenced are not compiled, so their files or lines are absent rather than 0%.
+  - Zig 0.17.1 and 0.18 can report lines as run that never ran ([#70](https://github.com/ericsssan/zcov/issues/70)):
+    - A multi-line `else` prong of a `switch` that no later line follows (last in its function, used as a value, or in a loop).
+    - Later conditions of a multi-line `and`/`or` that short-circuited (Debug).
+    - A one-line `if` body compiled to a select (ReleaseSafe).
   - A function zig-cov cannot decode (an architecture other than AArch64 or x86-64, or an instruction its decoder does not know) falls back to address order, where a line is hit if the last counter before it ran. That method has the old errors: lines after a successful `try` read as missed, and lines after code that left early can read as hit.
 
   On a hand-labelled fixture of 164 lines (Debug, identical on macOS and Linux, AArch64 and x86-64), zig-cov misreports one line, a loop body that ran exactly 256 times, and leaves out 16 it cannot settle, 13 of them in switch prongs. Address order alone misreported 34, 7 of them untested lines reported as covered. The integration test pins these cases (`test/accuracy`).
