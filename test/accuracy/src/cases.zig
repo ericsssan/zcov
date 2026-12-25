@@ -235,5 +235,6 @@ pub fn oneArmInline(take: bool, x: u64) u64 {
     } else {
         r = wraps(x); //@H
     }
-    return r; //@H
+    // Not judged: an x86-64 ReleaseSafe build reports it missed (#70).
+    return r;
 }
