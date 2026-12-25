@@ -243,7 +243,9 @@ unit_tests.root_module.addObjectFile(.{ .cwd_relative = "<path to zig-cov-rt.o>"
 ### Optional: choosing what gets instrumented
 
 Every step with `kind == .test` that any top-level step depends on is
-instrumented, including tests from dependencies that your steps pull in. If
+instrumented, including tests from dependencies that your steps pull in. A run
+step that has its own environment (`clearEnvironment()`) also gets
+`ZIG_COV_DIR` and `ZIG_COV_LOCK`. If
 you want to choose for yourself (for instance to leave one test binary
 uninstrumented), configure coverage manually. When `build.zig` contains the
 exact string literal `"coverage-rt"` outside comments, zig-cov bypasses the
@@ -329,7 +331,7 @@ that ran, then exits with `zig build test`'s exit code, so CI still goes red.
 | Code | Meaning |
 |------|---------|
 | `0` | Tests passed and coverage met `--fail-under` (if given) |
-| `1` | Line coverage is below `--fail-under` (any `--format`) |
+| `1` | Line coverage is below `--fail-under`, or `--fail-under` was given and a capture was lost (any `--format`) |
 | `n` | `zig build test` failed and exited with code `n`; this is `zig build`'s own exit code, passed through unchanged (normally `1`) |
 | `128+n` | `zig build test` was killed by signal `n` |
 | `125` | zig-cov itself failed: bad arguments, I/O error, no coverage data, `zig build` stopped or ended in an unknown way, or an internal error |
@@ -340,12 +342,34 @@ the same as zig-cov's own codes. Read the log to tell them apart.
 
 A test failure takes precedence over `--fail-under`.
 
+### Lost coverage
+
+A threshold is not met by figures that leave out a test binary, so zig-cov
+warns, and fails `--fail-under`, when:
+
+- a `.zcov` file cannot be read or resolved, including one whose test binary has
+  no debug info (`strip`, or `ReleaseSmall`);
+- a test process writes its `.zcov` into the project directory instead of
+  zig-cov's own, as happens with the optional setup when a run step calls
+  `clearEnvironment()`. Under the wrapper, zig-cov puts its variables back into
+  such an environment, so nothing is lost.
+
+This does not find everything. A single stripped module inside an otherwise
+debuggable test binary is left out without a warning, and so is a capture
+written to any other directory. Tests built for another target are listed but
+do not fail `--fail-under`.
+
 ### Generate a report from existing .zcov files
 
 ```sh
 zig-cov report coverage-1234.zcov
 zig-cov report --format=lcov *.zcov
 ```
+
+`report` does not detect captures from different builds. Given old and new
+`.zcov` files it merges them, and if a test binary was rebuilt at the same path
+it reads the old capture against the new binary. Pass only the files of one
+build.
 
 ### Options
 
@@ -591,16 +615,16 @@ The tests run once for the summary, the annotations and `fail-under`. A
 separate run and can differ if your tests are not deterministic.
 
 The step fails if the tests fail, coverage is below `fail-under`, no line was
-measured, zig-cov says a capture could not be written or read, or the download
+measured, zig-cov says a capture was lost, or the download
 does not match the checksum committed in
 [`action/SHA256SUMS`](action/SHA256SUMS). Tests built for a target other than
 the runner's are not measured: that fails the step if `fail-under` is set, and
-is a warning otherwise. This relies on zig-cov listing them, which it only does
-without the manual setup: if your build.zig wires up `coverage-rt` itself, such
-tests can be left out with no warning.
+is a warning otherwise. This relies on zig-cov listing them. With the manual
+setup, the pinned release does not, and a later one cannot for a build.zig that
+calls `b.lazyImport`.
 That is not every way coverage can go wrong: some lines that did not run can be
-reported as run, and a test binary that leaves no usable capture can be left
-out of the totals without a warning
+reported as run, and some lost coverage is not detected (see
+[Lost coverage](#lost-coverage))
 ([#70](https://github.com/ericsssan/zcov/issues/70), and
 [Limitations](#limitations)).
 

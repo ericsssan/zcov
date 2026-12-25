@@ -134,6 +134,9 @@ pub fn build(b: *std.Build) void {
     itest_options.addOptionPathUntracked("lazy_import_dir", b.path("test/lazy-import"));
     // Tests built for the host and for a target that cannot run here.
     itest_options.addOptionPathUntracked("foreign_target_dir", b.path("test/foreign-target"));
+    // Coverage lost to a cleared environment, a stripped binary or another target.
+    itest_options.addOptionPathUntracked("lost_captures_dir", b.path("test/lost-captures"));
+    itest_options.addOptionPathUntracked("manual_lost_dir", b.path("test/manual-lost"));
     itest_options.addOptionPathUntracked("import_cycle_dir", b.path("test/import-cycle"));
     itest_options.addOptionPathUntracked("c_source_dir", b.path("test/c-source"));
     // The CLI itself, for end-to-end runs. The test copies it next to

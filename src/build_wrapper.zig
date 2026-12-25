@@ -13,12 +13,12 @@
 //! same settings the README's manual setup uses.
 //!
 //! A project that already has the manual setup keeps it. zig-cov runs such a
-//! build.zig directly, without this script; if it gets here anyway (the option
-//! is declared in a way zig-cov's scan of build.zig misses), its build function has
-//! already seen `-Dcoverage=true` and the runtime path and instrumented what it
-//! chose to, so this script changes nothing. A build.zig that calls
-//! `b.lazyImport` cannot run under this script at all: std compares the
-//! caller's `@This()` with the build script's root, which is now this file.
+//! build.zig directly, and uses this script only to configure it once more and
+//! list the tests built for another target. Its build function has already
+//! seen `-Dcoverage=true` and the runtime path and instrumented what it chose
+//! to, so this script changes nothing. A build.zig that calls `b.lazyImport`
+//! cannot run under this script at all: std compares the caller's `@This()`
+//! with the build script's root, which is now this file.
 
 const std = @import("std");
 const project = @import("build.zig");
@@ -30,14 +30,17 @@ pub fn build(b: *std.Build) !void {
     // Zig 0.18 moved these from `Build` to `Build.Package`.
     const pkg = if (@hasField(std.Build, "package")) b.package else b;
     const options = &pkg.available_options_map;
-    if (options.contains("coverage-rt")) return;
-
-    // Declare the two options ourselves so `zig build` accepts them.
-    if (!options.contains("coverage")) _ = b.option(bool, "coverage", "Enable zig-cov instrumentation");
-    const rt_path = b.option([]const u8, "coverage-rt", "Path to zig-cov-rt.o") orelse return;
-
-    var walk: Walk = .{ .rt_path = rt_path };
-    for (pkg.top_level_steps.values()) |tls| try instrumentTests(b, &tls.step, &walk);
+    var walk: Walk = .{ .rt_path = null };
+    if (options.contains("coverage-rt")) {
+        // The manual setup. Only what `zig build test` runs is looked at.
+        const tls = pkg.top_level_steps.get("test") orelse return;
+        try instrumentTests(b, &tls.step, &walk);
+    } else {
+        // Declare the two options ourselves so `zig build` accepts them.
+        if (!options.contains("coverage")) _ = b.option(bool, "coverage", "Enable zig-cov instrumentation");
+        walk.rt_path = b.option([]const u8, "coverage-rt", "Path to zig-cov-rt.o") orelse return;
+        for (pkg.top_level_steps.values()) |tls| try instrumentTests(b, &tls.step, &walk);
+    }
 
     if (walk.foreign.items.len != 0) {
         const h = b.graph.host.result;
@@ -49,7 +52,8 @@ pub fn build(b: *std.Build) !void {
 }
 
 const Walk = struct {
-    rt_path: []const u8,
+    /// Null with the manual setup: list what is not measured, change nothing.
+    rt_path: ?[]const u8,
     coverage_runner: ?std.Build.LazyPath = null,
     seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty,
     /// "name (target)" of each test compile left alone for its target.
@@ -59,7 +63,19 @@ const Walk = struct {
 fn instrumentTests(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
     if ((try walk.seen.getOrPut(b.allocator, step)).found_existing) return;
     try instrument(b, step, walk);
+    if (walk.rt_path != null) keepCoverageEnv(b, step);
     for (step.dependencies.items) |dep| try instrumentTests(b, dep, walk);
+}
+
+/// A run step with an environment of its own (`clearEnvironment`) would leave
+/// its test without the variables the runtime reads, and the .zcov would land
+/// in the project directory.
+fn keepCoverageEnv(b: *std.Build, step: *std.Build.Step) void {
+    const run = step.cast(std.Build.Step.Run) orelse return;
+    const env = run.environ_map orelse return;
+    for ([_][]const u8{ "ZIG_COV_DIR", "ZIG_COV_LOCK" }) |name| {
+        if (b.graph.environ_map.get(name)) |value| env.put(name, value) catch @panic("OOM");
+    }
 }
 
 fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
@@ -76,10 +92,14 @@ fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
     const t = resolved.result;
     const host = b.graph.host.result;
     if (t.cpu.arch != host.cpu.arch or t.os.tag != host.os.tag or t.abi != host.abi) {
+        // The manual setup may have instrumented it after all.
+        if (walk.rt_path == null and compile.root_module.fuzz == true) return;
         const line = try std.fmt.allocPrint(b.allocator, "{s} ({t}-{t}-{t})", .{ compile.name, t.cpu.arch, t.os.tag, t.abi });
         try walk.foreign.append(b.allocator, line);
         return;
     }
+
+    const rt_path = walk.rt_path orelse return;
 
     // A copy of the root module, used by this test alone. The root module is
     // often shared: in the `zig init` template the exe's tests use the exe's
@@ -100,7 +120,7 @@ fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
     root.fuzz = true;
     // The runtime writes its .zcov from a libc atexit handler.
     root.link_libc = true;
-    root.addObjectFile(.{ .cwd_relative = walk.rt_path });
+    root.addObjectFile(.{ .cwd_relative = rt_path });
     excludeCSources(b, root);
 
     if (compile.test_runner == null and compile.zig_lib_dir == null) {

@@ -22,7 +22,7 @@
 //!
 //! Exit codes (see the README):
 //!   0      success
-//!   1      line coverage below --fail-under
+//!   1      line coverage below --fail-under, or coverage was lost
 //!   n      `zig build test` failed with exit code n (passed through)
 //!   128+n  `zig build test` was killed by signal n
 //!   125    zig-cov itself failed: bad arguments, I/O or internal error
@@ -339,7 +339,7 @@ fn cmdTest(
 
         // Report first, then pass a test failure on: the coverage of the tests
         // that did run is still worth having, and CI must still go red.
-        const outcome = try generateReport(gpa, io, run_result.zcov_files, &opts);
+        const outcome = try generateReport(gpa, io, run_result.zcov_files, run_result.stray_captures, &opts);
         if (test_code != 0) {
             std.debug.print(
                 "zig-cov: tests failed (zig build test exit code {d}); the report covers the tests that ran\n",
@@ -371,7 +371,7 @@ fn cmdReport(gpa: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !
         std.debug.print("zig-cov: report: no .zcov files specified\n", .{});
         std.process.exit(exit_error);
     }
-    const code = (try generateReport(gpa, io, zcov_files, &opts)).exitCode();
+    const code = (try generateReport(gpa, io, zcov_files, 0, &opts)).exitCode();
     if (code != 0) std.process.exit(code);
 }
 
@@ -399,6 +399,8 @@ fn generateReport(
     gpa: std.mem.Allocator,
     io: std.Io,
     zcov_files: []const []const u8,
+    /// Captures already known to be lost.
+    lost_before: usize,
     opts: *const Opts,
 ) !Outcome {
     var builder = coverage.Builder.init(gpa);
@@ -424,11 +426,18 @@ fn generateReport(
     defer test_lines.deinit();
     const tests: ?*test_blocks.Lines = if (opts.exclude_tests) &test_lines else null;
 
+    // Code that ran, or should have, and is missing from the figures.
+    var lost = lost_before;
     for (zcov_files) |zcov_path| {
         processZcovFile(gpa, io, zcov_path, &builder, filter, tests) catch |err| {
             // A partly filtered report would be wrong, not just incomplete.
             if (err == error.TestSourceUnreadable) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
+            if (err == error.NoDebugInfo or err == error.MissingDebugInfo) std.debug.print(
+                "         its test binary has no debug info (built with strip, or ReleaseSmall?)\n",
+                .{},
+            );
+            lost += 1;
         };
     }
 
@@ -449,7 +458,24 @@ fn generateReport(
     var stdout_buf: [4096]u8 = undefined;
     var stdout_fw = stdoutWriter(std.Io.File.stdout(), io, &stdout_buf);
     const stdout = &stdout_fw.interface;
-    return writeReport(gpa, io, stdout, &cov_data, opts, project_abs);
+    const outcome = try writeReport(gpa, io, stdout, &cov_data, opts, project_abs);
+    return withLost(outcome, lost, opts.fail_under);
+}
+
+/// A threshold is not met by figures that leave code out, however high.
+fn withLost(outcome: Outcome, lost: usize, fail_under: f64) Outcome {
+    if (lost == 0 or fail_under == 0) return outcome;
+    std.debug.print(
+        "zig-cov: --fail-under={d:.1}% not met: {d} coverage capture(s) were lost (see above)\n",
+        .{ fail_under, lost },
+    );
+    return .below_threshold;
+}
+
+test withLost {
+    try std.testing.expectEqual(Outcome.pass, withLost(.pass, 0, 80));
+    try std.testing.expectEqual(Outcome.pass, withLost(.pass, 1, 0));
+    try std.testing.expectEqual(Outcome.below_threshold, withLost(.pass, 1, 80));
 }
 
 /// Streaming, not positional: a positional writer starts at offset 0 and
@@ -597,6 +623,13 @@ fn processZcovFile(
         data.counts,
     );
     defer analysis.deinit();
+
+    // Not one instrumented block has a source line: the binary has no debug
+    // info, and nothing it ran can be reported. Some blocks without one are
+    // normal in release builds.
+    for (analysis.blocks) |loc| {
+        if (loc.line != 0) break;
+    } else return error.NoDebugInfo;
 
     if (tests) |t| t.setBinary(data.bin_path);
 
