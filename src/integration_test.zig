@@ -56,6 +56,8 @@ pub fn main(init: std.process.Init) !void {
 
     try checkFunctionCoverage(gpa, io, init.environ_map, zcov_dir);
     std.debug.print("PASS function coverage across LCOV, JSON and HTML\n", .{});
+    try checkLoopLines(gpa, io, init.environ_map, zcov_dir);
+    std.debug.print("PASS generic functions with loops keep their lines in an optimised build\n", .{});
 
     // Step 1: build and run the sample project with coverage instrumentation.
     try runWithCoverage(gpa, io, init.environ_map, build_options.sample_dir, zcov_dir, "1", &.{});
@@ -1072,6 +1074,10 @@ fn checkGenericLines(gpa: std.mem.Allocator, builder: *coverage_mod.Builder) !vo
         check(output.written()[at + line.len] != '0', "a generic function that ran has a first line without hits");
     }
     check(contains(output.written(), "DA:11,0\n"), "the unused function's first line must be a miss");
+    // Correcting the start lines must leave the statements' lines in place.
+    for ([_][]const u8{ "DA:5,", "DA:16,", "DA:23," }) |line| {
+        check(contains(output.written(), line), "a generic function's body line is missing from generic.zig");
+    }
     var lines = std.mem.splitScalar(u8, output.written(), '\n');
     while (lines.next()) |text| {
         if (!std.mem.startsWith(u8, text, "DA:")) continue;
@@ -1080,6 +1086,51 @@ fn checkGenericLines(gpa: std.mem.Allocator, builder: *coverage_mod.Builder) !vo
             4...6, 8, 11, 12, 15, 16, 22, 23 => {},
             else => fail("generic.zig reports a line that holds no code"),
         }
+    }
+}
+
+/// The generic functions of test/function-coverage/src/loops.zig, built in
+/// ReleaseSafe: each starts on its own line, its loop and return lines are
+/// reported, and no line without code is.
+fn checkLoopLines(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, temp_dir: []const u8) !void {
+    const dir = try std.fs.path.join(gpa, &.{ temp_dir, "loops" });
+    defer gpa.free(dir);
+    try std.Io.Dir.cwd().createDir(io, dir, .default_dir);
+    try runWithCoverage(gpa, io, env, build_options.function_coverage_dir, dir, "loops", &.{"-Doptimize=ReleaseSafe"});
+    const files = try collectZcovFiles(gpa, io, dir);
+    defer {
+        for (files) |f| gpa.free(f);
+        gpa.free(files);
+    }
+    check(files.len == 1, "the optimised function fixture should produce one capture");
+    var capture = try zcov_format.read(gpa, io, files[0]);
+    defer capture.deinit();
+    var analysis = try resolver.analyze(gpa, io, capture.bin_path, capture.slide, capture.pcs, capture.counts);
+    defer analysis.deinit();
+
+    var split_found = false;
+    for (analysis.functions) |f| {
+        if (!std.mem.endsWith(u8, f.file, "/src/loops.zig")) continue;
+        if (contains(f.coverage.name, "loops.guard")) {
+            check(f.coverage.start_line == 12, "loops.guard starts on the wrong line");
+        } else if (contains(f.coverage.name, "loops.split")) {
+            check(f.coverage.start_line == 25, "loops.split starts on the wrong line");
+            split_found = true;
+        }
+    }
+    check(split_found, "loops.split is missing from the report");
+
+    var seen: std.StaticBitSet(64) = .empty;
+    for (analysis.coverable) |loc| {
+        if (!std.mem.endsWith(u8, loc.file, "/src/loops.zig")) continue;
+        switch (loc.line) {
+            // `pass`, the two loop functions and the naked one's instruction.
+            6...9, 12...18, 20, 25...31, 33, 37 => seen.set(loc.line),
+            else => fail("loops.zig reports a line that holds no code"),
+        }
+    }
+    for ([_]u32{ 12, 14, 20, 25, 27, 33 }) |line| {
+        check(seen.isSet(line), "a line of a generic loop function is missing from loops.zig");
     }
 }
 
