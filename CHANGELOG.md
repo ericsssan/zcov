@@ -23,7 +23,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
-- With Zig 0.17.1, more of a generic function's wrong line numbers are corrected: the ones that come back after its first statement, and those of a function with `pub` on a line of its own. A naked function's first line stays on its instruction. ([#64](https://github.com/ericsssan/zcov/issues/64))
+- With Zig 0.17.1, more of a generic function's wrong line numbers are corrected: those without a column that come back after its first statement, and those of a function with `pub` on a line of its own. A naked function's first line stays on its instruction. ([#64](https://github.com/ericsssan/zcov/issues/64))
 - `--exclude-tests` warns about a source modified after the test binary was built. ([#66](https://github.com/ericsssan/zcov/issues/66))
 - `zig-cov report` accepts a relative `.zcov` path, and a `.zcov` whose test binary path is relative (resolved against the current directory). An unknown option is named in the error and exits 125. `--color=auto` is accepted.
 - `.zcov` publication returns a write error on filesystems that support neither hard links nor no-replace rename. ([#56](https://github.com/ericsssan/zcov/pull/56))
