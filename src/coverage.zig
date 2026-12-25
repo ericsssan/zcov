@@ -211,15 +211,19 @@ fn mergeFunctions(allocator: std.mem.Allocator, records: []const FunctionRecord)
     }
 
     // Generic instances, by declaration.
-    var declarations: std.StringArrayHashMapUnmanaged(std.ArrayList(FunctionRecord)) = .empty;
+    var declarations: std.ArrayList(std.ArrayList(FunctionRecord)) = .empty;
+    var indexes: std.StringHashMapUnmanaged(usize) = .empty;
     for (sorted) |r| {
         if (r.coverage.hit_count == null or !isAmbiguous(r.coverage.name)) continue;
         const key = try std.fmt.allocPrint(arena, "{d}:{s}", .{ r.coverage.start_line, try withoutNumbers(arena, r.decl_name) });
-        const gop = try declarations.getOrPut(arena, key);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(arena, r);
+        const index = try indexes.getOrPut(arena, key);
+        if (!index.found_existing) {
+            index.value_ptr.* = declarations.items.len;
+            try declarations.append(arena, .empty);
+        }
+        try declarations.items[index.value_ptr.*].append(arena, r);
     }
-    for (declarations.values()) |instances| {
+    for (declarations.items) |instances| {
         // `sorted` keeps each binary's instances together.
         var most: []const FunctionRecord = &.{};
         var most_hit: usize = 0;
