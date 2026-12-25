@@ -460,9 +460,14 @@ Generic instances, and methods of generic types, cannot be matched across test
 binaries: each binary numbers them differently, and the debug information does
 not record their comptime arguments. For the instances of one declaration, a
 report counts as many hit as the one binary that hit the most, and every miss
-of every binary. So the function figure can be lower than the truth, not higher:
-an instance run by one test binary and only compiled into another is listed as
+of every binary. So for these the function figure errs low: an instance run by one test binary and only compiled into another is listed as
 both hit and missed, and instances hit by different binaries can be counted once.
+
+It can still be higher than the truth where two different functions get the same
+name with no number to tell them apart, such as a method of a helper type
+declared inside a generic type function, or of a type declared in each pass of a
+comptime loop. Those are counted as one function across binaries, so one that
+ran in one binary hides one that never ran in another.
 
 Functions without an identifiable entry counter and inline instances are
 unmeasured. Inline instances are listed at their DWARF call sites. LCOV

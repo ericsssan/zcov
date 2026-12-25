@@ -23,7 +23,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
-- Function coverage across several test binaries no longer lists one generic instance twice, or merges an instance that never ran into another that did. Instances that cannot be matched are counted so the figure can only be lower than the truth, function names lose their `__func_123` numbers, and a function at two module depths is listed once.
+- Function coverage across several test binaries no longer merges a numbered generic instance that never ran into another that did. Instances that cannot be matched can be listed as both hit and missed. Some distinct functions that share a name with no number are still counted as one (see the README). Function names lose their `__func_123` numbers, and a function at two module depths is listed once.
 - With Zig 0.17.1, more of a generic function's wrong line numbers are corrected: those without a column that come back after its first statement, and those of a function with `pub` on a line of its own. A naked function's first line stays on its instruction. ([#64](https://github.com/ericsssan/zcov/issues/64))
 - `--exclude-tests` warns about a source modified after the test binary was built. ([#66](https://github.com/ericsssan/zcov/issues/66))
 - `zig-cov report` accepts a relative `.zcov` path, and a `.zcov` whose test binary path is relative (resolved against the current directory). An unknown option is named in the error and exits 125. `--color=auto` is accepted.

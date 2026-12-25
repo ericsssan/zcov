@@ -164,8 +164,9 @@ fn isQualified(long: []const u8, short: []const u8) bool {
     return long.len > short.len and std.mem.endsWith(u8, long, short) and long[long.len - short.len - 1] == '.';
 }
 
-/// Turn the per-binary records of one file into its functions. Never more hit,
-/// and never fewer missed, than really were:
+/// Turn the per-binary records of one file into its functions. Errs towards
+/// fewer hit, except where distinct functions share a name that carries no
+/// number (helper types inside generic type functions), which count as one:
 ///
 /// - A function with an unambiguous name is one function in every binary.
 /// - Generic instances cannot be matched across binaries. Those of one
