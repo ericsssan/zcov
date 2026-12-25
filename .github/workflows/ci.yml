@@ -90,6 +90,28 @@ jobs:
           # upload is informational. (Also the default, set explicitly.)
           fail_ci_if_error: false
 
+  nix:
+    name: Nix package
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Build
+        run: nix build --print-build-logs
+
+      - name: Check coverage formats on zig init
+        run: |
+          nix shell --inputs-from . nixpkgs#zig_0_17 nixpkgs#jq \
+            --command sh scripts/test-zig-init.sh "$PWD/result/bin/zig-cov"
+
+      - name: Lock file
+        run: cat flake.lock
+
   zig-master:
     name: Zig master canary
     runs-on: ubuntu-latest
