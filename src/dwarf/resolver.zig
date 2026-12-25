@@ -1077,7 +1077,8 @@ fn repairRows(rows: anytype, line: u32) void {
     // does: its line table is right.
     if (first.line == line or first.line == 0 or first.column != 0) return;
     // The rows before the first statement can have any column. After it, the
-    // wrong line comes back (epilogues, spills) only without one.
+    // wrong line comes back (epilogues, spills); only rows without a column are
+    // moved, so one that carries a column keeps the wrong line.
     var leading = true;
     for (rows) |*row| {
         if (row.isInvalid() or row.file != first.file) {
