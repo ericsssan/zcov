@@ -563,7 +563,25 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] --exclude-tests leaves test blocks out of the report and --fail-under\n", .{step});
 
-    try checkLostCaptures(gpa, io, init.environ_map, cli);
+    // A test binary run by path keeps its coverage under a cleared
+    // environment, another step's environment is left alone, and a
+    // ReleaseSmall test keeps its debug info.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "wrapper-env.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.wrapper_env_dir, lcov_path);
+        check(code == 0, "zig-cov test on the wrapper-env project exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        for ([_][]const u8{ "src/modes.zig", "src/by_path.zig" }) |file| {
+            const hits = report.hits(file, 2) orelse fail("wrapper-env: a tested file is missing from the report");
+            check(hits > 0, "wrapper-env: the tested function must be hit");
+        }
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] cleared environments and release test binaries are handled\n", .{step});
+
+    try checkLostCaptures(gpa, io, init.environ_map, cli, zcov_dir);
     step += 1;
     std.debug.print("PASS [{d}] lost coverage is kept or reported, and fails --fail-under\n", .{step});
 
@@ -581,15 +599,21 @@ fn checkLostCaptures(
     io: std.Io,
     parent_env: *std.process.Environ.Map,
     cli: []const u8,
+    temp_dir: []const u8,
 ) !void {
     var env = try cliEnv(gpa, parent_env);
     defer env.deinit();
+    // A cache directory of the user's must not hide the other-target list.
+    const cache_dir = try std.fs.path.join(gpa, &.{ temp_dir, "user-cache" });
+    defer gpa.free(cache_dir);
 
     for ([_][]const u8{ build_options.lost_captures_dir, build_options.manual_lost_dir }, [_]bool{ false, true }) |dir_path, manual| {
         const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{dir_path});
         defer gpa.free(project_arg);
+        // With the manual setup, also give the build arguments of its own.
+        const argv = [_][]const u8{ cli, "test", "--format=lcov", "--fail-under=1", project_arg, "--", "--cache-dir", cache_dir };
         const result = try std.process.run(gpa, io, .{
-            .argv = &.{ cli, "test", "--format=lcov", "--fail-under=1", project_arg },
+            .argv = argv[0..if (manual) argv.len else argv.len - 3],
             .environ_map = &env,
         });
         defer gpa.free(result.stdout);
@@ -615,6 +639,8 @@ fn checkLostCaptures(
         } else {
             check(strays == 0 and contains(result.stdout, "cleared.zig"), "a cleared environment must not lose coverage");
             check(contains(result.stderr, "no debug info"), "a test binary without debug info must be reported");
+            check(contains(result.stderr, "1 test process(es) could not write their coverage"), "a capture that cannot be written must be reported");
+            check(contains(result.stderr, "2 coverage capture(s) were lost"), "a capture that cannot be written must count as lost");
         }
     }
 }

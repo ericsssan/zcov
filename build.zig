@@ -137,6 +137,7 @@ pub fn build(b: *std.Build) void {
     // Coverage lost to a cleared environment, a stripped binary or another target.
     itest_options.addOptionPathUntracked("lost_captures_dir", b.path("test/lost-captures"));
     itest_options.addOptionPathUntracked("manual_lost_dir", b.path("test/manual-lost"));
+    itest_options.addOptionPathUntracked("wrapper_env_dir", b.path("test/wrapper-env"));
     itest_options.addOptionPathUntracked("import_cycle_dir", b.path("test/import-cycle"));
     itest_options.addOptionPathUntracked("c_source_dir", b.path("test/c-source"));
     // The CLI itself, for end-to-end runs. The test copies it next to

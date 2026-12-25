@@ -324,6 +324,8 @@ fn cmdTest(
         const test_code = run_result.test_exit_code;
 
         if (run_result.zcov_files.len == 0) {
+            // With nothing to report, what was lost has been said already.
+            if (run_result.lost_captures != 0) break :code if (test_code != 0) test_code else exit_error;
             if (test_code != 0) {
                 std.debug.print("zig-cov: zig build test failed (exit code {d}) and left no coverage data\n", .{test_code});
                 break :code test_code;
@@ -339,7 +341,7 @@ fn cmdTest(
 
         // Report first, then pass a test failure on: the coverage of the tests
         // that did run is still worth having, and CI must still go red.
-        const outcome = try generateReport(gpa, io, run_result.zcov_files, run_result.stray_captures, &opts);
+        const outcome = try generateReport(gpa, io, run_result.zcov_files, run_result.lost_captures, &opts);
         if (test_code != 0) {
             std.debug.print(
                 "zig-cov: tests failed (zig build test exit code {d}); the report covers the tests that ran\n",

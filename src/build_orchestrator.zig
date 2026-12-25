@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const zcov_format = @import("runtime/zcov_format.zig");
 
 pub const OrchestratorError = error{
     ZigNotFound,
@@ -36,8 +37,9 @@ pub const RunResult = struct {
     test_exit_code: u8,
     /// Paths to all .zcov files collected (may be empty if no tests ran).
     zcov_files: [][]u8,
-    /// Captures test processes wrote into the project directory, not zcov_dir.
-    stray_captures: usize,
+    /// Captures missing from zcov_dir: written into the project directory, or
+    /// not written at all.
+    lost_captures: usize,
     allocator: std.mem.Allocator,
     io: std.Io,
 
@@ -184,16 +186,19 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
         // the direct build and never runs the wrapper.
         const list_cache = try std.fs.path.join(allocator, &.{ zcov_dir, "list-cache" });
         defer allocator.free(list_cache);
-        try child_env.put("ZIG_LOCAL_CACHE_DIR", list_cache);
-        try listForeignTests(allocator, io, opts, &child_env, zig_path, name, cov_rt_arg);
+        try listForeignTests(allocator, io, opts, &child_env, zig_path, name, cov_rt_arg, list_cache);
     };
 
     var captures_after = try projectCaptures(allocator, io, opts.project_dir);
     defer freeNames(allocator, &captures_after);
-    var stray_captures: usize = 0;
+    var lost_captures: usize = try countUnwritten(io, zcov_dir);
+    if (lost_captures != 0) std.debug.print(
+        "zig-cov: warning: {d} test process(es) could not write their coverage; it is not in the report\n",
+        .{lost_captures},
+    );
     for (captures_after.keys()) |name| {
         if (captures_before.contains(name)) continue;
-        stray_captures += 1;
+        lost_captures += 1;
         std.debug.print(
             "zig-cov: warning: a test process wrote coverage outside zig-cov's directory, to {s} in the\n" ++
                 "         project; it is not in the report (does a run step clear the environment?)\n",
@@ -213,10 +218,23 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
         .zcov_dir = zcov_dir_owned,
         .test_exit_code = test_exit_code,
         .zcov_files = zcov_files,
-        .stray_captures = stray_captures,
+        .lost_captures = lost_captures,
         .allocator = allocator,
         .io = io,
     };
+}
+
+/// How many processes the runtime marked as unable to write their capture.
+fn countUnwritten(io: std.Io, zcov_dir: []const u8) OrchestratorError!usize {
+    var dir = try std.Io.Dir.openDirAbsolute(io, zcov_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    // An error here must not read as "none lost".
+    while (it.next(io) catch return error.TempDirFailed) |entry| {
+        if (std.mem.endsWith(u8, entry.name, zcov_format.lost_suffix)) count += 1;
+    }
+    return count;
 }
 
 const Names = std.array_hash_map.String(void);
@@ -254,11 +272,19 @@ fn listForeignTests(
     zig_path: []const u8,
     wrapper_name: []const u8,
     cov_rt_arg: []const u8,
+    cache_dir: []const u8,
 ) OrchestratorError!void {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{ zig_path, "build", "--build-file", wrapper_name, "--list-steps", "-Dcoverage=true", cov_rt_arg });
-    try argv.appendSlice(allocator, opts.extra_args);
+    // After the user's arguments, so that this --cache-dir wins over one of
+    // theirs, and before any "--", past which `zig build` does not read.
+    const end = for (opts.extra_args, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--")) break i;
+    } else opts.extra_args.len;
+    try argv.appendSlice(allocator, opts.extra_args[0..end]);
+    try argv.appendSlice(allocator, &.{ "--cache-dir", cache_dir });
+    try argv.appendSlice(allocator, opts.extra_args[end..]);
     const result = try std.process.run(allocator, io, .{
         .argv = argv.items,
         .cwd = .{ .path = opts.project_dir },

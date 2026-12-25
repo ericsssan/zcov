@@ -10,12 +10,14 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Changed
 
-- `--fail-under` now fails when coverage was lost, however high the remaining figure: a `.zcov` file that cannot be read or resolved, or one a test process wrote into the project directory. (Part of [#70](https://github.com/ericsssan/zcov/issues/70))
+- `--fail-under` now fails when coverage was lost, however high the remaining figure: a `.zcov` file that cannot be read or resolved, one a test process could not write, or one it wrote into the project directory. (Part of [#70](https://github.com/ericsssan/zcov/issues/70))
 
 ### Fixed
 
 - A test binary without debug info is reported instead of being left out silently.
-- A run step that calls `clearEnvironment()` no longer loses its coverage under the wrapper. With the optional setup, the `.zcov` it leaves in the project directory is reported.
+- A test binary that another command runs by path (`addFileArg(getEmittedBin())`) no longer stops at start with `fuzz test requires server`.
+- A release test build such as `ReleaseSmall` keeps its debug info under the wrapper, unless the project sets `strip = true`.
+- A run step that uses a test binary and calls `clearEnvironment()` no longer loses its coverage under the wrapper. With the optional setup, the `.zcov` it leaves in the project directory is reported.
 - With the optional setup, tests built for another target are listed as not measured. This fails the GitHub Action's `fail-under` once it uses a release with this change.
 
 ## [0.4.0] - 2026-12-25

@@ -171,13 +171,17 @@ keep the wrapper out of version control with this line in `.gitignore`:
 .zig-cov-build-*.zig
 ```
 
-zig-cov skips the wrapper and runs
-`zig build test -Dcoverage=true -Dcoverage-rt=<path>` on your own `build.zig`
-in these cases:
+zig-cov runs the tests with
+`zig build test -Dcoverage=true -Dcoverage-rt=<path>` on your own `build.zig`,
+not through the wrapper, in these cases:
 
 - Your `build.zig` contains the exact string literal `"coverage-rt"` outside
   comments. That literal triggers the bypass, and the build script still
-  needs to implement the manual coverage setup below.
+  needs to implement the manual coverage setup below. zig-cov still writes the
+  wrapper in this case, and after the run configures the project a second time
+  through it (`zig build --build-file .zig-cov-build-<random>.zig
+  --list-steps`, which builds and runs nothing) to list the tests built for
+  another target. They are not listed when the wrapper cannot be written.
 - Your `build.zig` calls `b.lazyImport`. That call only compiles when your
   `build.zig` is the build script `zig build` runs, so it cannot work under the
   wrapper. Such a project needs the optional setup; without it, the run fails
@@ -207,6 +211,9 @@ libc. Each instrumented test gets its own copy of its root module, so a
 module it shares with an executable or with other tests (as in the `zig init`
 template, where the exe's tests use the exe's root module) is not changed:
 the executable is built as usual, and each test binary links the runtime once.
+The copy keeps its debug info, which a release mode such as `ReleaseSmall`
+would otherwise strip; `strip = true` set by the project stands, and that test
+binary cannot be measured.
 If the root module imports itself, or sits in an import cycle, the modules in
 that cycle are copied with it. C and C++ sources are compiled without
 instrumentation (see Limitations).
@@ -244,8 +251,9 @@ unit_tests.root_module.addObjectFile(.{ .cwd_relative = "<path to zig-cov-rt.o>"
 
 Every step with `kind == .test` that any top-level step depends on is
 instrumented, including tests from dependencies that your steps pull in. A run
-step that has its own environment (`clearEnvironment()`) also gets
-`ZIG_COV_DIR` and `ZIG_COV_LOCK`. If
+step that has its own environment (`clearEnvironment()`) and uses a test binary
+(`addRunArtifact`, `addArtifactArg`, `addFileArg(t.getEmittedBin())`) also
+gets `ZIG_COV_DIR` and `ZIG_COV_LOCK`; other run steps are left as they are. If
 you want to choose for yourself (for instance to leave one test binary
 uninstrumented), configure coverage manually. When `build.zig` contains the
 exact string literal `"coverage-rt"` outside comments, zig-cov bypasses the
@@ -348,16 +356,22 @@ A threshold is not met by figures that leave out a test binary, so zig-cov
 warns, and fails `--fail-under`, when:
 
 - a `.zcov` file cannot be read or resolved, including one whose test binary has
-  no debug info (`strip`, or `ReleaseSmall`);
+  no debug info (`strip = true`, or with the optional setup also
+  `ReleaseSmall`);
+- under `zig-cov test`, a test process cannot write its `.zcov` (a full disk, a
+  file size limit): it leaves an empty `coverage-<pid>.lost` file in zig-cov's
+  directory instead;
 - a test process writes its `.zcov` into the project directory instead of
   zig-cov's own, as happens with the optional setup when a run step calls
   `clearEnvironment()`. Under the wrapper, zig-cov puts its variables back into
-  such an environment, so nothing is lost.
+  the environment of a run step that uses a test binary.
 
 This does not find everything. A single stripped module inside an otherwise
 debuggable test binary is left out without a warning, and so is a capture
-written to any other directory. Tests built for another target are listed but
-do not fail `--fail-under`.
+written to any other directory. A failed write goes unnoticed if not even the
+empty file can be created (no free inodes, say), or if the process does not have
+`ZIG_COV_DIR`, and `report` sees only the files you give it. Tests built for
+another target are listed but do not fail `--fail-under`.
 
 ### Generate a report from existing .zcov files
 
@@ -621,12 +635,16 @@ does not match the checksum committed in
 the runner's are not measured: that fails the step if `fail-under` is set, and
 is a warning otherwise. This relies on zig-cov listing them. With the manual
 setup, the pinned release does not, and a later one cannot for a build.zig that
-calls `b.lazyImport`.
+calls `b.lazyImport` or a project directory it cannot write to.
 That is not every way coverage can go wrong: some lines that did not run can be
 reported as run, and some lost coverage is not detected (see
 [Lost coverage](#lost-coverage))
 ([#70](https://github.com/ericsssan/zcov/issues/70), and
 [Limitations](#limitations)).
+
+The pinned release, v0.4.0, still leaves out a stripped test binary, and a test
+whose run step calls `clearEnvironment()`, without saying so, and the step can
+pass. Detecting those needs a later release.
 
 The action downloads the zig-cov release named in
 [`action/run.sh`](action/run.sh) at the commit you pin; it does not build that

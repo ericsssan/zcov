@@ -69,13 +69,36 @@ fn instrumentTests(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
 
 /// A run step with an environment of its own (`clearEnvironment`) would leave
 /// its test without the variables the runtime reads, and the .zcov would land
-/// in the project directory.
+/// in the project directory. Only a step that uses a test binary gets them:
+/// another one may depend on having exactly the environment it was given.
 fn keepCoverageEnv(b: *std.Build, step: *std.Build.Step) void {
     const run = step.cast(std.Build.Step.Run) orelse return;
     const env = run.environ_map orelse return;
+    if (!usesTestBinary(b.allocator, step)) return;
     for ([_][]const u8{ "ZIG_COV_DIR", "ZIG_COV_LOCK" }) |name| {
         if (b.graph.environ_map.get(name)) |value| env.put(name, value) catch @panic("OOM");
     }
+}
+
+/// Whether `step` depends on a test compile other than through another run
+/// step, as it does when the binary is its program or one of its arguments
+/// (`addArtifactArg`, `addFileArg(t.getEmittedBin())`), also by way of a step
+/// that copies or installs it.
+fn usesTestBinary(gpa: std.mem.Allocator, step: *std.Build.Step) bool {
+    var graph: std.array_hash_map.Auto(*std.Build.Step, void) = .empty;
+    graph.put(gpa, step, {}) catch @panic("OOM");
+    var i: usize = 0;
+    while (i < graph.count()) : (i += 1) {
+        for (graph.keys()[i].dependencies.items) |dep| {
+            if (dep.cast(std.Build.Step.Run) != null) continue;
+            if (dep.cast(std.Build.Step.Compile)) |compile| {
+                if (compile.kind == .@"test") return true;
+                continue;
+            }
+            graph.put(gpa, dep, {}) catch @panic("OOM");
+        }
+    }
+    return false;
 }
 
 fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
@@ -112,6 +135,9 @@ fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
     // from the root module, so they are instrumented too.
     const root = copyRoot(b, compile.root_module);
     compile.root_module = root;
+    // Without debug info nothing in the binary can be reported, and unless the
+    // project says otherwise a release build such as ReleaseSmall strips it.
+    if (root.strip == null) root.strip = false;
 
     // Instrumentation is only emitted by the LLVM backend.
     compile.use_llvm = true;
@@ -158,7 +184,10 @@ fn makeCoverageRunner(b: *std.Build) !std.Build.LazyPath {
         return error.UnsupportedTestRunner;
     }
     const smoke_only = try std.mem.replaceOwned(u8, gpa, source, fuzz_guard, "if (false) {");
-    const runner = try std.mem.replaceOwned(u8, gpa, smoke_only, mark_fuzz_test, "is_fuzz_test = false;");
+    const unmarked = try std.mem.replaceOwned(u8, gpa, smoke_only, mark_fuzz_test, "is_fuzz_test = false;");
+    // A binary run without the build runner (by path, from another command)
+    // refuses to start when built to fuzz; here it only counts.
+    const runner = try std.mem.replaceOwned(u8, gpa, unmarked, "if (builtin.fuzz) @panic(", "if (false) @panic(");
     return b.addWriteFiles().add("zig-cov-test-runner.zig", runner);
 }
 
