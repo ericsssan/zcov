@@ -121,38 +121,72 @@ pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Au
     return out;
 }
 
-/// The lines where a line-table row in shared code can pass for the line's own:
-/// the body of a `switch`'s `else` prong, whose last line the join after the
-/// switch carries, and the right side of an `and` or `or`, whose line the code
-/// that runs when it is skipped carries.
+/// The lines where a line-table row in shared code can pass for the line's own.
+/// The code after a `switch`, a skipped operand or a branch carries the line
+/// written last, which is the last of an `else` or `_` prong, of the right side
+/// of an `and`, `or`, `orelse` or `catch`, or of a body without braces.
+/// Braced bodies of `if`, loops and the like are `conditionalBodies`' concern.
 /// Allocates the result and the parse tree with `arena`.
 pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, void) {
-    var out: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    const tree = try std.zig.Ast.parse(arena, source, .{});
+    const Ast = std.zig.Ast;
     var newlines: std.ArrayList(usize) = .empty;
     for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
-    for (0..tree.nodes.len) |i| {
-        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
-        var first: u32 = undefined;
-        var last: u32 = undefined;
-        switch (tree.nodeTag(node)) {
-            .bool_and, .bool_or => {
-                const lhs, const rhs = tree.nodeData(node).node_and_node;
-                first = lineOf(newlines.items, tree.tokenStart(tree.firstToken(rhs)));
-                last = lineOf(newlines.items, tree.tokenStart(tree.lastToken(rhs)));
-                // A line that also holds the left side runs with it.
-                if (first == lineOf(newlines.items, tree.tokenStart(tree.lastToken(lhs)))) first += 1;
-            },
-            else => {
-                const case = tree.fullSwitchCase(node) orelse continue;
-                if (case.ast.values.len != 0) continue;
-                first = lineOf(newlines.items, tree.tokenStart(tree.firstToken(case.ast.target_expr)));
-                last = lineOf(newlines.items, tree.tokenStart(tree.lastToken(case.ast.target_expr)));
-            },
+    const Lines = struct {
+        arena: std.mem.Allocator,
+        tree: Ast,
+        newlines: []const usize,
+        out: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+        /// Adds the lines of `node`, without a first line that also holds
+        /// `before`, the token it follows: that one runs with what precedes.
+        fn add(l: *@This(), node: Ast.Node.Index, before: ?Ast.TokenIndex) !void {
+            var first = lineOf(l.newlines, l.tree.tokenStart(l.tree.firstToken(node)));
+            const last = lineOf(l.newlines, l.tree.tokenStart(l.tree.lastToken(node)));
+            if (before) |t| if (first == lineOf(l.newlines, l.tree.tokenStart(t))) {
+                first += 1;
+            };
+            while (first <= last) : (first += 1) try l.out.put(l.arena, first, {});
         }
-        while (first <= last) : (first += 1) try out.put(arena, first, {});
+
+        /// Whether `node` is a block, labelled or not.
+        fn isBlock(l: *@This(), node: Ast.Node.Index) bool {
+            var t = l.tree.firstToken(node);
+            if (l.tree.tokenTag(t) == .identifier and l.tree.tokenTag(t + 1) == .colon) t += 2;
+            return l.tree.tokenTag(t) == .l_brace;
+        }
+
+        fn addBodies(l: *@This(), then: Ast.Node.Index, otherwise: ?Ast.Node.Index) !void {
+            if (!l.isBlock(then)) try l.add(then, l.tree.firstToken(then) - 1);
+            const e = otherwise orelse return;
+            // An `else if` chains: its own bodies are looked at by themselves.
+            if (l.isBlock(e) or l.tree.fullIf(e) != null) return;
+            try l.add(e, l.tree.lastToken(then));
+        }
+    };
+    var l: Lines = .{ .arena = arena, .tree = try Ast.parse(arena, source, .{}), .newlines = newlines.items };
+    const tree = l.tree;
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (tree.fullIf(node)) |full| {
+            try l.addBodies(full.ast.then_expr, full.ast.else_expr.unwrap());
+        } else if (tree.fullWhile(node)) |full| {
+            try l.addBodies(full.ast.then_expr, full.ast.else_expr.unwrap());
+        } else if (tree.fullFor(node)) |full| {
+            try l.addBodies(full.ast.then_expr, full.ast.else_expr.unwrap());
+        } else if (tree.fullSwitchCase(node)) |case| {
+            const catch_all = case.ast.values.len == 0 or (case.ast.values.len == 1 and
+                std.mem.eql(u8, tree.getNodeSource(case.ast.values[0]), "_"));
+            if (catch_all) try l.add(case.ast.target_expr, null);
+        } else switch (tree.nodeTag(node)) {
+            .bool_and, .bool_or, .@"orelse", .@"catch" => |tag| {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                if ((tag == .@"orelse" or tag == .@"catch") and l.isBlock(rhs)) continue;
+                try l.add(rhs, tree.lastToken(lhs));
+            },
+            else => {},
+        }
     }
-    return out;
+    return l.out;
 }
 
 /// The 1-based line of `offset`, given the offsets of the newlines.
@@ -499,10 +533,8 @@ test "functionBodyLines keys on the line the declaration starts on" {
     try std.testing.expectEqual(8, lines.get(6).?);
 }
 
-test "sharedCodeLines: else prongs and the right sides of and and or" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const lines = try sharedCodeLines(arena.allocator(),
+test "sharedCodeLines: else and _ prongs and the right sides of and, or, orelse and catch" {
+    try expectSharedLines(&.{ 3, 4, 10, 11, 12, 13, 17, 19 },
         \\fn f(a: bool, b: bool, n: u8) void {
         \\    if (a and
         \\        b or
@@ -515,14 +547,51 @@ test "sharedCodeLines: else prongs and the right sides of and and or" {
         \\        else => {
         \\            g();
         \\        },
+        \\        _ => g(),
         \\    }
+        \\    h() catch {};
+        \\    const x = o() orelse
+        \\        7;
+        \\    const y = e() catch |err|
+        \\        of(err);
+        \\    const z = o() orelse blk: {
+        \\        break :blk x;
+        \\    };
         \\}
     );
-    for (1..15) |line| {
-        const want = switch (line) {
-            3, 4, 10, 11, 12 => true,
-            else => false,
-        };
-        try std.testing.expectEqual(want, lines.contains(@intCast(line)));
-    }
+}
+
+test "sharedCodeLines: bodies without braces, not else if or labelled blocks" {
+    try expectSharedLines(&.{ 3, 5, 10, 12, 14 },
+        \\fn f(a: bool, b: bool, list: []const u8) void {
+        \\    if (a)
+        \\        g()
+        \\    else if (b)
+        \\        g()
+        \\    else {
+        \\        g();
+        \\    }
+        \\    while (a) g(1,
+        \\        2);
+        \\    for (list) |v|
+        \\        g(v);
+        \\    const x = if (a) 1 else g(
+        \\        2);
+        \\    const y = if (a) blk: {
+        \\        break :blk x;
+        \\    } else 3;
+        \\    if (a) g();
+        \\}
+    );
+}
+
+fn expectSharedLines(want: []const u32, source: [:0]const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const lines = try sharedCodeLines(arena.allocator(), source);
+    var got: std.ArrayList(u32) = .empty;
+    var it = lines.keyIterator();
+    while (it.next()) |line| try got.append(arena.allocator(), line.*);
+    std.mem.sort(u32, got.items, {}, std.sort.asc(u32));
+    try std.testing.expectEqualSlices(u32, want, got.items);
 }

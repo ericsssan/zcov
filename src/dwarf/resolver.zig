@@ -270,7 +270,12 @@ pub fn analyze(
     defer allocator.free(row_regions);
     const states = try attributeRows(allocator, exec_keys.items, block_keys.items, coverable_keys.items, flow_input, row_regions);
     defer allocator.free(states);
-    if (flow_input) |fl| try doubtSharedRows(allocator, io, fl.result, coverable, states, row_regions);
+    // Judged now, on what the counters show, and applied to the rows still
+    // counted as run once `dropUnprovenBranches` has had its say.
+    const doubted = try allocator.alloc(bool, coverable.len);
+    defer allocator.free(doubted);
+    @memset(doubted, false);
+    if (flow_input) |fl| try doubtSharedRows(allocator, io, fl.result, coverable, states, row_regions, doubted);
     if (flow_input) |fl| try settleChoices(allocator, fl.result, coverable, states, row_regions);
 
     // The first line each counter block really executes, which tells which
@@ -283,20 +288,24 @@ pub fn analyze(
         var list: std.ArrayList(ResolvedLocation) = .empty;
         var from_flow: std.ArrayList(bool) = .empty;
         defer from_flow.deinit(allocator);
+        var hit_rows: std.ArrayList(u32) = .empty; // the row behind each of `list`
+        defer hit_rows.deinit(allocator);
         errdefer {
             for (list.items) |loc| allocator.free(loc.file);
             list.deinit(allocator);
         }
-        for (coverable, states) |row, state| {
+        for (coverable, states, 0..) |row, state, i| {
             switch (state) {
                 .hit, .hit_by_order => {},
                 else => continue,
             }
             try list.append(allocator, .{ .file = try allocator.dupe(u8, row.file), .line = row.line, .column = row.column });
             try from_flow.append(allocator, state == .hit);
+            try hit_rows.append(allocator, @intCast(i));
         }
         const owned = try list.toOwnedSlice(allocator);
-        break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, blocks, counts, entries.items);
+        const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states };
+        break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, blocks, counts, entries.items, doubt);
     };
     errdefer freeLocations(allocator, hits);
 
@@ -528,7 +537,7 @@ const FlowInput = struct { result: flow.Result, spans: []const Span };
 /// function with rows of a line in code not shown to have run keeps its rows in
 /// code that did run only if each of the former is in a block dominated by one
 /// of the latter. A call leads to its error path; a join does not lead back to
-/// the prong before it. The rows that fail this become `unknown`.
+/// the prong before it. The rows that fail this are marked in `doubted`.
 ///
 /// Not applied to other lines: a `defer`'s copies sit on paths that do not
 /// dominate one another, and would all be left unsettled.
@@ -537,8 +546,9 @@ fn doubtSharedRows(
     io: std.Io,
     result: flow.Result,
     coverable: []const ResolvedLocation,
-    states: []RowState,
+    states: []const RowState,
     row_regions: []const u32,
+    doubted: []bool,
 ) !void {
     // Parsed once per file, and only for files with a line in question.
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
@@ -602,7 +612,7 @@ fn doubtSharedRows(
         }
         if (!file.value_ptr.contains(first.line)) continue;
         for (rows) |row| {
-            if (states[row] == .hit) states[row] = .unknown;
+            if (states[row] == .hit) doubted[row] = true;
         }
     }
 }
@@ -850,6 +860,14 @@ fn mappedBinary(info: *debug.Info) []const u8 {
     };
 }
 
+/// The rows `doubtSharedRows` marked, and what is needed to unsettle them.
+const Doubt = struct {
+    /// The row behind each hit.
+    rows: []const u32,
+    doubted: []const bool,
+    states: []RowState,
+};
+
 /// Withdraw covered claims that the evidence does not actually reach.
 ///
 /// The compiler places coverage points where fuzzing benefits, not at every
@@ -869,6 +887,9 @@ fn dropUnprovenBranches(
     blocks: []const ResolvedLocation,
     counts: []const u8,
     entries: []const BodyEntry,
+    /// A doubted row that survives the checks here becomes `unknown`. One that
+    /// does not is left as it is, and so stays missed.
+    doubt: Doubt,
 ) ![]ResolvedLocation {
     if (blocks.len != counts.len or hits.len == 0) return hits;
 
@@ -953,7 +974,7 @@ fn dropUnprovenBranches(
     var kept: std.ArrayList(ResolvedLocation) = .empty;
     errdefer kept.deinit(allocator);
 
-    for (hits, from_flow) |loc, flow_proven| {
+    for (hits, from_flow, doubt.rows) |loc, flow_proven, row| {
         const file_spans = blk: {
             if (spans.get(loc.file)) |s| break :blk s;
             // A source we cannot read or parse yields no spans, which simply
@@ -1018,9 +1039,10 @@ fn dropUnprovenBranches(
             break :inside false;
         } else true;
 
-        if (keep) {
+        if (keep and !doubt.doubted[row]) {
             try kept.append(allocator, loc);
         } else {
+            if (keep) doubt.states[row] = .unknown;
             allocator.free(loc.file);
         }
     }

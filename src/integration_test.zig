@@ -1307,7 +1307,8 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
 }
 
 /// Build and run test/accuracy with coverage, report it the way `zig-cov`
-/// does, and compare every `//@H` / `//@M` / `//@U` line. Returns how many were judged.
+/// does, and compare every `//@H` / `//@M` / `//@U` / `//@X` line. Returns how
+/// many were judged.
 fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8, mode: []const u8) !usize {
     const tag = try std.fmt.allocPrint(gpa, "accuracy-{s}", .{mode});
     defer gpa.free(tag);
@@ -1367,7 +1368,9 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
             const want_miss = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@M");
             // Ran, but may be left out as not settled.
             const want_unmissed = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@U");
-            if (!want_hit and !want_miss and !want_unmissed) continue;
+            // Never ran, and may not be left out as not settled.
+            const want_listed = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@X");
+            if (!want_hit and !want_miss and !want_unmissed and !want_listed) continue;
             const hits = lines.get(n) orelse 0;
             // An optimised build folds or drops some lines, and the analysis
             // leaves out what it cannot settle; there only a wrong verdict
@@ -1378,7 +1381,10 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
             if ((want_hit or want_unmissed) and hits == 0) {
                 std.debug.print("  {s}:{d} ran but is reported {s}: {s}\n", .{ rel, n, if (lines.contains(n)) "missed" else "absent", std.mem.trim(u8, text, " ") });
                 failures += 1;
-            } else if (want_miss and hits > 0) {
+            } else if (want_listed and absent) {
+                std.debug.print("  {s}:{d} never ran but is left out: {s}\n", .{ rel, n, std.mem.trim(u8, text, " ") });
+                failures += 1;
+            } else if ((want_miss or want_listed) and hits > 0) {
                 std.debug.print("  {s}:{d} never ran but is reported hit: {s}\n", .{ rel, n, std.mem.trim(u8, text, " ") });
                 failures += 1;
             }

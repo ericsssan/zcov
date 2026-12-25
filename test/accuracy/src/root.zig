@@ -39,4 +39,10 @@ test "code shared between paths" {
     try expectEqual(true, shared.orSkipped(&s)); //@H
     try expectEqual(@as(u32, 1), shared.andRun(&s)); //@H
     try expectEqual(false, shared.orRun(&s)); //@H
+    var zero: u32 = 0; //@H
+    _ = &zero;
+    shared.braceless(zero, &.{});
+    shared.fallbacks(zero +% 3);
+    shared.underscore(zero);
+    shared.disproven(zero, &.{ 1, 2 });
 }

@@ -343,7 +343,9 @@ pub const Builder = struct {
     }
 
     /// Record that whether `line` in `file_path` ran could not be settled. It
-    /// is counted in `Summary.lines_unsettled` unless another run reports it.
+    /// is counted in `Summary.lines_unsettled` unless another run hits it. A
+    /// miss from another run, or another test binary, says nothing about this
+    /// one, so it does not settle the line.
     pub fn recordUnsettled(self: *Builder, file_path: []const u8, line: u32) !void {
         const gop = try self.unsettled_map.getOrPut(self.allocator, file_path);
         if (!gop.found_existing) {
@@ -459,7 +461,10 @@ pub const Builder = struct {
             const reported = self.file_map.getPtr(file_entry.key_ptr.*);
             var lit = file_entry.value_ptr.keyIterator();
             while (lit.next()) |line| {
-                if (reported) |r| if (r.contains(line.*)) continue;
+                if (reported) |r| if (r.get(line.*)) |hits| {
+                    if (hits != 0) continue;
+                    _ = r.remove(line.*);
+                };
                 summary.lines_unsettled += 1;
             }
         }
@@ -723,8 +728,9 @@ test "Summary blockPercent with no blocks" {
 test "Builder counts unsettled lines that no run reported" {
     var bldr = Builder.init(std.testing.allocator);
     defer bldr.deinit();
-    try bldr.recordCoverable("a.zig", 1);
-    try bldr.recordUnsettled("a.zig", 1); // another run settled it
+    try bldr.recordHit("a.zig", 1);
+    try bldr.recordUnsettled("a.zig", 1); // another run hit it
+    try bldr.recordCoverable("a.zig", 2); // and one that missed line 2
     try bldr.recordUnsettled("a.zig", 2);
     try bldr.recordUnsettled("a.zig", 2); // the same line twice
     try bldr.recordUnsettled("b.zig", 7);

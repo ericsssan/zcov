@@ -64,3 +64,71 @@ pub fn orRun(s: *const Triple) bool {
         s.x > 3; //@U
     return r; //@H
 }
+
+fn put(x: u32) void {
+    sink +%= x;
+}
+
+fn some(x: u32) ?u32 {
+    return if (x == 0) null else x;
+}
+
+fn fallible(x: u32) !u32 {
+    return if (x == 0) error.Zero else x;
+}
+
+fn twice(x: u32) u32 {
+    sink +%= x;
+    return x *% 2;
+}
+
+// The join after a branch carries the last line of a body without braces.
+pub fn braceless(n: u32, list: []const u32) void {
+    if (n > 9) //@H
+        put(1); //@M
+    if (n == 0) //@H
+        put(2) //@H
+    else
+        put(3); //@M
+    for (list) |v| //@H
+        put(v); //@M
+}
+
+pub fn fallbacks(n: u32) void {
+    const a = some(n) orelse //@H
+        twice(n); //@M
+    const b = fallible(n +% 1) catch //@H
+        twice(n); //@M
+    put(a +% b); //@H
+}
+
+const Some = enum(u32) { zero, _ };
+
+pub fn underscore(n: u32) void {
+    switch (@as(Some, @fromBackingInt(@intCast(n)))) { //@H
+        .zero => put(n), //@U
+        _ => {
+            put(4); //@M
+            put(5); //@M
+        },
+    }
+}
+
+// A braced body whose closing brace shares its last statement's line is shown
+// not to have run, and stays missed rather than not settled.
+// zig fmt: off
+pub fn disproven(n: u32, list: []const u32) void {
+    switch (n) { //@H
+        0 => put(n), //@U
+        else => for (list) |v| { //@X
+            put(v); //@X
+            put(v +% 1); }, //@X
+    }
+    switch (n) { //@H
+        0 => put(n), //@U
+        else => if (n == 1) { //@X
+            put(6); } else { //@X
+            put(7); }, //@X
+    }
+}
+// zig fmt: on

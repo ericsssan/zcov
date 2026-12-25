@@ -64,7 +64,7 @@ const Walk = struct {
     seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty,
     /// "name (target)" of each test compile left alone for its target.
     foreign: std.ArrayList([]const u8) = .empty,
-    /// Instrumented test compiles that are not Debug builds.
+    /// Instrumented test compiles with a module that is not a Debug build.
     optimised: usize = 0,
 };
 
@@ -130,7 +130,10 @@ fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
         return;
     }
 
-    const optimised = (compile.root_module.optimize orelse .debug) != .debug;
+    // Any Zig module of the test can be built its own way.
+    const optimised = for (importGraph(b.allocator, compile.root_module).keys()) |m| {
+        if (m.root_source_file != null and (m.optimize orelse .debug) != .debug) break true;
+    } else false;
     const rt_path = walk.rt_path orelse {
         // The manual setup: `fuzz` says the project instrumented this one.
         if (optimised and compile.root_module.fuzz == true) walk.optimised += 1;
