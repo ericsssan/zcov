@@ -15,7 +15,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 ### Fixed
 
 - A test binary without debug info is reported instead of being left out silently.
-- A test binary that another command runs by path (`addFileArg(getEmittedBin())`) no longer stops at start with `fuzz test requires server`.
+- A test binary that another command runs by path (`addFileArg(getEmittedBin())`) now runs and is measured under the wrapper.
 - A release test build such as `ReleaseSmall` keeps its debug info under the wrapper, unless the project sets `strip = true`.
 - A run step that uses a test binary and calls `clearEnvironment()` no longer loses its coverage under the wrapper. With the optional setup, the `.zcov` it leaves in the project directory is reported.
 - With the optional setup, tests built for another target are listed as not measured. This fails the GitHub Action's `fail-under` once it uses a release with this change.

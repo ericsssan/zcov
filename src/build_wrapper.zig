@@ -186,7 +186,7 @@ fn makeCoverageRunner(b: *std.Build) !std.Build.LazyPath {
     const smoke_only = try std.mem.replaceOwned(u8, gpa, source, fuzz_guard, "if (false) {");
     const unmarked = try std.mem.replaceOwned(u8, gpa, smoke_only, mark_fuzz_test, "is_fuzz_test = false;");
     // A binary run without the build runner (by path, from another command)
-    // refuses to start when built to fuzz; here it only counts.
+    // is expected not to be built to fuzz; here fuzz only adds the counters.
     const runner = try std.mem.replaceOwned(u8, gpa, unmarked, "if (builtin.fuzz) @panic(", "if (false) @panic(");
     return b.addWriteFiles().add("zig-cov-test-runner.zig", runner);
 }
