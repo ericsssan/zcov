@@ -1006,11 +1006,11 @@ fn enumerateDwarf(
     }
 }
 
-/// Zig 0.17 can give the rows before a function's first statement a line from
-/// somewhere else, seen with generic functions: another function's, or one
-/// past the end of the file. The body's rows and `DW_AT_decl_line` are right.
-/// Put those leading rows back on the line of the body's opening brace, where
-/// a correct table (and 0.18) has them.
+/// Zig 0.17 can give a function's own rows, those not for any statement, a line
+/// from somewhere else, seen with generic functions: another function's, or one
+/// past the end of the file. The statements' rows and `DW_AT_decl_line` are
+/// right. Put the wrong rows back on the line of the body's opening brace,
+/// where a correct table (and 0.18) has them.
 fn repairFunctionStarts(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1048,7 +1048,7 @@ fn repairDwarf(
         const top = @backingInt(cu.funcs_start);
         for (cu.funcs_by_pc.items(.low_pc)[top..], cu.funcs_by_pc.items(.high_pc)[top..], cu.funcs_by_pc.items(.func)[top..]) |low, high, fi| {
             const decl_line = cu.funcs.items[@backingInt(fi)].decl_line orelse continue;
-            var n = std.sort.lowerBound(u64, addrs, low, debug.Dwarf.order_u64);
+            const n = std.sort.lowerBound(u64, addrs, low, debug.Dwarf.order_u64);
             if (n == addrs.len or addrs[n] != low) continue;
             const first = rows[n];
             if (first.isInvalid()) continue;
@@ -1062,12 +1062,31 @@ fn repairDwarf(
                 } else |_| {} // unreadable: keep the rows as they are
             }
             const line = file.value_ptr.get(decl_line) orelse continue;
-            if (line == first.line) continue;
-            while (n < addrs.len and addrs[n] < high) : (n += 1) {
-                const row = &rows[n];
-                if (row.isInvalid() or row.file != first.file or row.line != first.line) break;
-                row.line = line;
-            }
+            var end = n;
+            while (end < addrs.len and addrs[end] < high) end += 1;
+            repairRows(rows[n..end], line);
+        }
+    }
+}
+
+/// Move the wrong rows among `rows`, one function's in address order, to
+/// `line`. The first row's line is the wrong one, if it is not `line` already.
+fn repairRows(rows: anytype, line: u32) void {
+    const first = rows[0];
+    // A function that starts with a column starts with code, as a naked one
+    // does: its line table is right.
+    if (first.line == line or first.line == 0 or first.column != 0) return;
+    // The rows before the first statement can have any column. After it, the
+    // wrong line comes back (epilogues, spills); only rows without a column are
+    // moved, so one that carries a column keeps the wrong line.
+    var leading = true;
+    for (rows) |*row| {
+        if (row.isInvalid() or row.file != first.file) {
+            leading = false;
+        } else if (row.line == first.line) {
+            if (leading or row.column == 0) row.line = line;
+        } else if (row.line != 0) {
+            leading = false;
         }
     }
 }
@@ -1338,6 +1357,41 @@ test "joinSourcePath resolves . and .. in the result" {
     const p = try joinSourcePath(a, "/home/u/proj", "../other/./src", "x.zig");
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/other/src/x.zig", p);
+}
+
+const TestRow = struct {
+    line: u32,
+    column: u32,
+    file: u32 = 1,
+
+    fn isInvalid(_: TestRow) bool {
+        return false;
+    }
+};
+
+fn expectRepaired(brace: u32, before: []const [2]u32, after: []const u32) !void {
+    var rows: [16]TestRow = undefined;
+    for (before, rows[0..before.len]) |b, *row| row.* = .{ .line = b[0], .column = b[1] };
+    repairRows(rows[0..before.len], brace);
+    for (after, rows[0..before.len]) |want, row| try std.testing.expectEqual(want, row.line);
+}
+
+test "repairRows moves the start rows and the wrong line's later rows without a column" {
+    // As Zig 0.17.1 writes a generic function: line:column.
+    try expectRepaired(
+        15,
+        &.{ .{ 57, 0 }, .{ 0, 0 }, .{ 57, 3 }, .{ 16, 5 }, .{ 57, 0 }, .{ 0, 0 }, .{ 17, 5 }, .{ 57, 0 } },
+        &.{ 15, 0, 15, 16, 15, 0, 17, 15 },
+    );
+}
+
+test "repairRows leaves a statement on the wrong line where it is" {
+    try expectRepaired(4, &.{ .{ 24, 0 }, .{ 5, 9 }, .{ 24, 9 }, .{ 24, 0 } }, &.{ 4, 5, 24, 4 });
+}
+
+test "repairRows leaves a function that starts with code alone" {
+    // A naked function: its first row is its first instruction's.
+    try expectRepaired(28, &.{ .{ 29, 5 }, .{ 30, 5 } }, &.{ 29, 30 });
 }
 
 test "countLines counts a final line without a newline" {

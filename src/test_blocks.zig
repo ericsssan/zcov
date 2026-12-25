@@ -57,16 +57,30 @@ pub fn find(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
 pub const Lines = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    /// file path → its test spans.
-    files: std.StringHashMapUnmanaged([]Span) = .empty,
+    /// file path → what was read from it.
+    files: std.StringHashMapUnmanaged(File) = .empty,
+    /// When the test binary being reported was built, if known.
+    built: ?std.Io.Timestamp = null,
+
+    const File = struct {
+        spans: []Span,
+        modified: std.Io.Timestamp,
+        warned: bool = false,
+    };
 
     pub fn deinit(self: *Lines) void {
         var it = self.files.iterator();
         while (it.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
+            self.gpa.free(entry.value_ptr.spans);
         }
         self.files.deinit(self.gpa);
+    }
+
+    /// Set `built` from the test binary that the next lines come from.
+    pub fn setBinary(self: *Lines, path: []const u8) void {
+        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch null;
+        self.built = if (stat) |st| st.mtime else null;
     }
 
     /// A file that cannot be read is an error: its test lines would otherwise
@@ -74,14 +88,23 @@ pub const Lines = struct {
     /// (unknown) is in no test.
     pub fn contains(self: *Lines, path: []const u8, line: u32) !bool {
         if (line == 0) return false;
-        const spans = self.files.get(path) orelse try self.load(path);
-        for (spans) |s| {
+        const file = self.files.getPtr(path) orelse try self.load(path);
+        // The tests of an edited file may not be where they were when the
+        // binary was built, so code outside them could be left out.
+        if (!file.warned) if (self.built) |built| if (file.modified.nanoseconds > built.nanoseconds) {
+            file.warned = true;
+            std.debug.print(
+                "zig-cov: warning: --exclude-tests: '{s}' was modified after the test binary was built; if its contents changed, rerun the tests\n",
+                .{path},
+            );
+        };
+        for (file.spans) |s| {
             if (line >= s.start_line and line <= s.end_line) return true;
         }
         return false;
     }
 
-    fn load(self: *Lines, path: []const u8) ![]Span {
+    fn load(self: *Lines, path: []const u8) !*File {
         const source = std.Io.Dir.cwd().readFileAllocOptions(
             self.io,
             path,
@@ -95,12 +118,17 @@ pub const Lines = struct {
         };
         defer self.gpa.free(source);
 
+        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| {
+            std.debug.print("zig-cov: --exclude-tests: cannot read '{s}': {t}\n", .{ path, err });
+            return error.TestSourceUnreadable;
+        };
         const spans = try find(self.gpa, source);
         errdefer self.gpa.free(spans);
         const key = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(key);
-        try self.files.put(self.gpa, key, spans);
-        return spans;
+        const entry = try self.files.getOrPut(self.gpa, key);
+        entry.value_ptr.* = .{ .spans = spans, .modified = stat.mtime };
+        return entry.value_ptr;
     }
 };
 
@@ -192,4 +220,23 @@ test "Lines answers by line, and fails on a file it cannot read" {
     try std.testing.expect(!try lines.contains(path, 1));
     for (2..5) |line| try std.testing.expect(try lines.contains(path, @intCast(line)));
     try std.testing.expect(!try lines.contains(path, 5));
+}
+
+test "Lines notes a source modified after the test binary was built" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "fn f() void {}\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+
+    var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    defer lines.deinit();
+    // The source itself stands in for a binary built no earlier than it.
+    lines.setBinary(path);
+    _ = try lines.contains(path, 1);
+    try std.testing.expect(!lines.files.get(path).?.warned);
+    // The file is read once, but checked against every binary.
+    lines.built = .{ .nanoseconds = 0 };
+    _ = try lines.contains(path, 1);
+    try std.testing.expect(lines.files.get(path).?.warned);
 }

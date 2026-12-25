@@ -4,6 +4,8 @@ pub fn build(b: *std.Build) void {
     const coverage = b.option(bool, "coverage", "Enable coverage instrumentation") orelse false;
     const rt_path = b.option([]const u8, "coverage-rt", "Path to the coverage runtime");
     const target = b.standardTargetOptions(.{});
+    // The integration test also measures an optimised build.
+    const optimize = b.standardOptimizeOption(.{});
     const unmeasured = b.createModule(.{
         .root_source_file = b.path("src/unmeasured.zig"),
         .target = target,
@@ -15,7 +17,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .imports = &.{.{ .name = "unmeasured", .module = unmeasured }},
-            .optimize = .Debug,
+            .optimize = optimize,
             .fuzz = coverage,
             .link_libc = coverage,
         }),

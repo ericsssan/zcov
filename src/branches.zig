@@ -98,8 +98,9 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
     return out.toOwnedSlice(gpa);
 }
 
-/// For every function with a body in `source`: the line of its `fn` keyword
-/// (DWARF's `DW_AT_decl_line`) to the line of the body's opening brace.
+/// For every function with a body in `source`: the line its declaration starts
+/// on, with `pub` or another modifier (DWARF's `DW_AT_decl_line`), to the line
+/// of the body's opening brace.
 /// Allocates the result and the parse tree with `arena`.
 pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, u32) {
     var out: std.AutoHashMapUnmanaged(u32, u32) = .empty;
@@ -119,10 +120,10 @@ pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Au
     for (0..tree.nodes.len) |i| {
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (tree.nodeTag(node) != .fn_decl) continue;
-        const proto, const body = tree.nodeData(node).node_and_node;
+        _, const body = tree.nodeData(node).node_and_node;
         try out.put(
             arena,
-            lineOf(newlines.items, tree.tokenStart(tree.nodeMainToken(proto))),
+            lineOf(newlines.items, tree.tokenStart(tree.firstToken(node))),
             lineOf(newlines.items, tree.tokenStart(tree.firstToken(body))),
         );
     }
@@ -441,4 +442,25 @@ test "markNested: a deferred statement is nested until it ends" {
     var got: [ps.len]bool = undefined;
     markNested(src, &ps, &got);
     try std.testing.expectEqualSlices(bool, &.{ false, true, true, false, false }, &got);
+}
+
+test "functionBodyLines keys on the line the declaration starts on" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const lines = try functionBodyLines(arena.allocator(),
+        \\/// Doc comment.
+        \\pub
+        \\fn f(comptime T: type) T {
+        \\}
+        \\const S = struct {
+        \\    pub inline fn
+        \\    g(x: u8)
+        \\    u8 {
+        \\        return x;
+        \\    }
+        \\};
+    );
+    try std.testing.expectEqual(2, lines.count());
+    try std.testing.expectEqual(3, lines.get(2).?);
+    try std.testing.expectEqual(8, lines.get(6).?);
 }
