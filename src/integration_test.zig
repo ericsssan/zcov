@@ -542,7 +542,67 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] --exclude-tests leaves test blocks out of the report and --fail-under\n", .{step});
 
+    try checkReportArgs(gpa, io, cli, zcov_dir, zcov_files[0]);
+    step += 1;
+    std.debug.print("PASS [{d}] report takes relative paths and rejects unknown options\n", .{step});
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
+}
+
+/// Run `zig-cov report` from a directory above the test binary, naming the
+/// .zcov and, inside it, the binary by relative paths.
+fn checkReportArgs(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cli: []const u8,
+    temp_dir: []const u8,
+    zcov_path: []const u8,
+) !void {
+    var data = try zcov_format.read(gpa, io, zcov_path);
+    defer data.deinit();
+    const bin_dir = std.fs.path.dirname(data.bin_path).?;
+    const bin_name = std.fs.path.basename(data.bin_path);
+    const nested = try std.fs.path.join(gpa, &.{ std.fs.path.basename(bin_dir), bin_name });
+    defer gpa.free(nested);
+    // `report` runs outside the build root, which `sample_dir` is relative to.
+    const project_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, build_options.sample_dir, gpa);
+    defer gpa.free(project_abs);
+    const abs_project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project_abs});
+    defer gpa.free(abs_project_arg);
+
+    // The binary as a bare file name, then with a directory.
+    const cases = [_]struct { cwd: []const u8, bin: []const u8, zcov: [:0]const u8 }{
+        .{ .cwd = bin_dir, .bin = bin_name, .zcov = "report-args-bare.zcov" },
+        .{ .cwd = std.fs.path.dirname(bin_dir).?, .bin = nested, .zcov = "report-args-nested.zcov" },
+    };
+    for (cases) |case| {
+        const path = try std.fs.path.joinZ(gpa, &.{ case.cwd, case.zcov });
+        defer gpa.free(path);
+        _ = std.c.unlink(path.ptr);
+        try zcov_format.write(path, data.slide, case.bin, data.pcs, data.counts);
+        defer _ = std.c.unlink(path.ptr);
+
+        const result = try std.process.run(gpa, io, .{
+            .argv = &.{ cli, "report", "--format=lcov", "--color=auto", abs_project_arg, case.zcov },
+            .cwd = .{ .path = case.cwd },
+        });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) {
+            std.debug.print("[zig-cov stderr]\n{s}\n", .{result.stderr});
+            fail("report: relative paths must give a report");
+        }
+        check(contains(result.stdout, "SF:"), "report: the report must list source files");
+    }
+
+    const result = try std.process.run(gpa, io, .{
+        .argv = &.{ cli, "report", "--bogus", zcov_path },
+        .cwd = .{ .path = temp_dir },
+    });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    check(result.term == .exited and result.term.exited == 125, "report: an unknown option must exit 125");
+    check(contains(result.stderr, "unknown option '--bogus'"), "report: an unknown option must be named");
 }
 
 /// Run test/exclude-tests with and without `--exclude-tests`. Its code ends at

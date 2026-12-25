@@ -167,7 +167,11 @@ const Opts = struct {
     exclude_tests: bool = false,
     /// Cap on annotations emitted by --format=github (0 = unlimited).
     max_annotations: usize = 10,
+    /// Arguments before `--` that are not zig-cov options, and all after it.
     extra_args: std.ArrayList([]const u8) = .empty,
+    /// First argument before `--` that looks like an option but is not one of
+    /// zig-cov's. `test` passes it to `zig build`; `report` rejects it.
+    unknown_option: ?[]const u8 = null,
 
     fn deinit(self: *Opts, gpa: std.mem.Allocator) void {
         self.include.deinit(gpa);
@@ -259,6 +263,8 @@ fn parseOpts(gpa: std.mem.Allocator, raw_args: []const []const u8) !Opts {
             };
         } else if (std.mem.eql(u8, arg, "--color=on")) {
             opts.color = true;
+        } else if (std.mem.eql(u8, arg, "--color=auto")) {
+            opts.color = (Opts{}).color;
         } else if (std.mem.eql(u8, arg, "--color=off")) {
             opts.color = false;
         } else if (std.mem.startsWith(u8, arg, "--project=")) {
@@ -276,6 +282,7 @@ fn parseOpts(gpa: std.mem.Allocator, raw_args: []const []const u8) !Opts {
                 std.process.exit(exit_error);
             };
         } else {
+            if (arg.len > 1 and arg[0] == '-' and opts.unknown_option == null) opts.unknown_option = arg;
             try opts.extra_args.append(gpa, arg);
         }
     }
@@ -350,16 +357,20 @@ fn cmdTest(
 // ---------------------------------------------------------------------------
 
 fn cmdReport(gpa: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !void {
-    if (raw_args.len == 0) {
-        std.debug.print("zig-cov: report: no .zcov files specified\n", .{});
-        std.process.exit(exit_error);
-    }
-
     var opts = try parseOpts(gpa, raw_args);
     defer opts.deinit(gpa);
 
+    if (opts.unknown_option) |arg| {
+        std.debug.print("zig-cov: report: unknown option '{s}' (see zig-cov --help)\n", .{arg});
+        std.process.exit(exit_error);
+    }
+
     // Positional args (non-option args) are the .zcov files.
     const zcov_files = opts.extra_args.items;
+    if (zcov_files.len == 0) {
+        std.debug.print("zig-cov: report: no .zcov files specified\n", .{});
+        std.process.exit(exit_error);
+    }
     const code = (try generateReport(gpa, io, zcov_files, &opts)).exitCode();
     if (code != 0) std.process.exit(code);
 }
@@ -709,6 +720,18 @@ test "parse opts - max-annotations" {
     var n = try parseOpts(alloc, &.{"--max-annotations=25"});
     defer n.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 25), n.max_annotations);
+}
+
+test "parse opts - unknown option before -- is recorded" {
+    const alloc = std.testing.allocator;
+    var opts = try parseOpts(alloc, &.{ "a.zcov", "--color=auto", "--bogus", "-x", "--", "--other" });
+    defer opts.deinit(alloc);
+    try std.testing.expectEqualStrings("--bogus", opts.unknown_option.?);
+    try std.testing.expect(opts.color);
+
+    var known = try parseOpts(alloc, &.{ "a.zcov", "-", "--color=auto", "--", "--other" });
+    defer known.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]const u8, null), known.unknown_option);
 }
 
 test "parse opts - positional arguments are kept as extra args" {

@@ -585,7 +585,7 @@ pub const ZcovData = struct {
 
 /// Read a .zcov file. Caller owns the returned ZcovData (call deinit).
 pub fn read(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ReadError!ZcovData {
-    var file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
     var fr = file.reader(io, &.{});
