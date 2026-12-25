@@ -749,13 +749,15 @@ zig build bench
 
   zig-cov does that from the program's control flow. It decodes each instrumented function's machine code into basic blocks (AArch64, and the x86-64 instructions LLVM emits) and propagates what the counters prove: code that every path to a block that ran passes through, or that every path from it reaches, ran too; code reachable only through a block that never ran did not; a panic or trap path is presumed not taken, since the process would have died before writing its counters. Each line then takes the status of the code it starts in. This is what makes the lines after a successful `try` read as covered: Zig lays the `try`'s error stub, which has a counter, in front of the success path, which has none, so going by address order alone reports them missed.
 
+  When a function is inlined, the calling line can be left without any code of its own that runs, as `defer list.deinit(gpa);` is in a `ReleaseSafe` build. zig-cov also counts a line as run when the debug info says it made an inlined call and a call inside the inlined code ran. Only a call counts, because the optimiser can move a comparison or a load out of a branch that was not taken. Inlined code that makes no call, or reaches none, leaves the line as it was.
+
   Where the counters cannot settle a line, zig-cov leaves it out of the report rather than guess:
 
   - Switch prongs. Zig gives them no counters, so with several prongs nothing says which ran.
   - Code after a `try` whose error path ran: the counters show the error path was taken, not whether the success path also was on some other call.
   - Lines of an `else` or `_` prong, of the right side of `and`, `or`, `orelse` or `catch`, and of an `if`, `while` or `for` body without braces, when some of the code carrying the line's number is not shown to have run. The compiler can give the code after the `switch`, operand or branch those numbers too. A line that did run can be left out this way. A line that also holds the condition or the left side is not affected.
 
-  Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output; `--format=github` and LCOV output do not. `--fail-under` judges only the other lines, so a high percentage can pass while many lines are not settled. With several test binaries, a line that one of them cannot settle is left out unless another shows that it ran, even if the others report no hit. This can raise the percentage.
+  Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output. Only the summary and JSON output report that count. `--fail-under` judges only the other lines, so a high percentage can pass while many lines are not settled. With several test binaries, a line that one of them cannot settle is left out unless another shows that it ran, even if the others report no hit. This can raise the percentage.
 
   Known errors that remain:
 

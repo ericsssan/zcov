@@ -4,6 +4,8 @@
 // //@X never ran and must be reported missed. Unmarked lines are not judged.
 // The tests in root.zig decide what runs; keep the two files in step.
 
+const std = @import("std");
+
 fn mayFail(x: i32) !i32 {
     if (x < 0) return error.Negative; //@H
     return x + 1; //@H
@@ -180,4 +182,58 @@ pub fn prongErrdefer(op: u8, x: i32) !i32 {
         },
         else => unreachable,
     }
+}
+
+// Optimised builds inline these, and can leave the calling line without any
+// code of its own that runs. Lines that never ran must not gain a hit from
+// code the optimiser moved out of their branch.
+pub var inline_sum: u64 = 0;
+
+noinline fn opaqueCall(x: u64) u64 {
+    std.mem.doNotOptimizeAway(x);
+    return x +% 1;
+}
+
+inline fn wraps(x: u64) u64 {
+    return opaqueCall(x) +% 2;
+}
+
+inline fn isBig(x: u64) bool {
+    return x *% 3 > 100;
+}
+
+pub fn deferredInline(items: []const u8) !usize {
+    var list: std.ArrayList(u8) = .empty; //@H
+    defer list.deinit(std.testing.allocator); //@H
+    try list.appendSlice(std.testing.allocator, items); //@H
+    return list.items.len; //@H
+}
+
+pub fn neverInlined(take: bool, x: u64) u64 {
+    var r = x;
+    if (take) {
+        r = wraps(x); //@M
+    }
+    return r; //@H
+}
+
+pub fn neverIteratedInline(xs: []const u64) void {
+    for (xs) |x| {
+        inline_sum +%= wraps(x); //@M
+    }
+}
+
+pub fn shortCircuitInline(take: bool, x: u64) bool {
+    return take and //@H
+        isBig(x); //@M
+}
+
+pub fn oneArmInline(take: bool, x: u64) u64 {
+    var r: u64 = 0;
+    if (take) {
+        r = wraps(x); //@M
+    } else {
+        r = wraps(x); //@H
+    }
+    return r; //@H
 }

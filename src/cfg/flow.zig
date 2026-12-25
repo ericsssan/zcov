@@ -174,6 +174,51 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     };
 }
 
+/// Addresses, sorted, of the calls that ran in the functions at `functions`
+/// (indices into `image.functions`, ascending).
+///
+/// A call is evidence of the source it came from in a way other instructions
+/// are not: the optimiser does not move one out of its branch, whereas it may
+/// run a comparison or a load whether or not the source asked for it. Calls it
+/// inserts itself say nothing and are left out. Caller owns the result.
+pub fn runCalls(
+    gpa: std.mem.Allocator,
+    image: binary.Image,
+    result: Result,
+    functions: []const u32,
+) std.mem.Allocator.Error![]u64 {
+    var calls: std.ArrayList(u64) = .empty;
+    errdefer calls.deinit(gpa);
+    for (functions) |fi| {
+        const f = image.functions[fi];
+        var walker: Walker = .{ .arch = image.arch, .f = f };
+        while (true) {
+            const insn = (walker.next() catch break) orelse break;
+            const code = f.code[walker.off - insn.len ..];
+            const direct = switch (insn.kind) {
+                .call => true,
+                // A tail call. A branch inside the function is not a call.
+                .jump => insn.target -% f.addr >= f.code.len,
+                else => false,
+            };
+            const indirect = insn.kind == .normal and switch (image.arch) {
+                .aarch64 => aarch64.isIndirectCall(std.mem.readInt(u32, code[0..4], .little)),
+                .x86_64 => x86_64.isIndirectCall(code[0..insn.len]),
+            };
+            if (!direct and !indirect) continue;
+            if (direct) if (binary.find(image.functions, insn.target)) |to| {
+                // Coverage callbacks and the pieces `ReleaseSmall` outlines.
+                const name = image.functions[to].name;
+                if (std.mem.indexOf(u8, name, "__sanitizer_cov") != null or
+                    std.mem.indexOf(u8, name, "OUTLINED_FUNCTION") != null) continue;
+            };
+            const region = result.regions[result.regionAt(walker.pc) orelse continue];
+            if (region.status == .executed and walker.pc >= region.counter_end) try calls.append(gpa, walker.pc);
+        }
+    }
+    return calls.toOwnedSlice(gpa);
+}
+
 /// Walks a function's instructions in address order, skipping recorded data.
 /// Undecodable bytes after a return, jump or trap can mark the end of the code.
 pub const Walker = struct {
