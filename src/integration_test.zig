@@ -563,11 +563,86 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] --exclude-tests leaves test blocks out of the report and --fail-under\n", .{step});
 
+    // A test binary run by path keeps its coverage under a cleared
+    // environment, another step's environment is left alone, and a
+    // ReleaseSmall test keeps its debug info.
+    {
+        const lcov_path = try std.fs.path.join(gpa, &.{ zcov_dir, "wrapper-env.lcov" });
+        defer gpa.free(lcov_path);
+        const code = try runCli(gpa, io, init.environ_map, cli, build_options.wrapper_env_dir, lcov_path);
+        check(code == 0, "zig-cov test on the wrapper-env project exited non-zero");
+        var report = try Lcov.load(gpa, io, lcov_path);
+        defer report.deinit();
+        for ([_][]const u8{ "src/modes.zig", "src/by_path.zig" }) |file| {
+            const hits = report.hits(file, 2) orelse fail("wrapper-env: a tested file is missing from the report");
+            check(hits > 0, "wrapper-env: the tested function must be hit");
+        }
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] cleared environments and release test binaries are handled\n", .{step});
+
+    try checkLostCaptures(gpa, io, init.environ_map, cli, zcov_dir);
+    step += 1;
+    std.debug.print("PASS [{d}] lost coverage is kept or reported, and fails --fail-under\n", .{step});
+
     try checkReportArgs(gpa, io, cli, zcov_dir, zcov_files[0]);
     step += 1;
     std.debug.print("PASS [{d}] report takes relative paths and rejects unknown options\n", .{step});
 
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
+}
+
+/// Run the two projects that lose coverage, each with a threshold the figures
+/// that remain would meet.
+fn checkLostCaptures(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    temp_dir: []const u8,
+) !void {
+    var env = try cliEnv(gpa, parent_env);
+    defer env.deinit();
+    // A cache directory of the user's must not hide the other-target list.
+    const cache_dir = try std.fs.path.join(gpa, &.{ temp_dir, "user-cache" });
+    defer gpa.free(cache_dir);
+
+    for ([_][]const u8{ build_options.lost_captures_dir, build_options.manual_lost_dir }, [_]bool{ false, true }) |dir_path, manual| {
+        const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{dir_path});
+        defer gpa.free(project_arg);
+        // With the manual setup, also give the build arguments of its own.
+        const argv = [_][]const u8{ cli, "test", "--format=lcov", "--fail-under=1", project_arg, "--", "--cache-dir", cache_dir };
+        const result = try std.process.run(gpa, io, .{
+            .argv = argv[0..if (manual) argv.len else argv.len - 3],
+            .environ_map = &env,
+        });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        std.debug.print("[zig-cov stderr]\n{s}\n", .{result.stderr});
+
+        // Coverage the cleared run step wrote into the project.
+        var strays: usize = 0;
+        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".zcov")) continue;
+            strays += 1;
+            try dir.deleteFile(io, entry.name);
+        }
+
+        check(result.term == .exited and result.term.exited == 1, "lost captures: --fail-under must fail");
+        if (manual) {
+            check(strays == 1 and contains(result.stderr, "wrote coverage outside"), "manual setup: the capture in the project must be reported");
+            check(contains(result.stderr, "zig-cov: not measuring 1 test compile(s)"), "manual setup: the other-target test must be listed");
+            check(contains(result.stdout, "kept.zig"), "manual setup: the other capture must be reported");
+        } else {
+            check(strays == 0 and contains(result.stdout, "cleared.zig"), "a cleared environment must not lose coverage");
+            check(contains(result.stderr, "no debug info"), "a test binary without debug info must be reported");
+            check(contains(result.stderr, "1 test process(es) could not write their coverage"), "a capture that cannot be written must be reported");
+            check(contains(result.stderr, "2 coverage capture(s) were lost"), "a capture that cannot be written must count as lost");
+        }
+    }
 }
 
 /// Run `zig-cov report` from a directory above the test binary, naming the
@@ -614,6 +689,20 @@ fn checkReportArgs(
             fail("report: relative paths must give a report");
         }
         check(contains(result.stdout, "SF:"), "report: the report must list source files");
+    }
+
+    // A capture that cannot be read fails a threshold the others meet.
+    const broken = try std.fs.path.join(gpa, &.{ temp_dir, "broken.zcov" });
+    defer gpa.free(broken);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = broken, .data = "not a capture" });
+    for ([_][]const u8{ "--fail-under=1", "--fail-under=0" }, [_]u8{ 1, 0 }) |threshold, want| {
+        const lost = try std.process.run(gpa, io, .{
+            .argv = &.{ cli, "report", threshold, abs_project_arg, zcov_path, broken },
+        });
+        defer gpa.free(lost.stdout);
+        defer gpa.free(lost.stderr);
+        check(lost.term == .exited and lost.term.exited == want, "report: a lost capture must fail --fail-under, and only that");
+        check(contains(lost.stderr, "failed to process"), "report: a lost capture must be named");
     }
 
     const result = try std.process.run(gpa, io, .{

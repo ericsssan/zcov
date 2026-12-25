@@ -152,13 +152,34 @@ fn exitWrite(writeFn: *const fn () void) void {
 }
 
 fn exitWriteReport() void {
-    writeCoverage() catch |err| switch (err) {
-        error.FileExists => std.debug.print(
-            "zig-cov: not writing coverage: {s}/coverage-{d}.zcov already exists (zig-cov never replaces a .zcov; delete it or use a clean directory)\n",
-            .{ prepared.outDir(), std.c.getpid() },
-        ),
-        else => std.debug.print("zig-cov: failed to write coverage: {}\n", .{err}),
+    writeCoverage() catch |err| {
+        markLost();
+        switch (err) {
+            error.FileExists => std.debug.print(
+                "zig-cov: not writing coverage: {s}/coverage-{d}.zcov already exists (zig-cov never replaces a .zcov; delete it or use a clean directory)\n",
+                .{ prepared.outDir(), std.c.getpid() },
+            ),
+            else => std.debug.print("zig-cov: failed to write coverage: {}\n", .{err}),
+        }
     };
+}
+
+/// Leave `coverage-<pid>.lost` in zig-cov's directory, so that `zig-cov test`
+/// knows this process's coverage is missing without reading what it printed.
+/// The file is empty, so it can usually be made where the capture could not (a
+/// file size limit, a full disk). Without ZIG_COV_DIR there is nobody to tell.
+/// Async-signal-safe, like `writeRaw`.
+fn markLost() void {
+    if (prepared.dir_len == 0) return;
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(
+        &path_buf,
+        "{s}/coverage-{d}" ++ zcov.lost_suffix,
+        .{ prepared.outDir(), std.c.getpid() },
+        0,
+    ) catch return;
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+    if (fd >= 0) _ = std.c.close(fd);
 }
 
 fn writeCoverage() !void {
@@ -171,6 +192,7 @@ fn writeCoverage() !void {
             "zig-cov: counter/PC table length mismatch ({d} != {d}); skipping\n",
             .{ cntrs.len, pcs.len },
         );
+        markLost();
         return;
     }
 
@@ -193,7 +215,8 @@ fn writeCoverage() !void {
 fn writeRaw() !void {
     const cntrs = counters();
     const pcs = blockPcs();
-    if (cntrs.len == 0 or cntrs.len != pcs.len) return;
+    if (cntrs.len == 0 or pcs.len == 0) return;
+    if (cntrs.len != pcs.len) return error.CountMismatch;
 
     // The PID is taken now, not at startup, so a forked child that exits
     // writes its own file instead of overwriting its parent's.
@@ -289,6 +312,7 @@ fn resetFatalStateInChild() callconv(.c) void {
 
 fn fatalWrite() void {
     writeRaw() catch |err| {
+        markLost();
         // stdio is not safe here; write(2) a fixed message to stderr.
         const msg = switch (err) {
             error.FileExists => "zig-cov: not writing coverage: the .zcov already exists (zig-cov never replaces one; delete it or use a clean directory)\n",

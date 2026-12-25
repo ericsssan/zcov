@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const zcov_format = @import("runtime/zcov_format.zig");
 
 pub const OrchestratorError = error{
     ZigNotFound,
@@ -36,6 +37,9 @@ pub const RunResult = struct {
     test_exit_code: u8,
     /// Paths to all .zcov files collected (may be empty if no tests ran).
     zcov_files: [][]u8,
+    /// Captures missing from zcov_dir: written into the project directory, or
+    /// not written at all.
+    lost_captures: usize,
     allocator: std.mem.Allocator,
     io: std.Io,
 
@@ -108,14 +112,16 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     // null when the project's own build.zig is run as before instead: when it
     // has the manual setup, uses b.lazyImport, or the directory is read-only.
     var wrapper_name_buf: [64]u8 = undefined;
-    const wrapper_name = try setUpWrapper(allocator, io, opts.project_dir, &wrapper_name_buf);
+    var manual_setup = false;
+    const wrapper_name = try setUpWrapper(allocator, io, opts.project_dir, &wrapper_name_buf, &manual_setup);
     // Declared before the removal so it runs after it: the handler stays armed
     // until the file is gone.
     defer if (wrapper_name != null) clearCleanupWrapper();
     defer if (wrapper_name) |name| removeWrapper(io, opts.project_dir, name);
 
     try argv.appendSlice(allocator, &.{ zig_path, "build" });
-    if (wrapper_name) |name| try argv.appendSlice(allocator, &.{ "--build-file", name });
+    // With the manual setup the wrapper only lists what is not measured.
+    if (wrapper_name) |name| if (!manual_setup) try argv.appendSlice(allocator, &.{ "--build-file", name });
     try argv.appendSlice(allocator, &.{ "test", "-Dcoverage=true", cov_rt_arg });
 
     for (opts.extra_args) |arg| try argv.append(allocator, arg);
@@ -142,6 +148,11 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     const lock_path = try std.fs.path.join(allocator, &.{ zcov_dir, "lock" });
     defer allocator.free(lock_path);
     try child_env.put("ZIG_COV_LOCK", lock_path);
+
+    // A test process without ZIG_COV_DIR (a run step that clears the
+    // environment) writes its .zcov into its working directory.
+    var captures_before = try projectCaptures(allocator, io, opts.project_dir);
+    defer freeNames(allocator, &captures_before);
 
     // Run the build.
     // Print the command as text. ({any} on [][]const u8 renders each argument as
@@ -170,6 +181,31 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     // the caller report first and pass the failure on afterwards.
     const test_exit_code = exitCodeOf(result.term);
 
+    if (manual_setup) if (wrapper_name) |name| {
+        // A cache of its own: in the run's, 0.17 reuses the configuration of
+        // the direct build and never runs the wrapper.
+        const list_cache = try std.fs.path.join(allocator, &.{ zcov_dir, "list-cache" });
+        defer allocator.free(list_cache);
+        try listForeignTests(allocator, io, opts, &child_env, zig_path, name, cov_rt_arg, list_cache);
+    };
+
+    var captures_after = try projectCaptures(allocator, io, opts.project_dir);
+    defer freeNames(allocator, &captures_after);
+    var lost_captures: usize = try countUnwritten(io, zcov_dir);
+    if (lost_captures != 0) std.debug.print(
+        "zig-cov: warning: {d} test process(es) could not write their coverage; it is not in the report\n",
+        .{lost_captures},
+    );
+    for (captures_after.keys()) |name| {
+        if (captures_before.contains(name)) continue;
+        lost_captures += 1;
+        std.debug.print(
+            "zig-cov: warning: a test process wrote coverage outside zig-cov's directory, to {s} in the\n" ++
+                "         project; it is not in the report (does a run step clear the environment?)\n",
+            .{name},
+        );
+    }
+
     // Collect .zcov files.
     const zcov_files = try collectZcovFiles(allocator, io, zcov_dir);
     errdefer {
@@ -182,9 +218,105 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
         .zcov_dir = zcov_dir_owned,
         .test_exit_code = test_exit_code,
         .zcov_files = zcov_files,
+        .lost_captures = lost_captures,
         .allocator = allocator,
         .io = io,
     };
+}
+
+/// How many processes the runtime marked as unable to write their capture.
+fn countUnwritten(io: std.Io, zcov_dir: []const u8) OrchestratorError!usize {
+    var dir = try std.Io.Dir.openDirAbsolute(io, zcov_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    // An error here must not read as "none lost".
+    while (it.next(io) catch return error.TempDirFailed) |entry| {
+        if (std.mem.endsWith(u8, entry.name, zcov_format.lost_suffix)) count += 1;
+    }
+    return count;
+}
+
+const Names = std.array_hash_map.String(void);
+
+/// The names of the .zcov files in the project directory.
+fn projectCaptures(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8) OrchestratorError!Names {
+    var names: Names = .empty;
+    errdefer freeNames(allocator, &names);
+    // Only to warn about: an unlistable directory is not an error.
+    var dir = std.Io.Dir.cwd().openDir(io, project_dir, .{ .iterate = true }) catch return names;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "coverage-") or !std.mem.endsWith(u8, entry.name, ".zcov")) continue;
+        const name = try allocator.dupe(u8, entry.name);
+        errdefer allocator.free(name);
+        try names.put(allocator, name, {});
+    }
+    return names;
+}
+
+fn freeNames(allocator: std.mem.Allocator, names: *Names) void {
+    for (names.keys()) |name| allocator.free(name);
+    names.deinit(allocator);
+}
+
+/// Configure the project once more, through the wrapper, to say which tests of
+/// the manual setup are built for another target. `--list-steps` builds and
+/// runs nothing, so the run itself stays on the project's own build.zig.
+fn listForeignTests(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opts: Options,
+    child_env: *const std.process.Environ.Map,
+    zig_path: []const u8,
+    wrapper_name: []const u8,
+    cov_rt_arg: []const u8,
+    cache_dir: []const u8,
+) OrchestratorError!void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ zig_path, "build", "--build-file", wrapper_name, "--list-steps", "-Dcoverage=true", cov_rt_arg });
+    // After the user's arguments, so that this --cache-dir wins over one of
+    // theirs, and before any "--", past which `zig build` does not read.
+    const end = for (opts.extra_args, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--")) break i;
+    } else opts.extra_args.len;
+    try argv.appendSlice(allocator, opts.extra_args[0..end]);
+    try argv.appendSlice(allocator, &.{ "--cache-dir", cache_dir });
+    try argv.appendSlice(allocator, opts.extra_args[end..]);
+    const result = try std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = opts.project_dir },
+        .environ_map = child_env,
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (exitCodeOf(result.term) != 0) {
+        std.debug.print("zig-cov: could not check build.zig for tests built for another target\n", .{});
+        return;
+    }
+    std.debug.print("{s}", .{foreignList(result.stderr)});
+}
+
+/// The wrapper's list of tests for another target within `output`: its heading
+/// and the indented lines under it. Empty when there is none.
+fn foreignList(output: []const u8) []const u8 {
+    const start = std.mem.indexOf(u8, output, "zig-cov: not measuring ") orelse return "";
+    var end = start;
+    var lines = std.mem.splitScalar(u8, output[start..], '\n');
+    while (lines.next()) |line| {
+        if (end != start and !std.mem.startsWith(u8, line, "           ")) break;
+        end = @min(output.len, end + line.len + 1);
+    }
+    return output[start..end];
+}
+
+test foreignList {
+    const list = "zig-cov: not measuring 1 test compile(s):\n           test (x86_64-windows-gnu)\n";
+    try std.testing.expectEqualStrings(list, foreignList("noise\n" ++ list ++ "Steps:\n"));
+    try std.testing.expectEqualStrings(list, foreignList(list));
+    try std.testing.expectEqualStrings("", foreignList("Steps:\n"));
 }
 
 /// The exit code that stands for how `zig build test` ended: its own exit
@@ -245,7 +377,9 @@ const wrapper_source = @embedFile("build_wrapper.zig");
 /// so no signal can leave it behind. Returns the file name, relative to
 /// `project_dir`, or null when the project's build.zig is to be run directly:
 ///
-///  * it mentions `coverage-rt` as a string literal, which signals manual setup;
+///  * it mentions `coverage-rt` as a string literal, which signals manual setup
+///    (the wrapper is still written, and `manual_setup` set, to list what that
+///    setup cannot measure);
 ///  * it calls `b.lazyImport`, which only compiles when the project's own
 ///    build.zig is the build script `zig build` runs;
 ///  * the wrapper cannot be written (a read-only checkout, a full disk).
@@ -254,6 +388,7 @@ fn setUpWrapper(
     io: std.Io,
     project_dir: []const u8,
     buf: []u8,
+    manual_setup: *bool,
 ) OrchestratorError!?[]const u8 {
     var dir = std.Io.Dir.cwd().openDir(io, project_dir, .{}) catch |e| {
         std.debug.print("zig-cov: cannot open the project directory {s}: {t}\n", .{ project_dir, e });
@@ -289,7 +424,7 @@ fn setUpWrapper(
                     "         manual coverage setup in build.zig (README, Setup).\n",
                 .{},
             );
-            return null;
+            manual_setup.* = true;
         },
         .lazy_import => {
             std.debug.print(

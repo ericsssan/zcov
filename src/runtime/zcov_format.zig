@@ -64,6 +64,10 @@ extern "c" fn fread(ptr: *anyopaque, size: usize, count: usize, stream: *CFile) 
 /// be deleted at any time with `rm coverage-*.zcov.*.tmp`.
 pub const tmp_suffix = ".tmp";
 
+/// Suffix of the empty file the runtime leaves in place of a capture it could
+/// not write (see `markLost` in sancov.zig).
+pub const lost_suffix = ".lost";
+
 /// Write a .zcov file to `path`. `pcs` are the runtime (slid) addresses of every
 /// instrumented block and `counts` their execution counts, index for index.
 /// `slide` is the ASLR slide for the current process.

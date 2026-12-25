@@ -8,6 +8,18 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 - A GitHub Action (`uses: ericsssan/zcov@<commit>`) that downloads the v0.4.0 release, checks it against committed checksums, runs `zig-cov test`, writes a job summary and annotates missed lines on pull requests. Tested on Linux; on macOS runners it uses the untested macOS archives. (Part of [#61](https://github.com/ericsssan/zcov/issues/61))
 
+### Changed
+
+- `--fail-under` now fails when coverage was lost, however high the remaining figure: a `.zcov` file that cannot be read or resolved, one a test process could not write, or one it wrote into the project directory. (Part of [#70](https://github.com/ericsssan/zcov/issues/70))
+
+### Fixed
+
+- A test binary without debug info is reported instead of being left out silently.
+- A test binary that another command runs by path (`addFileArg(getEmittedBin())`) now runs and is measured under the wrapper.
+- A release test build such as `ReleaseSmall` keeps its debug info under the wrapper, unless the project sets `strip = true`.
+- A run step that uses a test binary and calls `clearEnvironment()` no longer loses its coverage under the wrapper. With the optional setup, the `.zcov` it leaves in the project directory is reported.
+- With the optional setup, tests built for another target are listed as not measured. This fails the GitHub Action's `fail-under` once it uses a release with this change.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added
