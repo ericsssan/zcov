@@ -1,0 +1,134 @@
+// Code that runs on several paths carries the line written last, and runs when
+// that line did not. Marked as cases.zig is, and judged in a Debug build only:
+// an optimised build's line figures are approximate.
+pub var sink: u32 = 0;
+
+// The join after a `switch` carries the last line of its `else` prong, and runs
+// whichever prong did.
+pub fn elseLast(n: u32) void {
+    switch (n) { //@H
+        0 => sink +%= 1, //@U
+        else => {
+            sink +%= 2; //@M
+            sink +%= 3; //@M
+        },
+    }
+}
+
+pub fn elseValue(n: u32) u32 {
+    const v = switch (n) { //@H
+        0 => n +% 7,
+        else => blk: {
+            sink +%= 4; //@M
+            break :blk n *% 3; //@M
+        },
+    };
+    return v; //@H
+}
+
+pub const Triple = struct { x: u32, y: u32, z: u32 };
+
+// The test of an `and` or `or` as a whole carries the line of its last operand
+// but one, and runs when that operand was skipped.
+pub fn andSkipped(s: *const Triple) u32 {
+    if (s.x > 1 and //@H
+        s.y > 2 and //@M
+        s.z > 3) //@M
+    {
+        return 1; //@M
+    }
+    return 0; //@H
+}
+
+pub fn orSkipped(s: *const Triple) bool {
+    const r = s.y > 2 or //@H
+        s.x > 1 or //@M
+        s.z > 3; //@M
+    return r; //@H
+}
+
+// Every operand ran: none may be reported missed.
+pub fn andRun(s: *const Triple) u32 {
+    if (s.y > 2 and //@U
+        s.z > 3 and //@U
+        s.y > 4) //@U
+    {
+        return 1; //@H
+    }
+    return 0; //@M
+}
+
+pub fn orRun(s: *const Triple) bool {
+    const r = s.x > 1 or //@U
+        s.x > 2 or //@U
+        s.x > 3; //@U
+    return r; //@H
+}
+
+fn put(x: u32) void {
+    sink +%= x;
+}
+
+fn some(x: u32) ?u32 {
+    return if (x == 0) null else x;
+}
+
+fn fallible(x: u32) !u32 {
+    return if (x == 0) error.Zero else x;
+}
+
+fn twice(x: u32) u32 {
+    sink +%= x;
+    return x *% 2;
+}
+
+// The join after a branch carries the last line of a body without braces.
+pub fn braceless(n: u32, list: []const u32) void {
+    if (n > 9) //@H
+        put(1); //@M
+    if (n == 0) //@H
+        put(2) //@H
+    else
+        put(3); //@M
+    for (list) |v| //@H
+        put(v); //@M
+}
+
+pub fn fallbacks(n: u32) void {
+    const a = some(n) orelse //@H
+        twice(n); //@M
+    const b = fallible(n +% 1) catch //@H
+        twice(n); //@M
+    put(a +% b); //@H
+}
+
+const Some = enum(u32) { zero, _ };
+
+pub fn underscore(n: u32) void {
+    switch (@as(Some, @fromBackingInt(@intCast(n)))) { //@H
+        .zero => put(n), //@U
+        _ => {
+            put(4); //@M
+            put(5); //@M
+        },
+    }
+}
+
+// A braced body whose closing brace shares its last statement's line is shown
+// not to have run, and stays missed rather than not settled.
+// zig fmt: off
+pub fn disproven(n: u32, list: []const u32) void {
+    switch (n) { //@H
+        0 => put(n), //@U
+        else => for (list) |v| { //@X
+            put(v); //@X
+            put(v +% 1); }, //@X
+    }
+    switch (n) { //@H
+        0 => put(n), //@U
+        else => if (n == 1) { //@X
+            put(6); } else { //@X
+            put(7); }, //@X
+    }
+}
+// zig fmt: on

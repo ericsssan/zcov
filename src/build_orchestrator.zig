@@ -296,7 +296,14 @@ fn listForeignTests(
         std.debug.print("zig-cov: could not check build.zig for tests built for another target\n", .{});
         return;
     }
-    std.debug.print("{s}", .{foreignList(result.stderr)});
+    std.debug.print("{s}{s}", .{ foreignList(result.stderr), optimisedNote(result.stderr) });
+}
+
+/// The wrapper's line about optimised builds within `output`, or empty.
+fn optimisedNote(output: []const u8) []const u8 {
+    const start = std.mem.indexOf(u8, output, "zig-cov: note: line figures are approximate") orelse return "";
+    const end = std.mem.indexOfScalarPos(u8, output, start, '\n') orelse return output[start..];
+    return output[start .. end + 1];
 }
 
 /// The wrapper's list of tests for another target within `output`: its heading
@@ -310,6 +317,12 @@ fn foreignList(output: []const u8) []const u8 {
         end = @min(output.len, end + line.len + 1);
     }
     return output[start..end];
+}
+
+test optimisedNote {
+    const note = "zig-cov: note: line figures are approximate for 1 test compile(s) built with optimisation\n";
+    try std.testing.expectEqualStrings(note, optimisedNote("noise\n" ++ note ++ "Steps:\n"));
+    try std.testing.expectEqualStrings("", optimisedNote("Steps:\n"));
 }
 
 test foreignList {

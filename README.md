@@ -753,19 +753,17 @@ zig build bench
 
   - Switch prongs. Zig gives them no counters, so with several prongs nothing says which ran.
   - Code after a `try` whose error path ran: the counters show the error path was taken, not whether the success path also was on some other call.
+  - Lines of an `else` or `_` prong, of the right side of `and`, `or`, `orelse` or `catch`, and of an `if`, `while` or `for` body without braces, when some of the code carrying the line's number is not shown to have run. The compiler can give the code after the `switch`, operand or branch those numbers too. A line that did run can be left out this way. A line that also holds the condition or the left side is not affected.
 
-  Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output, so a high percentage cannot hide a large unsettled part.
+  Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output; `--format=github` and LCOV output do not. `--fail-under` judges only the other lines, so a high percentage can pass while many lines are not settled. With several test binaries, a line that one of them cannot settle is left out unless another shows that it ran, even if the others report no hit. This can raise the percentage.
 
   Known errors that remain:
 
   - Counters are 8 bits and wrap, so a body that ran a multiple of 256 times reads as missed (see Block coverage).
-  - In optimised builds, a loop header or a `return` that the optimiser merged into neighbouring code can read as missed.
+  - In Debug builds, the last line of a multi-line `switch` prong other than `else` or `_` can read as run when the prong did not run ([#70](https://github.com/ericsssan/zcov/issues/70)).
+  - In optimised builds, line figures are approximate. A line the optimiser removed, merged or turned into a branch-free select can read as missed although it ran, or as run although it did not. `zig-cov test` prints a note when a module of a test is built that way, but not when it cannot use its wrapper: a `build.zig` that calls `b.lazyImport`, or a project directory it cannot write to.
   - Zig's debug info for inline calls sometimes files a line under the wrong source file. Rows that point past the end of a file are dropped; the rest cannot be detected.
   - Functions that are never referenced are not compiled, so their files or lines are absent rather than 0%.
-  - Zig 0.17.1 and 0.18 can report lines as run that never ran ([#70](https://github.com/ericsssan/zcov/issues/70)):
-    - A multi-line `else` prong of a `switch` that no later line follows (last in its function, used as a value, or in a loop).
-    - Later conditions of a multi-line `and`/`or` that short-circuited (Debug).
-    - A one-line `if` body compiled to a select (ReleaseSafe).
   - A function zig-cov cannot decode (an architecture other than AArch64 or x86-64, or an instruction its decoder does not know) falls back to address order, where a line is hit if the last counter before it ran. That method has the old errors: lines after a successful `try` read as missed, and lines after code that left early can read as hit.
 
   On a hand-labelled fixture of 164 lines (Debug, identical on macOS and Linux, AArch64 and x86-64), zig-cov misreports one line, a loop body that ran exactly 256 times, and leaves out 16 it cannot settle, 13 of them in switch prongs. Address order alone misreported 34, 7 of them untested lines reported as covered. The integration test pins these cases (`test/accuracy`).

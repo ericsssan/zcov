@@ -55,6 +55,11 @@ pub const Region = struct {
     /// increment before the block's first statement, so the line it carries is
     /// whatever was generated last, often a line from a different branch.
     counter_end: u64,
+    /// The region that immediately dominates this one: null for a function's
+    /// entry and for code the entry does not reach.
+    idom: ?u32 = null,
+    /// Index of the function's first region, which is its entry.
+    function: u32 = 0,
 };
 
 /// A set of regions, all `unknown`, at least one of which ran: the live
@@ -73,6 +78,19 @@ pub const Result = struct {
         gpa.free(self.choices);
         gpa.free(self.choice_regions);
         self.* = undefined;
+    }
+
+    /// Whether every path from its function's entry to region `b` passes
+    /// through region `a`.
+    pub fn dominates(self: Result, a: u32, b: u32) bool {
+        var r = b;
+        while (r != a) r = self.regions[r].idom orelse return false;
+        return true;
+    }
+
+    /// Whether control can get to region `r` from its function's entry.
+    pub fn reachable(self: Result, r: u32) bool {
+        return self.regions[r].function == r or self.regions[r].idom != null;
     }
 
     /// The regions of choice `i`.
@@ -130,10 +148,17 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
             error.OutOfMemory => return error.OutOfMemory,
             error.Undecodable => continue,
         };
-        try cfg.solve(arena);
+        const idom = try cfg.solve(arena);
         const base: u32 = @intCast(regions.items.len);
-        for (cfg.blocks.items, cfg.status.items) |b, s| {
-            try regions.append(gpa, .{ .start = b.start, .end = b.end, .status = s, .counter_end = b.counter_end });
+        for (cfg.blocks.items, cfg.status.items, idom, 0..) |b, s, d, i| {
+            try regions.append(gpa, .{
+                .start = b.start,
+                .end = b.end,
+                .status = s,
+                .counter_end = b.counter_end,
+                .idom = if (d == none or d == i) null else base + d,
+                .function = base,
+            });
         }
         try cfg.collectChoices(gpa, base, &choices, &choice_regions);
         p = q;
@@ -469,7 +494,8 @@ const Cfg = struct {
         }
     }
 
-    fn solve(self: *Cfg, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+    /// Returns each block's immediate dominator, allocated with `gpa`.
+    fn solve(self: *Cfg, gpa: std.mem.Allocator) std.mem.Allocator.Error![]const u32 {
         const nb: u32 = @intCast(self.blocks.items.len);
         const st = self.status.items;
         const blocks = self.blocks.items;
@@ -483,7 +509,7 @@ const Cfg = struct {
         const fwd_order = try reversePostorder(gpa, nb, &[_]u32{0}, self.succs.items);
         defer gpa.free(fwd_order);
         const idom = try dominators(gpa, nb, fwd_order, self.preds.items);
-        defer gpa.free(idom);
+        errdefer gpa.free(idom);
 
         // Post-dominators: the same over the reversed graph, from a virtual
         // exit node (index nb) that every exiting block leads to. Dead ends
@@ -594,6 +620,7 @@ const Cfg = struct {
                 }
             }
         }
+        return idom;
     }
 };
 
