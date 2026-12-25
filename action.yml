@@ -1,0 +1,67 @@
+name: zig-cov coverage
+description: Run `zig-cov test` on a Zig project, add the line coverage to the job summary and annotate missed lines on pull requests.
+
+# Every input reaches the script through `env`, never interpolated into it.
+inputs:
+  working-directory:
+    description: Directory containing build.zig.
+    default: "."
+  fail-under:
+    description: Fail the step if line coverage is below this percentage (0 to 100).
+    default: ""
+  include:
+    description: Only report files whose path contains one of these substrings, one per line. Replaces the default "inside the project directory" filter.
+    default: ""
+  exclude:
+    description: Leave out files whose path contains one of these substrings, one per line.
+    default: ""
+  exclude-tests:
+    description: "true to leave lines inside `test` blocks out."
+    default: "false"
+  format:
+    description: "Also write a report file: lcov, cobertura, json, html or html-pages. Any format but json runs the tests a second time."
+    default: ""
+  output:
+    description: Path of that report, relative to working-directory. Defaults to coverage.lcov, coverage.xml, coverage.json, coverage.html or coverage/.
+    default: ""
+  build-args:
+    description: Extra arguments for `zig build`, one per line.
+    default: ""
+  annotate:
+    description: "Annotate missed lines: auto (pull request events only), true or false."
+    default: "auto"
+  max-annotations:
+    description: Most annotations to emit; 0 for no limit.
+    default: "10"
+
+outputs:
+  line-percent:
+    description: Line coverage, rounded down to one decimal.
+    value: ${{ steps.run.outputs.line-percent }}
+  lines-hit:
+    description: Lines that ran.
+    value: ${{ steps.run.outputs.lines-hit }}
+  lines-found:
+    description: Lines measured.
+    value: ${{ steps.run.outputs.lines-found }}
+  report:
+    description: Absolute path of the report file, when `format` is set and it was written.
+    value: ${{ steps.run.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_FAIL_UNDER: ${{ inputs.fail-under }}
+        INPUT_INCLUDE: ${{ inputs.include }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_EXCLUDE_TESTS: ${{ inputs.exclude-tests }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_BUILD_ARGS: ${{ inputs.build-args }}
+        INPUT_ANNOTATE: ${{ inputs.annotate }}
+        INPUT_MAX_ANNOTATIONS: ${{ inputs.max-annotations }}
+      run: bash "$GITHUB_ACTION_PATH/action/run.sh"

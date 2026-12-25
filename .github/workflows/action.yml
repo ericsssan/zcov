@@ -1,0 +1,102 @@
+name: Action
+
+# Runs ../../action.yml from this checkout on a `zig init` project. It downloads
+# the pinned release, so what is tested here is the action, not the sources.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.runner }}, Zig ${{ matrix.zig }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS is not run in CI.
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        zig: [0.17.1, 0.18.0-dev.1708+99ab0934a]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ matrix.zig }}
+          use-cache: false
+
+      # In a subdirectory, so that working-directory and the annotation paths
+      # are exercised.
+      - name: zig init
+        run: |
+          mkdir demo empty
+          (cd demo && zig init)
+          printf '%s\n' 'const std = @import("std");' \
+            'pub fn build(b: *std.Build) void { _ = b.step("test", "runs nothing"); }' >empty/build.zig
+
+      - name: Run the action
+        id: cov
+        uses: ./
+        with:
+          working-directory: demo
+          format: lcov
+          fail-under: 1
+          annotate: true
+
+      - name: Check the outputs
+        env:
+          PERCENT: ${{ steps.cov.outputs.line-percent }}
+          HIT: ${{ steps.cov.outputs.lines-hit }}
+          FOUND: ${{ steps.cov.outputs.lines-found }}
+          REPORT: ${{ steps.cov.outputs.report }}
+        run: |
+          echo "$PERCENT% ($HIT/$FOUND) $REPORT"
+          test "$HIT" -gt 0 && test "$HIT" -lt "$FOUND"
+          test "$REPORT" = "$GITHUB_WORKSPACE/demo/coverage.lcov"
+          awk -F : -v want="$HIT/$FOUND" \
+            '/^LH:/ { h += $2 } /^LF:/ { f += $2 } END { exit h "/" f != want }' "$REPORT"
+
+      - name: Below the threshold
+        id: low
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: demo
+          fail-under: 100
+
+      - name: Nothing measured
+        id: empty
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: empty
+
+      - name: Change a pinned checksum
+        run: |
+          mkdir tampered
+          cp -R action action.yml tampered/
+          sed -i 's/^./x/' tampered/action/SHA256SUMS
+
+      - name: Checksum mismatch
+        id: tampered
+        continue-on-error: true
+        uses: ./tampered
+        with:
+          working-directory: demo
+
+      - name: The three failing runs failed
+        env:
+          LOW: ${{ steps.low.outcome }}
+          LOW_PERCENT: ${{ steps.low.outputs.line-percent }}
+          EMPTY: ${{ steps.empty.outcome }}
+          TAMPERED: ${{ steps.tampered.outcome }}
+        run: |
+          echo "below threshold: $LOW, nothing measured: $EMPTY, checksum: $TAMPERED"
+          test "$LOW" = failure && test -n "$LOW_PERCENT"
+          test "$EMPTY" = failure
+          test "$TAMPERED" = failure

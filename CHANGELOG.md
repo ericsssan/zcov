@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Added
+
+- A GitHub Action (`uses: ericsssan/zcov@<commit>`) that downloads the v0.4.0 release, checks it against committed checksums, runs `zig-cov test`, writes a job summary and annotates missed lines on pull requests. Tested on Linux; on macOS runners it uses the untested macOS archives. (Part of [#61](https://github.com/ericsssan/zcov/issues/61))
+
 ## [0.4.0] - 2026-12-25
 
 ### Added
