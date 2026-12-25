@@ -595,7 +595,9 @@ measured, zig-cov says a capture could not be written or read, or the download
 does not match the checksum committed in
 [`action/SHA256SUMS`](action/SHA256SUMS). Tests built for a target other than
 the runner's are not measured: that fails the step if `fail-under` is set, and
-is a warning otherwise.
+is a warning otherwise. This relies on zig-cov listing them, which it only does
+without the manual setup: if your build.zig wires up `coverage-rt` itself, such
+tests can be left out with no warning.
 That is not every way coverage can go wrong: some lines that did not run can be
 reported as run, and a test binary that leaves no usable capture can be left
 out of the totals without a warning
