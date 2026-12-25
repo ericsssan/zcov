@@ -70,6 +70,11 @@ CI builds and tests zig-cov with both on Linux; macOS is not run in CI. Newer
 development builds may not work.
 zig-cov must be built with the same Zig version as the project you measure.
 
+The line tables of 0.17.1 give some functions, seen with generic ones, a wrong
+line at the start and at other places that are not a statement. zig-cov corrects
+it from the source file, which for that must be present, unchanged since the
+tests were built and at most 8 MB.
+
 The two versions compile the same code differently, so their reports for one
 project can differ: in whether test-body lines and test functions are measured,
 in per-line hit counts and in block totals. Compare coverage figures only
@@ -366,7 +371,8 @@ and blocks located there are left out too. Code that a test calls but that is
 declared outside a `test` block, such as a top-level helper, is still counted;
 use `--exclude` for whole files of test code. The sources are read when the
 report is made, so they must be present and unchanged since the tests were
-built.
+built. A source modified after the test binary was built gets a warning, since
+moved `test` blocks would leave out the wrong lines.
 
 ## Block coverage
 

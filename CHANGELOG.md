@@ -23,6 +23,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- With Zig 0.17.1, more of a generic function's wrong line numbers are corrected: the ones that come back after its first statement, and those of a function with `pub` on a line of its own. A naked function's first line stays on its instruction. ([#64](https://github.com/ericsssan/zcov/issues/64))
+- `--exclude-tests` warns about a source modified after the test binary was built. ([#66](https://github.com/ericsssan/zcov/issues/66))
 - `zig-cov report` accepts a relative `.zcov` path, and a `.zcov` whose test binary path is relative (resolved against the current directory). An unknown option is named in the error and exits 125. `--color=auto` is accepted.
 - `.zcov` publication returns a write error on filesystems that support neither hard links nor no-replace rename. ([#56](https://github.com/ericsssan/zcov/pull/56))
 - Ctrl-C, SIGTERM or SIGHUP no longer leave zig-cov's private `zig-cov-<random>` temp dir (with its Zig cache, `.zcov` files and lock) in `$TMPDIR`: the signal handler removes it as well as the wrapper build script, then still ends with the signal. On Linux the handler makes the fork system call itself rather than calling glibc's fork, and `rm` is looked up in `$PATH` when zig-cov starts (NixOS has no `/bin/rm`). The handlers are now armed as soon as the temp dir exists, also when the project's own build.zig runs without the wrapper. (Fixes [#8](https://github.com/ericsssan/zcov/issues/8))

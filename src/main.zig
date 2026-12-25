@@ -598,6 +598,8 @@ fn processZcovFile(
     );
     defer analysis.deinit();
 
+    if (tests) |t| t.setBinary(data.bin_path);
+
     // Coverable lines first (establish misses), then hits (upgrade to executed).
     // Order does not matter — recordCoverable never lowers a count — but doing
     // coverable first keeps intent clear.
