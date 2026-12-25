@@ -36,7 +36,7 @@ inputs:
 
 outputs:
   line-percent:
-    description: Line coverage, rounded down to one decimal.
+    description: Line coverage, rounded down to one decimal. This and the two below are not set unless the tests all built and passed.
     value: ${{ steps.run.outputs.line-percent }}
   lines-hit:
     description: Lines that ran.
@@ -45,7 +45,7 @@ outputs:
     description: Lines measured.
     value: ${{ steps.run.outputs.lines-found }}
   report:
-    description: Absolute path of the report file, when `format` is set and it was written.
+    description: Absolute path of the report file, when `format` is set and it was written. Not set unless the tests all built and passed.
     value: ${{ steps.run.outputs.report }}
 
 runs:

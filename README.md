@@ -531,6 +531,11 @@ writes the line coverage per file to the job summary and, on pull requests,
 annotates missed lines:
 
 ```yaml
+on:
+  push:
+    branches: [main]
+  pull_request:
+
 permissions:
   contents: read
 
@@ -546,6 +551,13 @@ jobs:
         with:
           fail-under: 80
 ```
+
+The v0.4.0 tag does not contain the action, so pin the full SHA of a commit on
+`main` that does.
+
+Do not use it under `pull_request_target` with the pull request head checked
+out: the action builds and runs that code, which then has the base repository's
+token and secrets within reach.
 
 It needs Zig on `PATH`, 0.17.1 or 0.18.0-dev.1708+99ab0934a, and `jq` (present
 on GitHub-hosted runners), and no write token. It runs on Linux x86_64 and
@@ -566,23 +578,33 @@ aarch64. On macOS runners it uses the cross-compiled macOS archives, which are
 | `max-annotations` | `10` | Cap on annotations (`0` = no cap) |
 
 Outputs: `line-percent` (rounded down), `lines-hit`, `lines-found` and
-`report`, the report file's path.
+`report`, the report file's path. None is set if the tests did not all build and
+pass; the job summary then says the run was partial and gives no figures.
+
+The job summary lists up to 100 files, those with the most missed lines first.
+GitHub shows at most 10 warning annotations per step, whatever
+`max-annotations` says. A file at the `output` path is deleted before the run;
+`html-pages` needs a directory that does not exist yet.
 
 The tests run once for the summary, the annotations and `fail-under`. A
 `format` other than `json` runs them a second time, so that report comes from a
 separate run and can differ if your tests are not deterministic.
 
 The step fails if the tests fail, coverage is below `fail-under`, no line was
-measured, zig-cov warns that it could not read a capture, or the download does
-not match the checksum committed in [`action/SHA256SUMS`](action/SHA256SUMS).
+measured, zig-cov says a capture could not be written or read, or the download
+does not match the checksum committed in
+[`action/SHA256SUMS`](action/SHA256SUMS). Tests built for a target other than
+the runner's are not measured: that fails the step if `fail-under` is set, and
+is a warning otherwise.
 That is not every way coverage can go wrong: some lines that did not run can be
 reported as run, and a test binary that leaves no usable capture can be left
 out of the totals without a warning
 ([#70](https://github.com/ericsssan/zcov/issues/70), and
 [Limitations](#limitations)).
 
-The action runs the zig-cov release named in
-[`action/run.sh`](action/run.sh), whichever commit of the action you use.
+The action downloads the zig-cov release named in
+[`action/run.sh`](action/run.sh) at the commit you pin; it does not build that
+commit's sources.
 
 ## Uploading to Codecov
 

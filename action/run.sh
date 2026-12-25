@@ -47,6 +47,15 @@ command -v zig >/dev/null || die "zig is not on PATH; install it in an earlier s
 cd -- "$INPUT_WORKING_DIRECTORY" || die "cannot enter working-directory"
 project=$(pwd -P)
 
+# A report left by an earlier run must not pass for this run's. A directory is
+# left alone: html-pages refuses one that exists.
+output=
+if [ -n "$INPUT_FORMAT" ]; then
+    output=${INPUT_OUTPUT:-$default_output}
+    case $output in /*) ;; *) output=$project/$output ;; esac
+    [ -d "$output" ] || rm -f -- "$output"
+fi
+
 zig_version=$(zig version)
 case $zig_version in
 0.17.1) zig_name=0.17.1 ;;
@@ -93,15 +102,33 @@ while IFS= read -r line; do
     [ -z "$line" ] || build_args+=("$line")
 done <<<"$INPUT_BUILD_ARGS"
 
-# run_cov <zig-cov options...>: sets `status`. A capture that zig-cov could not
-# load is only a warning to it, and the figures then leave that binary out.
+# run_cov <zig-cov options...>: sets `status`, `partial` (the tests did not all
+# build and pass) and `foreign` (tests for another target were not measured).
+# zig-cov only warns when a capture is lost, and its figures then leave that
+# binary out. The patterns are not anchored: a test's unterminated output can
+# precede a message on its line.
+writing=
+incomplete() {
+    [ -z "$writing" ] || [ -d "$writing" ] || rm -f -- "$writing"
+    die "$1, so the figures are incomplete (see the log)"
+}
 run_cov() {
     status=0
     "$cov" test "$@" ${filters[@]+"${filters[@]}"} -- ${build_args[@]+"${build_args[@]}"} \
         2>"$tmp/log" || status=$?
     cat "$tmp/log" >&2
-    if grep -q "^zig-cov: warning: failed to process " "$tmp/log"; then
-        die "zig-cov could not read some coverage data, so the figures are incomplete"
+    if grep -q "zig-cov: warning: failed to process " "$tmp/log"; then
+        incomplete "zig-cov could not read some coverage data"
+    fi
+    if grep -qE "zig-cov: (failed to write coverage|not writing coverage|counter/PC table length mismatch)" "$tmp/log"; then
+        incomplete "a test process did not write its coverage"
+    fi
+    partial=false
+    ! grep -q "zig-cov: tests failed (zig build test exit code " "$tmp/log" || partial=true
+    foreign=false
+    ! grep -q "zig-cov: not measuring " "$tmp/log" || foreign=true
+    if [ "$foreign" = true ] && [ -n "$INPUT_FAIL_UNDER" ]; then
+        incomplete "tests built for another target were not measured"
     fi
 }
 
@@ -110,6 +137,8 @@ threshold=()
 [ -z "$INPUT_FAIL_UNDER" ] || threshold=("--fail-under=$INPUT_FAIL_UNDER")
 run_cov --format=json --output="$json" ${threshold[@]+"${threshold[@]}"}
 result=$status
+tests_partial=$partial
+tests_foreign=$foreign
 
 if [ ! -s "$json" ]; then
     printf '::error::zig-cov action: zig-cov exited %s without a report; coverage was not measured\n' "$result" >&2
@@ -125,34 +154,48 @@ read -r hit found unsettled <<<"$counts"
 # Rounded down, so that 99.96% does not read as 100.0%.
 percent=$(awk -v h="$hit" -v f="$found" 'BEGIN { p = int(h * 1000 / f); printf "%d.%d", p / 10, p % 10 }')
 
-{
-    echo "line-percent=$percent"
-    echo "lines-hit=$hit"
-    echo "lines-found=$found"
-} >>"$GITHUB_OUTPUT"
+foreign_warning='Tests built for a target other than the runner'\''s were not measured; see the log.'
+[ "$tests_foreign" = false ] || printf '::warning::zig-cov action: %s\n' "$foreign_warning"
 
-{
-    echo "### zig-cov: $percent% of lines ($hit/$found)"
-    echo
-    [ "$unsettled" -eq 0 ] ||
-        printf '%s more lines could not be settled from the counters and are not counted.\n\n' "$unsettled"
-    [ "$result" -eq 0 ] ||
-        printf '**The run failed (exit code %s): tests failed or coverage is below the threshold. See the log.**\n\n' "$result"
-    jq -r '
-        def cell: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")
-            | gsub("\\|"; "&#124;") | gsub("`"; "&#96;") | gsub("\\["; "&#91;")
-            | gsub("[\r\n]"; " ");
-        def pct: if .lines_found == 0 then "-"
-            else "\((.lines_hit * 1000 / .lines_found | floor) / 10)%" end;
-        (.files | sort_by(.lines_hit - .lines_found, .path)) as $files
-        | "| File | Lines | Missed | Coverage |",
-          "| --- | ---: | ---: | ---: |",
-          ($files[:100][] | "| \(.path | cell) | \(.lines_found) | \(.lines_found - .lines_hit) | \(pct) |"),
-          (if ($files | length) > 100
-           then "", "\(($files | length) - 100) more files, with the fewest missed lines, are not listed."
-           else empty end)
-    ' "$json"
-} >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+if [ "$tests_partial" = true ]; then
+    # No figure, total or per file: what the missing tests would have run, or
+    # added to the lines to be measured, is unknown.
+    {
+        echo "### zig-cov: partial run, no coverage figure"
+        echo
+        printf '**The tests did not all build and pass (exit code %s), so coverage was only partly measured. See the log.**\n' "$result"
+    } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+else
+    {
+        echo "line-percent=$percent"
+        echo "lines-hit=$hit"
+        echo "lines-found=$found"
+    } >>"$GITHUB_OUTPUT"
+
+    {
+        echo "### zig-cov: $percent% of lines ($hit/$found)"
+        echo
+        [ "$tests_foreign" = false ] || printf '**Warning:** %s\n\n' "$foreign_warning"
+        [ "$unsettled" -eq 0 ] ||
+            printf '%s more lines could not be settled from the counters and are not counted.\n\n' "$unsettled"
+        [ "$result" -eq 0 ] ||
+            printf '**The run failed (exit code %s): coverage is below the threshold. See the log.**\n\n' "$result"
+        jq -r '
+            def cell: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")
+                | gsub("\\|"; "&#124;") | gsub("`"; "&#96;") | gsub("\\["; "&#91;")
+                | gsub("[\r\n]"; " ");
+            def pct: if .lines_found == 0 then "-"
+                else "\((.lines_hit * 1000 / .lines_found | floor) / 10)%" end;
+            (.files | sort_by(.lines_hit - .lines_found, .path)) as $files
+            | "| File | Lines | Missed | Coverage |",
+              "| --- | ---: | ---: | ---: |",
+              ($files[:100][] | "| \(.path | cell) | \(.lines_found) | \(.lines_found - .lines_hit) | \(pct) |"),
+              (if ($files | length) > 100
+               then "", "\(($files | length) - 100) more files, with the fewest missed lines, are not listed."
+               else empty end)
+        ' "$json"
+    } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+fi
 
 annotate=$INPUT_ANNOTATE
 if [ "$annotate" = auto ]; then
@@ -166,8 +209,13 @@ if [ "$annotate" = true ]; then
     workspace=$(cd "$GITHUB_WORKSPACE" && pwd -P)
     case $project/ in
     "$workspace"/*) prefix=${project#"$workspace"} prefix=${prefix#/} ;;
-    *) prefix= ;;
+    *)
+        echo "::notice::zig-cov action: working-directory is outside the workspace, so missed lines are not annotated"
+        annotate=false
+        ;;
     esac
+fi
+if [ "$annotate" = true ]; then
     # Runs of missed lines become one annotation each; only a line that ran
     # ends a run. Files outside the project have absolute paths and are skipped.
     jq -r --arg prefix "${prefix:+$prefix/}" --argjson max "$INPUT_MAX_ANNOTATIONS" '
@@ -187,23 +235,22 @@ if [ "$annotate" = true ]; then
     ' "$json"
 fi
 
-if [ -n "$INPUT_FORMAT" ]; then
-    output=${INPUT_OUTPUT:-$default_output}
+# No report file either for a partial run: it would carry the figure on.
+if [ -n "$INPUT_FORMAT" ] && [ "$tests_partial" = false ]; then
     written=true
     if [ "$INPUT_FORMAT" = json ]; then
         cp "$json" "$output"
     else
+        writing=$output
         run_cov --format="$INPUT_FORMAT" --output="$output"
         if [ "$status" -ne 0 ]; then
             printf '::error::zig-cov action: the second run, for the %s report, exited %s\n' "$INPUT_FORMAT" "$status" >&2
+            [ -d "$output" ] || rm -f -- "$output"
             written=false
             [ "$result" -ne 0 ] || result=$status
         fi
     fi
-    if [ "$written" = true ]; then
-        case $output in /*) ;; *) output=$project/$output ;; esac
-        echo "report=$output" >>"$GITHUB_OUTPUT"
-    fi
+    [ "$written" = false ] || echo "report=$output" >>"$GITHUB_OUTPUT"
 fi
 
 [ "$result" -eq 0 ] || printf '::error::zig-cov action: zig-cov exited %s\n' "$result" >&2
