@@ -4,6 +4,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
 ### Added
 
 - Releases carry prebuilt archives for Linux on x86_64 and aarch64, for each supported Zig version, with SHA-256 checksums. macOS archives are cross-compiled and marked untested. ([#59](https://github.com/ericsssan/zcov/issues/59))
