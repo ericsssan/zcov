@@ -1,7 +1,7 @@
 .{
     .name = .zig_cov,
     .fingerprint = 0x53616c3862b55df9,
-    .version = "0.3.0",
+    .version = "0.4.0",
     // The oldest supported release. CI builds and tests with it and with the
     // 0.18.0-dev.1708+99ab0934a development build. Zig only errors if the
     // local compiler is OLDER than this; a newer development build may

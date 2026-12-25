@@ -4,8 +4,12 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
 ### Added
 
+- Function coverage for Debug test builds.
+- `--format=html-pages` writes a multi-page HTML report.
 - Releases carry prebuilt archives for Linux on x86_64 and aarch64, for each supported Zig version, with SHA-256 checksums. macOS archives are cross-compiled and marked untested. ([#59](https://github.com/ericsssan/zcov/issues/59))
 - A Nix flake (`nix run github:ericsssan/zcov -- test`). ([#59](https://github.com/ericsssan/zcov/issues/59))
 - `--exclude-tests` leaves lines inside `test` blocks out of every report format and out of `--fail-under`. (Fixes [#60](https://github.com/ericsssan/zcov/issues/60))
@@ -13,12 +17,12 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Breaking
 
-- **JSON report schema version 4:** each file's `path` is now relative to the project directory (the resolved `--project` path, default the current directory), matching LCOV `SF:` and Cobertura `filename`. Files outside it, or reached through a symlink or `..`, keep their absolute path. Files are sorted by the path as written. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
+- **JSON report schema version 5** (v0.3.0 wrote 3). A function's `hits` is `null` when it was not measured. Also, each file's `path` is now relative to the project directory (the resolved `--project` path, default the current directory), matching LCOV `SF:` and Cobertura `filename`. Files outside it, or reached through a symlink or `..`, keep their absolute path. Files are sorted by the path as written. (Fixes [#14](https://github.com/ericsssan/zcov/issues/14))
 
-  Migration: check `version >= 4`, then join any `path` that does not start with `/` onto the project directory. For example:
+  Migration: check `version >= 5`, accept `null` for a function's `hits`, then join any `path` that does not start with `/` onto the project directory. For example:
 
   ```sh
-  jq -r --arg root "$PWD" 'if .version < 4 then error("need schema v4") else . end | .files[].path | if startswith("/") then . else "\($root)/\(.)" end' coverage.json
+  jq -r --arg root "$PWD" 'if .version < 5 then error("need schema v5") else . end | .files[].path | if startswith("/") then . else "\($root)/\(.)" end' coverage.json
   ```
 
 ### Fixed
@@ -70,4 +74,5 @@ All notable changes to this project are documented here. Versions follow [Semant
 - Linux path leak: relative DWARF directory entries were not resolved against `DW_AT_comp_dir`. ([#4](https://github.com/ericsssan/zcov/pull/4))
 - Temp-file names use an address-free seed (fallback when the monotonic clock fails). ([#22](https://github.com/ericsssan/zcov/pull/22))
 
+[0.4.0]: https://github.com/ericsssan/zcov/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ericsssan/zcov/compare/v0.2.0...v0.3.0
