@@ -78,10 +78,11 @@ between runs made with the same version.
 ### Download
 
 Releases after v0.3.0 carry archives for Linux on x86_64 and aarch64, one for
-each Zig version above. On a glibc system, pick the version you use and run:
+each Zig version above. On a glibc system, run the following, with `zig` set to
+the version you use (`0.17.1` or `0.18.0-dev.1708`):
 
 ```sh
-zig=0.17.1 # or 0.18.0-dev.1708
+zig=0.17.1
 name=zig-cov-$(uname -m)-linux-zig-$zig
 url=https://github.com/ericsssan/zcov/releases/latest/download
 curl -fLO "$url/$name.tar.gz" -O "$url/SHA256SUMS" &&
