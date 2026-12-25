@@ -68,12 +68,46 @@ zig-cov supports these Zig versions, on Linux and macOS:
 
 CI builds and tests zig-cov with both on Linux; macOS is not run in CI. Newer
 development builds may not work.
-Build zig-cov with the same Zig version as the project you measure.
+zig-cov must be built with the same Zig version as the project you measure.
 
 The two versions compile the same code differently, so their reports for one
 project can differ: in whether test-body lines and test functions are measured,
 in per-line hit counts and in block totals. Compare coverage figures only
 between runs made with the same version.
+
+### Download
+
+Releases after v0.3.0 carry archives for Linux on x86_64 and aarch64, one for
+each Zig version above. On a glibc system, pick the version you use and run:
+
+```sh
+zig=0.17.1 # or 0.18.0-dev.1708
+name=zig-cov-$(uname -m)-linux-zig-$zig
+url=https://github.com/ericsssan/zcov/releases/latest/download
+curl -fLO "$url/$name.tar.gz" -O "$url/SHA256SUMS" &&
+  sha256sum --check --ignore-missing SHA256SUMS &&
+  tar -xzf "$name.tar.gz" &&
+  export PATH="$PWD/$name:$PATH"
+```
+
+Then run `zig-cov test` in your project. `zig-cov` and `zig-cov-rt.o` must stay
+in the same directory. If the download gives a 404, the latest release has no
+archives: build from source.
+
+The same releases carry macOS archives, named
+`zig-cov-<x86_64|aarch64>-macos-zig-<version>-untested.tar.gz`. They are
+cross-compiled on Linux, and are not run or tested before they are published.
+
+### Nix
+
+The flake builds zig-cov for Linux with Zig 0.17.1. It uses the `zig` on your
+`PATH`, which must be 0.17.1 too:
+
+```sh
+nix run github:ericsssan/zcov -- test
+```
+
+### Build from source
 
 ```sh
 git clone https://github.com/ericsssan/zcov
