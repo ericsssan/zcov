@@ -755,7 +755,7 @@ zig build bench
   - Code after a `try` whose error path ran: the counters show the error path was taken, not whether the success path also was on some other call.
   - Lines of an `else` or `_` prong, of the right side of `and`, `or`, `orelse` or `catch`, and of an `if`, `while` or `for` body without braces, when some of the code carrying the line's number is not shown to have run. The compiler can give the code after the `switch`, operand or branch those numbers too. A line that did run can be left out this way. A line that also holds the condition or the left side is not affected.
 
-  Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output, so a high percentage cannot hide a large unsettled part. With several test binaries, a line that one of them cannot settle is left out unless another shows that it ran, even if the others report no hit.
+  Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output; `--format=github` and LCOV output do not. `--fail-under` judges only the other lines, so a high percentage can pass while many lines are not settled. With several test binaries, a line that one of them cannot settle is left out unless another shows that it ran, even if the others report no hit. This can raise the percentage.
 
   Known errors that remain:
 
