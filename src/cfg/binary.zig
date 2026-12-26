@@ -34,6 +34,11 @@ pub const Image = struct {
     /// Sorted by address, non-overlapping. `code` points into the file bytes.
     functions: []Function,
     data_ranges: []const DataRange = &.{},
+    /// Where the coverage counters are, one byte each, in the order of the
+    /// compiler's table of blocks.
+    counters: ?Counters = null,
+
+    pub const Counters = struct { addr: u64, len: u64 };
 
     pub fn deinit(self: *Image, gpa: std.mem.Allocator) void {
         gpa.free(self.functions);
@@ -137,7 +142,29 @@ fn loadElf(gpa: std.mem.Allocator, file: []const u8) !?Image {
         // crafted file with thousands of headers naming one table linear.
         break;
     }
-    return finishImage(gpa, arch, &out);
+    var image = (try finishImage(gpa, arch, &out)) orelse return null;
+    image.counters = elfCounters(file, shoff, shentsize, shnum);
+    return image;
+}
+
+fn elfCounters(file: []const u8, shoff: u64, shentsize: u16, shnum: u16) ?Image.Counters {
+    const names_index = int(u16, file, 0x3E) orelse return null;
+    if (names_index >= shnum) return null;
+    const names_header = shoff +| @as(u64, names_index) *| shentsize;
+    const names_off = int(u64, file, names_header +| 24) orelse return null;
+    const names_size = int(u64, file, names_header +| 32) orelse return null;
+    if (names_off > file.len or names_size > file.len - names_off) return null;
+    const names = file[@intCast(names_off)..][0..@intCast(names_size)];
+    for (0..shnum) |s| {
+        const h = shoff +| s *| shentsize;
+        const name = symbolName(names, int(u32, file, h) orelse return null);
+        if (!std.mem.eql(u8, name, "__sancov_cntrs")) continue;
+        return .{
+            .addr = int(u64, file, h +| 16) orelse return null,
+            .len = int(u64, file, h +| 32) orelse return null,
+        };
+    }
+    return null;
 }
 
 fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
@@ -159,6 +186,8 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     var dice_off: u64 = 0;
     var dice_size: u64 = 0;
 
+    var counters: ?Image.Counters = null;
+
     var lc: u64 = 32;
     for (0..ncmds) |_| {
         const cmd = int(u32, file, lc) orelse return null;
@@ -170,6 +199,10 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
                 for (0..nsects) |k| {
                     const s = lc +| 72 +| k *| 80;
                     const flags = int(u32, file, s +| 64) orelse return null;
+                    if (s +| 16 <= file.len and std.mem.eql(u8, std.mem.sliceTo(file[@intCast(s)..][0..16], 0), "__sancov_cntrs")) counters = .{
+                        .addr = int(u64, file, s +| 32) orelse return null,
+                        .len = int(u64, file, s +| 40) orelse return null,
+                    };
                     try sections.append(gpa, .{
                         .addr = int(u64, file, s +| 32) orelse return null,
                         .size = int(u64, file, s +| 40) orelse return null,
@@ -289,6 +322,7 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     // Keep the allocation in place because functions refer to slices of it.
     var image = (try finishImage(gpa, arch, &out)) orelse return null;
     image.data_ranges = data.allocatedSlice();
+    image.counters = counters;
     data = .empty;
     return image;
 }

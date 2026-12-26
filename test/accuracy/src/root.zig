@@ -56,8 +56,10 @@ test "code shared between paths" {
     try expectEqual(false, shared.orRun(&s)); //@H
     var zero: u32 = 0; //@H
     _ = &zero;
-    shared.braceless(zero, &.{});
-    shared.fallbacks(zero +% 3);
-    shared.underscore(zero);
-    shared.disproven(zero, &.{ 1, 2 });
+    // An optimised build merges this test's error paths into one counter
+    // increment; that must not make the lines after them read as missed (#70).
+    shared.braceless(zero, &.{}); //@H
+    shared.fallbacks(zero +% 3); //@H
+    shared.underscore(zero); //@H
+    shared.disproven(zero, &.{ 1, 2 }); //@H
 }

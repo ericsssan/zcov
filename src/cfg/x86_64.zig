@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const Insn = @import("insn.zig").Insn;
+const Effect = @import("insn.zig").Effect;
 
 /// Decode the instruction at the start of `code`, located at address `pc`.
 pub fn decode(code: []const u8, pc: u64) Insn {
@@ -192,6 +193,177 @@ pub fn isByteAtomicAdd(code: []const u8) bool {
     };
 }
 
+/// The parts of an instruction that say which registers it touches.
+const Parts = struct {
+    lock: bool = false,
+    rex: u8 = 0,
+    /// 0 for the one-byte opcodes, 1 for `0F`, 2 for anything else.
+    map: u2 = 0,
+    op: u8 = 0,
+    /// Offset of the byte after the opcode.
+    at: usize = 0,
+
+    fn of(code: []const u8) ?Parts {
+        var p: Parts = .{};
+        var i: usize = 0;
+        while (i < code.len) : (i += 1) switch (code[i]) {
+            0xF0 => p.lock = true,
+            0x66, 0x67, 0xF2, 0xF3, 0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65 => {},
+            else => break,
+        };
+        if (i < code.len and code[i] & 0xF0 == 0x40) {
+            p.rex = code[i];
+            i += 1;
+        }
+        if (i >= code.len) return null;
+        p.op = code[i];
+        i += 1;
+        if (p.op == 0x0F) {
+            if (i >= code.len) return null;
+            p.map = 1;
+            p.op = code[i];
+            i += 1;
+            if (p.op == 0x38 or p.op == 0x3A) {
+                p.map = 2;
+                i += 1;
+            }
+        } else if (p.op == 0xC4 or p.op == 0xC5 or p.op == 0x62) p.map = 2;
+        p.at = i;
+        return p;
+    }
+};
+
+/// Registers a call may change under the System V convention.
+const call_clobbered: u32 = 0x0FC7;
+const rax: u32 = 1 << 0;
+const rcx: u32 = 1 << 1;
+const rdx: u32 = 1 << 2;
+const rsp: u32 = 1 << 4;
+const rbp: u32 = 1 << 5;
+const rsi: u32 = 1 << 6;
+const rdi: u32 = 1 << 7;
+
+fn bit(r: u4) u32 {
+    return @as(u32, 1) << r;
+}
+
+fn disp32(code: []const u8, at: usize) ?u64 {
+    if (at + 4 > code.len) return null;
+    return @bitCast(@as(i64, std.mem.readInt(i32, code[at..][0..4], .little)));
+}
+
+/// The memory operand of the ModRM at `code[at]`, without an index register.
+fn memory(code: []const u8, at: usize, rex: u8, pc: u64) ?Effect.Address {
+    if (at >= code.len) return null;
+    const modrm = code[at];
+    const mod = modrm >> 6;
+    var rm: u8 = modrm & 7;
+    var i = at + 1;
+    if (mod == 3) return null;
+    if (rm == 4) {
+        if (i >= code.len) return null;
+        const sib = code[i];
+        i += 1;
+        // Only "no index".
+        if ((sib >> 3) & 7 != 4 or rex & 2 != 0) return null;
+        rm = sib & 7;
+        if (mod == 0 and rm == 5) return .{ .base = null, .offset = disp32(code, i) orelse return null };
+    } else if (mod == 0 and rm == 5) {
+        // RIP-relative: from the end of the instruction.
+        return .{ .base = null, .offset = pc +% code.len +% (disp32(code, i) orelse return null) };
+    }
+    const base: u5 = @intCast(rm | ((rex & 1) << 3));
+    return .{ .base = base, .offset = switch (mod) {
+        1 => if (i < code.len) @bitCast(@as(i64, @as(i8, @bitCast(code[i])))) else return null,
+        2 => disp32(code, i) orelse return null,
+        else => 0,
+    } };
+}
+
+/// The byte a coverage counter increment adds to.
+pub fn increment(code: []const u8, pc: u64) ?Effect.Address {
+    if (!isByteAtomicAdd(code)) return null;
+    const p = Parts.of(code) orelse return null;
+    // `lock add byte [m], 1` also releases nothing and locks nothing else,
+    // but any other amount is not a counter.
+    if (p.op == 0x80 and code[code.len - 1] != 1) return null;
+    // An address this cannot follow is still an increment.
+    return memory(code, p.at, p.rex, pc) orelse .{ .base = 31 };
+}
+
+/// How the instruction at `pc` changes the registers.
+pub fn effect(code: []const u8, pc: u64) Effect {
+    const p = Parts.of(code) orelse return .{ .kill = 0xFFFF };
+    const modrm: u8 = if (p.at < code.len) code[p.at] else 0;
+    const reg: u4 = @intCast(((modrm >> 3) & 7) | ((p.rex & 4) << 1));
+    const rm: u4 = @intCast((modrm & 7) | ((p.rex & 1) << 3));
+    const low: u4 = @intCast((p.op & 7) | ((p.rex & 1) << 3));
+    const register = modrm >= 0xC0;
+    const wide = p.rex & 8 != 0;
+    const both = bit(reg) | if (register) bit(rm) else 0;
+    const written_rm: u32 = if (register) bit(rm) else 0;
+
+    if (p.map == 2) return .{ .kill = if (p.op == 0xC4 or p.op == 0xC5 or p.op == 0x62) 0xFFFF else both };
+    if (p.map == 1) return switch (p.op) {
+        0x05 => .{ .kill = rax | rcx | (1 << 11) }, // syscall
+        0x31 => .{ .kill = rax | rdx }, // rdtsc
+        0xA2 => .{ .kill = rax | rcx | rdx | (1 << 3) }, // cpuid
+        0x1F, 0x80...0x8F, 0x0B, 0x18...0x1E, 0xA3 => .{}, // nop, jumps, ud2, bt
+        0xB0, 0xB1, 0xC7 => .{ .kill = both | rax | rdx }, // cmpxchg
+        0xC8...0xCF => .{ .kill = bit(low) }, // bswap
+        else => .{ .kill = both },
+    };
+    switch (p.op) {
+        // ALU with a ModRM: the direction bit says which side is written.
+        // 38-3B compare and write nothing.
+        0x00...0x03, 0x08...0x0B, 0x10...0x13, 0x18...0x1B, 0x20...0x23, 0x28...0x2B, 0x30...0x33 => return .{ .kill = if (p.op & 2 != 0) bit(reg) else written_rm },
+        0x04, 0x05, 0x0C, 0x0D, 0x14, 0x15, 0x1C, 0x1D, 0x24, 0x25, 0x2C, 0x2D, 0x34, 0x35 => return .{ .kill = rax },
+        0x38...0x3D, 0x84, 0x85, 0xA8, 0xA9 => return .{},
+        0x50...0x57, 0x68, 0x6A, 0x9C => return .{ .kill = rsp },
+        0x58...0x5F => return .{ .kill = bit(low) | rsp },
+        0x63, 0x69, 0x6B, 0x8A => return .{ .kill = bit(reg) },
+        0x80, 0x81, 0x83, 0xC0, 0xC1, 0xD0...0xD3, 0xC6, 0xFE => return .{ .kill = written_rm },
+        0xC7 => return if (register and wide) .{ .kill = bit(rm), .set = .{ .reg = rm, .value = disp32(code, p.at + 1) orelse return .{ .kill = bit(rm) } } } else .{ .kill = written_rm },
+        0x88 => return .{ .kill = written_rm },
+        0x89 => {
+            if (!register) return .{};
+            return .{ .kill = bit(rm), .set = if (wide) .{ .reg = rm, .from = reg, .value = 0 } else null };
+        },
+        0x8B => return .{ .kill = bit(reg), .set = if (wide and register) .{ .reg = reg, .from = rm, .value = 0 } else null },
+        0x8D => {
+            const a = memory(code, p.at, p.rex, pc) orelse return .{ .kill = bit(reg) };
+            return .{ .kill = bit(reg), .set = if (wide) .{ .reg = reg, .from = a.base, .value = a.offset } else null };
+        },
+        0x90...0x97 => return .{ .kill = if (low == 0) 0 else rax | bit(low) },
+        0x98, 0x99, 0x9F => return .{ .kill = rax | rdx },
+        0xA4...0xA7, 0xAA...0xAF => return .{ .kill = rax | rcx | rsi | rdi },
+        // MOV r32, imm32 holds a whole address below 4 GiB.
+        0xB8...0xBF => {
+            if (wide or p.at + 4 > code.len) return .{ .kill = bit(low) };
+            return .{ .kill = bit(low), .set = .{ .reg = low, .value = std.mem.readInt(u32, code[p.at..][0..4], .little) } };
+        },
+        0xB0...0xB7 => return .{ .kill = bit(low) | bit(low & 3) },
+        0xC2, 0xC3, 0xCC, 0xF4, 0x70...0x7F, 0xE9, 0xEB => return .{},
+        0xC9 => return .{ .kill = rsp | rbp },
+        0xE8 => return .{ .kill = call_clobbered },
+        0xF6, 0xF7 => return .{
+            .kill = switch ((modrm >> 3) & 7) {
+                0, 1 => 0, // test
+                2, 3 => written_rm,
+                else => rax | rdx,
+            },
+        },
+        0xFF => return .{ .kill = switch ((modrm >> 3) & 7) {
+            0, 1 => written_rm,
+            2 => call_clobbered,
+            4, 5 => 0,
+            6 => rsp,
+            else => 0xFFFF,
+        } },
+        else => return .{ .kill = 0xFFFF },
+    }
+}
+
 /// `call r/m` (FF /2): a call through a register or memory.
 pub fn isIndirectCall(code: []const u8) bool {
     var i: usize = 0;
@@ -319,4 +491,20 @@ test "indirect calls" {
     try testing.expect(isIndirectCall(&.{ 0x41, 0xFF, 0x53, 0x08 })); // call [r11 + 8]
     try testing.expect(!isIndirectCall(&.{ 0xFF, 0xE0 })); // jmp rax
     try testing.expect(!isIndirectCall(&.{ 0xFF, 0x30 })); // push [rax]
+}
+
+test "registers that lead to a counter" {
+    // lock add byte [rip+0x10], 1
+    try testing.expectEqual(Effect.Address{ .base = null, .offset = 0x1018 }, increment(&.{ 0xF0, 0x80, 0x05, 0x10, 0, 0, 0, 1 }, 0x1000).?);
+    // lock add byte [rcx], 1 and [r13], 1
+    try testing.expectEqual(@as(?u5, 1), increment(&.{ 0xF0, 0x80, 0x01, 1 }, 0).?.base);
+    try testing.expectEqual(@as(?u5, 13), increment(&.{ 0xF0, 0x41, 0x80, 0x45, 0x00, 1 }, 0).?.base);
+    // lea rcx, [rip+0x20]
+    try testing.expectEqual(@as(u64, 0x1027), effect(&.{ 0x48, 0x8D, 0x0D, 0x20, 0, 0, 0 }, 0x1000).set.?.value);
+    // mov ecx, 0x1234
+    try testing.expectEqual(@as(u64, 0x1234), effect(&.{ 0xB9, 0x34, 0x12, 0, 0 }, 0).set.?.value);
+    // cmovne rcx, rax writes rcx; cmp and a store through rcx do not.
+    try testing.expect(effect(&.{ 0x48, 0x0F, 0x45, 0xC8 }, 0).kill & rcx != 0);
+    try testing.expectEqual(@as(u32, 0), effect(&.{ 0x48, 0x39, 0xC1 }, 0).kill);
+    try testing.expectEqual(@as(u32, 0), effect(&.{ 0x48, 0x89, 0x01 }, 0).kill);
 }

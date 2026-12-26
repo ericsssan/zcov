@@ -30,6 +30,7 @@
 const std = @import("std");
 const Insn = @import("insn.zig").Insn;
 const binary = @import("binary.zig");
+const counters = @import("counters.zig");
 const aarch64 = @import("aarch64.zig");
 const x86_64 = @import("x86_64.zig");
 
@@ -39,6 +40,9 @@ pub const Status = enum(u2) { unknown, executed, not_executed };
 pub const Probe = struct {
     addr: u64,
     executed: bool,
+    /// Address of the counter itself. The status then goes to the code that
+    /// adds to it, wherever `addr` points; null takes `addr` on trust.
+    counter: ?u64 = null,
 
     pub fn lessThan(_: void, a: Probe, b: Probe) bool {
         return a.addr < b.addr;
@@ -60,6 +64,12 @@ pub const Region = struct {
     idom: ?u32 = null,
     /// Index of the function's first region, which is its entry.
     function: u32 = 0,
+    /// Left `unknown` while adding to a counter that is not zero: the
+    /// optimiser copies code, counter and all, and this may be the copy that
+    /// ran.
+    may_have_run: bool = false,
+    /// In a function where the optimiser merged counter increments.
+    merged: bool = false,
 };
 
 /// A set of regions, all `unknown`, at least one of which ran: the live
@@ -72,8 +82,17 @@ pub const Result = struct {
     choices: []Choice = &.{},
     /// Region indices, grouped by `choices`.
     choice_regions: []u32 = &.{},
+    /// Sorted addresses of the probes whose counter is not tied to the code at
+    /// that address, so that neither their line nor their count says anything.
+    moved: []u64 = &.{},
+    /// Sorted addresses of the instructions that add to a counter. The line
+    /// such an instruction carries is borrowed, from one of the paths it
+    /// serves or from elsewhere, and is no ground for calling a line missed.
+    increments: []u64 = &.{},
 
     pub fn deinit(self: *Result, gpa: std.mem.Allocator) void {
+        gpa.free(self.moved);
+        gpa.free(self.increments);
         gpa.free(self.regions);
         gpa.free(self.choices);
         gpa.free(self.choice_regions);
@@ -131,6 +150,10 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     errdefer choices.deinit(gpa);
     var choice_regions: std.ArrayList(u32) = .empty;
     errdefer choice_regions.deinit(gpa);
+    var moved: std.ArrayList(u64) = .empty;
+    errdefer moved.deinit(gpa);
+    var increments: std.ArrayList(u64) = .empty;
+    errdefer increments.deinit(gpa);
 
     // Graph scratch space, reused from one function to the next.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -148,8 +171,11 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
             error.OutOfMemory => return error.OutOfMemory,
             error.Undecodable => continue,
         };
-        const idom = try cfg.solve(arena);
+        const idom = try cfg.solve(arena, probes[p..q], gpa, &moved);
         const base: u32 = @intCast(regions.items.len);
+        const merged = for (cfg.increments) |inc| {
+            if (inc.merged) break true;
+        } else false;
         for (cfg.blocks.items, cfg.status.items, idom, 0..) |b, s, d, i| {
             try regions.append(gpa, .{
                 .start = b.start,
@@ -158,7 +184,12 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
                 .counter_end = b.counter_end,
                 .idom = if (d == none or d == i) null else base + d,
                 .function = base,
+                .merged = merged,
+                .may_have_run = s == .unknown and cfg.addsToNonZero(@intCast(i), probes[p..q]),
             });
+        }
+        for (cfg.increments) |inc| {
+            if (inc.merged or isCounterOf(probes[p..q], inc.target)) try increments.append(gpa, inc.at);
         }
         try cfg.collectChoices(gpa, base, &choices, &choice_regions);
         p = q;
@@ -167,10 +198,18 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     errdefer gpa.free(owned_regions);
     const owned_choices = try choices.toOwnedSlice(gpa);
     errdefer gpa.free(owned_choices);
+    std.mem.sort(u64, moved.items, {}, std.sort.asc(u64));
+    std.mem.sort(u64, increments.items, {}, std.sort.asc(u64));
+    const owned_members = try choice_regions.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_members);
+    const owned_increments = try increments.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_increments);
     return .{
         .regions = owned_regions,
         .choices = owned_choices,
-        .choice_regions = try choice_regions.toOwnedSlice(gpa),
+        .choice_regions = owned_members,
+        .increments = owned_increments,
+        .moved = try moved.toOwnedSlice(gpa),
     };
 }
 
@@ -322,6 +361,12 @@ fn findReturningFunctions(gpa: std.mem.Allocator, image: binary.Image) std.mem.A
     return returns;
 }
 
+fn isCounterOf(probes: []const Probe, target: ?u64) bool {
+    const t = target orelse return false;
+    for (probes) |pr| if (pr.counter == t) return true;
+    return false;
+}
+
 const none = std.math.maxInt(u32);
 
 const Block = struct {
@@ -343,6 +388,9 @@ const Cfg = struct {
     succs: std.ArrayList(std.ArrayList(u32)) = .empty,
     preds: std.ArrayList(std.ArrayList(u32)) = .empty,
     status: std.ArrayList(Status) = .empty,
+    increments: []const counters.Increment = &.{},
+    /// The block at each probe's address.
+    probe_blocks: []u32 = &.{},
 
     fn deinit(self: *Cfg, gpa: std.mem.Allocator) void {
         for (self.succs.items) |*l| l.deinit(gpa);
@@ -473,6 +521,14 @@ const Cfg = struct {
             }
         }
 
+        const unknown_entry = try gpa.alloc(bool, nb);
+        defer gpa.free(unknown_entry);
+        for (self.blocks.items, unknown_entry) |b, *u| u.* = b.maybe_indirect;
+        // Allocated from `gpa`, which the caller resets for each function.
+        self.increments = try counters.find(gpa, arch, f, addrs.items, insns.items, block_of, self.preds.items, self.succs.items, unknown_entry);
+        self.probe_blocks = try gpa.alloc(u32, probes.len);
+        for (probes, self.probe_blocks) |pr, *b| b.* = block_of[indexOf(addrs.items, pr.addr).?];
+
         var pi: usize = 0;
         while (pi < probes.len) {
             const pr = probes[pi];
@@ -488,7 +544,9 @@ const Cfg = struct {
             }
             const first = indexOf(addrs.items, pr.addr).?;
             const b = block_of[first];
-            self.status.items[b] = if (!agree) .unknown else if (pr.executed) .executed else .not_executed;
+            if (pr.counter == null) {
+                self.status.items[b] = if (!agree) .unknown else if (pr.executed) .executed else .not_executed;
+            }
             if (first == 0) continue; // a function's entry inherits nothing
             // Find the counter increment; failing that, assume only a row that
             // starts exactly at the block's first instruction is inherited.
@@ -504,6 +562,87 @@ const Cfg = struct {
             }
         }
         return self;
+    }
+
+    /// Whether block `b` adds, or may add, to a counter that is not zero.
+    fn addsToNonZero(self: *const Cfg, b: u32, probes: []const Probe) bool {
+        for (self.increments) |inc| {
+            if (inc.block != b) continue;
+            const target = inc.target orelse return true;
+            for (probes) |pr| if (pr.executed and pr.counter == target) return true;
+        }
+        return false;
+    }
+
+    /// Applies one counter to the blocks that add to it, and to block `b`,
+    /// where the compiler's table puts it, as far as each follows:
+    ///
+    ///  - a counter that is zero means no block that always adds to it ran,
+    ///    and `b` did not if every way on from `b` passes through one;
+    ///  - one that is not means `b` ran if every block adding to it lies
+    ///    beyond `b`, and otherwise says only that a lone such block ran.
+    ///
+    /// Returns whether the counter says of `b` both when it ran and when it
+    /// did not, so that the table can be believed.
+    fn seed(
+        self: *Cfg,
+        gpa: std.mem.Allocator,
+        idom: []const u32,
+        b: u32,
+        counter: u64,
+        executed: bool,
+    ) std.mem.Allocator.Error!bool {
+        const nb = self.blocks.items.len;
+        const adds = try gpa.alloc(bool, nb);
+        defer gpa.free(adds);
+        @memset(adds, false);
+        var found: ?u32 = null;
+        var several = false;
+        var beyond = true;
+        for (self.increments) |inc| {
+            if (inc.target != counter) continue;
+            if (inc.always) adds[inc.block] = true;
+            if (found != null and found != inc.block) several = true;
+            found = inc.block;
+            var d = inc.block;
+            while (d != b) {
+                const up = idom[d];
+                if (up == none or up == d) break;
+                d = up;
+            }
+            if (d != b) beyond = false;
+        }
+        const only = found orelse return false;
+
+        // Every way on from `b` passes through one before leaving.
+        const seen = try gpa.alloc(bool, nb);
+        defer gpa.free(seen);
+        @memset(seen, false);
+        var todo: std.ArrayList(u32) = .empty;
+        defer todo.deinit(gpa);
+        try todo.append(gpa, b);
+        seen[b] = true;
+        var always = true;
+        while (todo.pop()) |x| {
+            if (adds[x]) continue;
+            if (self.blocks.items[x].exits) always = false;
+            for (self.succs.items[x].items) |s| {
+                if (seen[s]) continue;
+                seen[s] = true;
+                try todo.append(gpa, s);
+            }
+        }
+
+        const st = self.status.items;
+        if (executed) {
+            if (beyond) st[b] = .executed else if (!several) st[only] = .executed;
+        } else {
+            for (adds, st) |a, *s| {
+                if (a) s.* = .not_executed;
+            }
+            if (always) st[b] = .not_executed;
+        }
+        return beyond and always;
     }
 
     fn edge(self: *Cfg, gpa: std.mem.Allocator, from: u32, to: u32) !void {
@@ -540,21 +679,32 @@ const Cfg = struct {
     }
 
     /// Returns each block's immediate dominator, allocated with `gpa`.
-    fn solve(self: *Cfg, gpa: std.mem.Allocator) std.mem.Allocator.Error![]const u32 {
+    fn solve(
+        self: *Cfg,
+        gpa: std.mem.Allocator,
+        probes: []const Probe,
+        moved_gpa: std.mem.Allocator,
+        moved: *std.ArrayList(u64),
+    ) std.mem.Allocator.Error![]const u32 {
         const nb: u32 = @intCast(self.blocks.items.len);
         const st = self.status.items;
         const blocks = self.blocks.items;
-
-        // A dead end that no counter vouches for did not run.
-        for (blocks, st) |b, *s| {
-            if (b.dead_end and s.* == .unknown) s.* = .not_executed;
-        }
 
         // Dominators, over the graph from the entry block.
         const fwd_order = try reversePostorder(gpa, nb, &[_]u32{0}, self.succs.items);
         defer gpa.free(fwd_order);
         const idom = try dominators(gpa, nb, fwd_order, self.preds.items);
         errdefer gpa.free(idom);
+
+        for (probes, self.probe_blocks) |pr, b| {
+            const counter = pr.counter orelse continue;
+            if (!try self.seed(gpa, idom, b, counter, pr.executed)) try moved.append(moved_gpa, pr.addr);
+        }
+
+        // A dead end that no counter vouches for did not run.
+        for (blocks, st) |b, *s| {
+            if (b.dead_end and s.* == .unknown) s.* = .not_executed;
+        }
 
         // Post-dominators: the same over the reversed graph, from a virtual
         // exit node (index nb) that every exiting block leads to. Dead ends
@@ -855,6 +1005,104 @@ test "a jump over a stub that never ran is taken, through a trampoline" {
     try statuses(.aarch64, &fns, &probes, &.{ 0x14, 0x08 }, &got);
     try testing.expectEqual(@as(?Status, .executed), got[0]);
     try testing.expectEqual(@as(?Status, .not_executed), got[1]);
+}
+
+/// Instructions that put a counter's address in x8 and add to it.
+const counter_at = struct {
+    const page: u32 = 0xB000_0008; // adrp x8, the next page (from page 0)
+    fn low(offset: u32) u32 {
+        return 0x9100_0108 | (offset << 10); // add x8, x8, #offset
+    }
+    const add: u32 = 0x3829_0109; // ldaddb w9, w9, [x8]
+};
+
+test "merged increments count where each path picks its counter" {
+    // Two paths each load their own counter's address and share the
+    // increment, which is where the table says both blocks are.
+    const code = comptime a64.bytes(&.{
+        counter_at.page, //      0x00 entry
+        counter_at.low(0), //    0x04
+        counter_at.add, //       0x08
+        a64.cbz(0x0c, 0x1c), //  0x0c
+        counter_at.page, //      0x10 first path
+        counter_at.low(1), //    0x14
+        a64.b(0x18, 0x24), //    0x18
+        counter_at.page, //      0x1c second path
+        counter_at.low(2), //    0x20
+        counter_at.add, //       0x24 shared
+        a64.ret, //              0x28
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    for ([_]bool{ false, true }) |second| {
+        const probes = [_]Probe{
+            .{ .addr = 0x00, .executed = true, .counter = 0x1000 },
+            .{ .addr = 0x24, .executed = !second, .counter = 0x1001 },
+            .{ .addr = 0x24, .executed = second, .counter = 0x1002 },
+        };
+        var got: [3]?Status = undefined;
+        try statuses(.aarch64, &fns, &probes, &.{ 0x10, 0x1c, 0x24 }, &got);
+        const first_path: Status = if (second) .not_executed else .executed;
+        const second_path: Status = if (second) .executed else .not_executed;
+        try testing.expectEqual(@as(?Status, first_path), got[0]);
+        try testing.expectEqual(@as(?Status, second_path), got[1]);
+        try testing.expectEqual(@as(?Status, .executed), got[2]);
+        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+        defer result.deinit(testing.allocator);
+        // Rows on the shared increment are no ground for a miss.
+        try testing.expect(std.mem.indexOfScalar(u64, result.increments, 0x24) != null);
+    }
+}
+
+test "an increment that selects its counter says nothing about its block alone" {
+    const code = comptime a64.bytes(&.{
+        counter_at.page, //      0x00 entry
+        counter_at.low(0), //    0x04
+        counter_at.add, //       0x08
+        a64.cbz(0x0c, 0x18), //  0x0c
+        0x9A8A_0108, //          0x10 csel x8, x8, x10, eq
+        counter_at.add, //       0x14
+        a64.ret, //              0x18
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{
+        .{ .addr = 0x00, .executed = true, .counter = 0x1000 },
+        .{ .addr = 0x10, .executed = false, .counter = 0x1001 },
+    };
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(?Status, .unknown), result.statusAt(0x10));
+    try testing.expectEqualSlices(u64, &.{0x10}, result.moved);
+}
+
+test "a copied increment leaves both copies open once the counter is non-zero" {
+    const code = comptime a64.bytes(&.{
+        counter_at.page, //      0x00 entry
+        counter_at.low(0), //    0x04
+        counter_at.add, //       0x08
+        a64.cbz(0x0c, 0x20), //  0x0c
+        counter_at.page, //      0x10 one copy
+        counter_at.low(1), //    0x14
+        counter_at.add, //       0x18
+        a64.ret, //              0x1c
+        counter_at.page, //      0x20 the other
+        counter_at.low(1), //    0x24
+        counter_at.add, //       0x28
+        a64.ret, //              0x2c
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    for ([_]bool{ false, true }) |ran| {
+        const probes = [_]Probe{
+            .{ .addr = 0x00, .executed = true, .counter = 0x1000 },
+            .{ .addr = 0x20, .executed = ran, .counter = 0x1001 },
+        };
+        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+        defer result.deinit(testing.allocator);
+        for ([_]u64{ 0x10, 0x20 }) |at| {
+            const region = result.regions[result.regionAt(at).?];
+            try testing.expectEqual(@as(Status, if (ran) .unknown else .not_executed), region.status);
+            try testing.expectEqual(ran, region.may_have_run);
+        }
+    }
 }
 
 test "a panic path is presumed not taken, and the merge point ran" {

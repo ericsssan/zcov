@@ -176,7 +176,13 @@ pub fn analyze(
     if (image) |im| {
         const probes = try allocator.alloc(flow.Probe, block_pcs.len);
         defer allocator.free(probes);
-        for (block_pcs, counts, probes) |pc, c, *pr| pr.* = .{ .addr = vaddrOf(pc, slide), .executed = c != 0 };
+        // The table lists the blocks in the order of their counters.
+        const first_counter: ?u64 = if (im.counters) |c| (if (c.len == block_pcs.len) c.addr else null) else null;
+        for (block_pcs, counts, probes, 0..) |pc, c, *pr, i| pr.* = .{
+            .addr = vaddrOf(pc, slide),
+            .executed = c != 0,
+            .counter = if (first_counter) |first| first + i else null,
+        };
         std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
         flow_result = try flow.analyze(allocator, im, probes);
         for (probes) |pr| {
@@ -304,8 +310,21 @@ pub fn analyze(
             try hit_rows.append(allocator, @intCast(i));
         }
         const owned = try list.toOwnedSlice(allocator);
-        const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states };
-        break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, blocks, counts, entries.items, doubt);
+        const doubt: Doubt = .{
+            .rows = hit_rows.items,
+            .doubted = doubted,
+            .states = states,
+            .row_regions = row_regions,
+            .regions = if (flow_result) |r| r.regions else &.{},
+        };
+        // Where a counter is not tied to the code at its address, neither that
+        // code's line nor the count says anything about the line.
+        const shown = try allocator.dupe(ResolvedLocation, blocks);
+        defer allocator.free(shown);
+        if (flow_result) |r| for (block_pcs, shown) |pc, *loc| {
+            if (std.sort.binarySearch(u64, r.moved, vaddrOf(pc, slide), orderAddresses) != null) loc.line = 0;
+        };
+        break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, shown, counts, entries.items, doubt);
     };
     errdefer freeLocations(allocator, hits);
     // After the rules above: a call inlined into code that ran did happen,
@@ -496,6 +515,10 @@ const RowState = enum {
 
 const no_region = std.math.maxInt(u32);
 
+fn orderAddresses(a: u64, b: u64) std.math.Order {
+    return std.math.order(a, b);
+}
+
 /// A counter block that opens a body, identified by the first line it runs.
 const BodyEntry = struct { file: []const u8, line: u32, column: u32, executed: bool };
 
@@ -526,11 +549,13 @@ fn findBodyEntries(
     var it = first.iterator();
     while (it.next()) |e| {
         const row = coverable[e.value_ptr.row];
+        const status = fl.result.regions[e.key_ptr.*].status;
+        if (status == .unknown) continue;
         try out.append(allocator, .{
             .file = row.file,
             .line = row.line,
             .column = row.column,
-            .executed = fl.result.regions[e.key_ptr.*].status == .executed,
+            .executed = status == .executed,
         });
     }
 }
@@ -800,9 +825,11 @@ fn attributeRows(
         if (flow_input) |fl| if (Span.vaddrOf(fl.spans, key)) |va| if (fl.result.regionAt(va)) |ri| {
             const r = fl.result.regions[ri];
             region.* = @intCast(ri);
-            state.* = if (va < r.counter_end) .inherited else switch (r.status) {
+            // A row before the increment is kept when its block may be where
+            // the line ran, so that the line is not judged by other copies.
+            state.* = if (va < r.counter_end and !r.may_have_run) .inherited else switch (r.status) {
                 .executed => .hit,
-                .not_executed => .missed,
+                .not_executed => if (std.sort.binarySearch(u64, fl.result.increments, va, orderAddresses) != null) .inherited else .missed,
                 .unknown => .unknown,
             };
             continue;
@@ -939,6 +966,8 @@ const Doubt = struct {
     rows: []const u32,
     doubted: []const bool,
     states: []RowState,
+    row_regions: []const u32,
+    regions: []const flow.Region,
 };
 
 /// Withdraw covered claims that the evidence does not actually reach.
@@ -1115,7 +1144,14 @@ fn dropUnprovenBranches(
         if (keep and !doubt.doubted[row]) {
             try kept.append(allocator, loc);
         } else {
-            if (keep) doubt.states[row] = .unknown;
+            // The control flow says it ran and the body's counter says the
+            // body was not entered. Where counters were merged, that counter
+            // may be an early exit's and not the body's, so a line short of
+            // the last is not called missed.
+            const region = doubt.row_regions[row];
+            const contradicted = flow_proven and region != no_region and doubt.regions[region].merged and
+                if (branches.innermost(file_spans, loc.line)) |body| loc.line < body.end_line else false;
+            if (keep or contradicted) doubt.states[row] = .unknown;
             allocator.free(loc.file);
         }
     }

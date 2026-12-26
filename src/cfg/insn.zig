@@ -30,3 +30,16 @@ pub const Insn = struct {
         invalid,
     };
 };
+
+/// What one instruction does to the registers, as far as following an address
+/// into a counter increment needs. Naming too many registers in `kill` only
+/// loses knowledge, so the decoders err that way.
+pub const Effect = struct {
+    /// Registers left with a value this does not follow.
+    kill: u32 = 0,
+    /// A register given `value`, plus what `from` held.
+    set: ?struct { reg: u5, from: ?u5 = null, value: u64 } = null,
+
+    /// A memory operand: `offset` past what `base` holds.
+    pub const Address = struct { base: ?u5, offset: u64 = 0 };
+};
