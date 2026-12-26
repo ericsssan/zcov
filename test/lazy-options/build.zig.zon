@@ -1,0 +1,9 @@
+.{
+    .name = .lazy_options,
+    .version = "0.0.0",
+    .fingerprint = 0xbbe30a522e72c932,
+    .dependencies = .{
+        .helper = .{ .path = "helper", .lazy = true },
+    },
+    .paths = .{""},
+}

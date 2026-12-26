@@ -610,6 +610,14 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] report takes relative paths and rejects unknown options\n", .{step});
 
+    try checkStatus(gpa, io, init.environ_map, cli, zcov_dir);
+    step += 1;
+    std.debug.print("PASS [{d}] --status-file and --fail-under say when another target went unmeasured or unchecked\n", .{step});
+
+    try checkReportStatus(gpa, io, cli, zcov_dir, zcov_files[0]);
+    step += 1;
+    std.debug.print("PASS [{d}] report says completeness is unknown, and counts what it cannot read\n", .{step});
+
     std.debug.print("=== all {d} integration tests passed ===\n", .{step});
 }
 
@@ -661,9 +669,176 @@ fn checkLostCaptures(
             check(strays == 0 and contains(result.stdout, "cleared.zig"), "a cleared environment must not lose coverage");
             check(contains(result.stderr, "no debug info"), "a test binary without debug info must be reported");
             check(contains(result.stderr, "1 test process(es) could not write their coverage"), "a capture that cannot be written must be reported");
-            check(contains(result.stderr, "2 coverage capture(s) were lost"), "a capture that cannot be written must count as lost");
+            check(contains(result.stderr, "not known to be complete (2 gap(s)"), "a capture that cannot be written must count as lost");
         }
     }
+}
+
+const Status = struct {
+    version: u32,
+    complete: bool,
+    tests_exit_code: ?u8,
+    gaps: []const struct { kind: []const u8, class: []const u8, detail: []const u8 },
+
+    fn has(status: Status, kind: []const u8) bool {
+        for (status.gaps) |gap| {
+            if (std.mem.eql(u8, gap.kind, kind)) return true;
+        }
+        return false;
+    }
+};
+
+fn readStatus(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !std.json.Parsed(Status) {
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    defer gpa.free(text);
+    return std.json.parseFromSlice(Status, gpa, text, .{ .allocate = .alloc_always });
+}
+
+/// The three ways a test for another target went unmeasured with nothing said:
+/// no wrapper to list it in a read-only checkout or with b.lazyImport, and a
+/// step named in the build arguments that the listing did not look at.
+fn checkStatus(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    temp_dir: []const u8,
+) !void {
+    var env = try cliEnv(gpa, parent_env);
+    defer env.deinit();
+    const cwd = std.Io.Dir.cwd();
+
+    const read_only = try std.fs.path.join(gpa, &.{ temp_dir, "manual-foreign-ro" });
+    defer gpa.free(read_only);
+    try copyProject(gpa, io, build_options.manual_foreign_dir, read_only, &.{ "build.zig", "src/root.zig" });
+    var ro = try cwd.openDir(io, read_only, .{ .iterate = true });
+    defer ro.close(io);
+    try ro.setPermissions(io, .fromMode(0o555));
+    defer ro.setPermissions(io, .fromMode(0o755)) catch {};
+
+    const Case = struct { name: []const u8, dir: []const u8, step: ?[]const u8 = null, gap: ?[]const u8 };
+    for ([_]Case{
+        .{ .name = "read-only", .dir = read_only, .gap = "targets_unchecked" },
+        .{ .name = "lazy-options", .dir = build_options.lazy_options_dir, .gap = "targets_unchecked" },
+        .{ .name = "named-step", .dir = build_options.named_step_dir, .step = "matrix", .gap = "foreign_target" },
+        // The same project with nothing left out.
+        .{ .name = "complete", .dir = build_options.named_step_dir, .gap = null },
+    }) |case| {
+        // Root writes to a read-only directory, so the wrapper is written.
+        if (std.mem.eql(u8, case.name, "read-only") and std.c.getuid() == 0) continue;
+        const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{case.dir});
+        defer gpa.free(project_arg);
+        const status_path = try std.fmt.allocPrint(gpa, "{s}/{s}.status.json", .{ temp_dir, case.name });
+        defer gpa.free(status_path);
+        const status_arg = try std.fmt.allocPrint(gpa, "--status-file={s}", .{status_path});
+        defer gpa.free(status_arg);
+        const argv = [_][]const u8{ cli, "test", "--format=lcov", "--fail-under=1", project_arg, status_arg, "--", case.step orelse "-j4" };
+        const result = try std.process.run(gpa, io, .{ .argv = &argv, .environ_map = &env });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        std.debug.print("[zig-cov stderr, {s}]\n{s}\n", .{ case.name, result.stderr });
+
+        const status = try readStatus(gpa, io, status_path);
+        defer status.deinit();
+        check(status.value.version == 1 and status.value.tests_exit_code == 0, "status: the tests passed");
+        if (case.gap) |gap| {
+            check(result.term == .exited and result.term.exited == 1, "status: --fail-under must fail on an incomplete run");
+            check(!status.value.complete and status.value.has(gap), "status: the gap is missing from the status file");
+            continue;
+        }
+        check(result.term == .exited and result.term.exited == 0, "status: a complete run must meet the threshold");
+        check(status.value.complete and status.value.gaps.len == 0, "status: a complete run has no gap");
+
+        // A file already there could be an earlier run's.
+        const again = try std.process.run(gpa, io, .{ .argv = &argv, .environ_map = &env });
+        defer gpa.free(again.stdout);
+        defer gpa.free(again.stderr);
+        check(again.term == .exited and again.term.exited == 125, "status: an existing status file must be refused");
+    }
+}
+
+/// `report` on the sample's capture: whole, then, on Linux, with one of the
+/// binary's line tables damaged.
+fn checkReportStatus(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cli: []const u8,
+    temp_dir: []const u8,
+    zcov_path: []const u8,
+) !void {
+    var data = try zcov_format.read(gpa, io, zcov_path);
+    defer data.deinit();
+    const status_path = try std.fs.path.join(gpa, &.{ temp_dir, "report.status.json" });
+    defer gpa.free(status_path);
+    const status_arg = try std.fmt.allocPrint(gpa, "--status-file={s}", .{status_path});
+    defer gpa.free(status_arg);
+    const project = try std.Io.Dir.cwd().realPathFileAlloc(io, build_options.sample_dir, gpa);
+    defer gpa.free(project);
+    const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{project});
+    defer gpa.free(project_arg);
+    const argv = [_][]const u8{ cli, "report", "--fail-under=1", project_arg, status_arg, zcov_path };
+
+    {
+        const result = try std.process.run(gpa, io, .{ .argv = &argv });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        check(result.term == .exited and result.term.exited == 0, "report: a threshold on whole files must pass");
+        check(contains(result.stderr, "report cannot tell whether"), "report: must say completeness is unknown");
+        const status = try readStatus(gpa, io, status_path);
+        defer status.deinit();
+        check(!status.value.complete and status.value.tests_exit_code == null, "report: completeness is unknown");
+        check(status.value.gaps.len == 1 and status.value.has("completeness_unknown"), "report: unexpected gaps");
+    }
+
+    if (builtin.os.tag != .linux) return;
+    const cwd = std.Io.Dir.cwd();
+    const original = try cwd.readFileAlloc(io, data.bin_path, gpa, .limited(256 << 20));
+    defer gpa.free(original);
+    defer cwd.writeFile(io, .{ .sub_path = data.bin_path, .data = original }) catch {};
+    const damaged = try gpa.dupe(u8, original);
+    defer gpa.free(damaged);
+
+    // One unit at a time: damaging the one the tests are in leaves no line to
+    // report at all, which is the failure to read a capture instead.
+    const lines = debugLine(original);
+    var offset: usize = 0;
+    while (offset < lines.len) {
+        const length = std.mem.readInt(u32, lines[offset..][0..4], .little);
+        const version = @intFromPtr(lines.ptr) - @intFromPtr(original.ptr) + offset + 4;
+        offset += 4 + length;
+        std.mem.writeInt(u16, damaged[version..][0..2], 0xff, .little);
+        defer @memcpy(damaged[version..][0..2], original[version..][0..2]);
+        try cwd.writeFile(io, .{ .sub_path = data.bin_path, .data = damaged });
+
+        try cwd.deleteFile(io, status_path);
+        const result = try std.process.run(gpa, io, .{ .argv = &argv });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        const status = try readStatus(gpa, io, status_path);
+        defer status.deinit();
+        if (!status.value.has("unreadable_line_table")) continue;
+        check(result.term == .exited and result.term.exited == 1, "report: an unreadable line table must fail --fail-under");
+        return;
+    }
+    fail("report: no damaged line table was reported");
+}
+
+/// The .debug_line section of a 64-bit little-endian ELF file.
+fn debugLine(elf: []const u8) []const u8 {
+    const table: usize = @intCast(std.mem.readInt(u64, elf[0x28..][0..8], .little));
+    const size = std.mem.readInt(u16, elf[0x3a..][0..2], .little);
+    const count = std.mem.readInt(u16, elf[0x3c..][0..2], .little);
+    const names_index = std.mem.readInt(u16, elf[0x3e..][0..2], .little);
+    const names: usize = @intCast(std.mem.readInt(u64, elf[table + names_index * size + 0x18 ..][0..8], .little));
+    for (0..count) |i| {
+        const header = elf[table + i * size ..];
+        const name = std.mem.sliceTo(elf[names + std.mem.readInt(u32, header[0..4], .little) ..], 0);
+        if (!std.mem.eql(u8, name, ".debug_line")) continue;
+        const start: usize = @intCast(std.mem.readInt(u64, header[0x18..][0..8], .little));
+        const length: usize = @intCast(std.mem.readInt(u64, header[0x20..][0..8], .little));
+        return elf[start..][0..length];
+    }
+    fail("the test binary has no .debug_line");
 }
 
 /// Whether `zig-cov test`, building `project_dir` in `mode`, says that line

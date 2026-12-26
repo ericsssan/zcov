@@ -87,6 +87,9 @@ pub const Analysis = struct {
     /// how much they leave out.
     unsettled: []ResolvedLocation = &.{},
     functions: []ResolvedFunction = &.{},
+    /// Line tables that could not be read, so their lines are missing from all
+    /// of the above.
+    unreadable_line_tables: usize = 0,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *Analysis) void {
@@ -190,11 +193,12 @@ pub fn analyze(
         _ = translate(&info, allocator, io, im.functions[fi].addr);
     };
 
-    // Best-effort: a malformed line program should not sink the whole report.
+    // A malformed line program should not sink the whole report, but what it
+    // leaves out is counted.
     var coverable_keys: std.ArrayList(AddrKey) = .empty;
     defer coverable_keys.deinit(allocator);
-    var coverable = enumerateCoverable(allocator, &info, &coverable_keys) catch
-        try allocator.alloc(ResolvedLocation, 0);
+    var unreadable: usize = 0;
+    var coverable = try enumerateCoverable(allocator, &info, &coverable_keys, &unreadable);
     errdefer freeLocations(allocator, coverable);
 
     // Location of every block, in the order they were passed in.
@@ -232,7 +236,7 @@ pub fn analyze(
         errdefer freeLocations(allocator, hits);
         hits = try dropPastEof(allocator, io, hits);
         coverable = try dropPastEof(allocator, io, coverable);
-        return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .functions = functions, .allocator = allocator };
+        return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
     }
 
     // Map both the executed PCs and every block start into DWARF address space.
@@ -304,7 +308,7 @@ pub fn analyze(
     hits = try dropPastEof(allocator, io, hits);
     coverable = try dropPastEof(allocator, io, coverable);
     left_out = try dropPastEof(allocator, io, left_out);
-    return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .functions = functions, .allocator = allocator };
+    return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,6 +1276,7 @@ fn enumerateCoverable(
     allocator: std.mem.Allocator,
     info: *debug.Info,
     keys: *std.ArrayList(AddrKey),
+    unreadable: *usize,
 ) ![]ResolvedLocation {
     var out: std.ArrayList(ResolvedLocation) = .empty;
     errdefer {
@@ -1280,13 +1285,16 @@ fn enumerateCoverable(
     }
 
     switch (info.impl) {
-        .elf => |*ef| try enumerateDwarf(allocator, &ef.dwarf.?, &out, keys),
+        .elf => |*ef| try enumerateDwarf(allocator, &ef.dwarf.?, &out, keys, unreadable),
         .macho => |*mf| {
             // Mach-O debug info is split per object file, loaded lazily during
             // address resolution.
             for (mf.ofiles.values()) |*maybe_of| {
-                const of = &(maybe_of.* catch continue);
-                enumerateDwarf(allocator, &of.dwarf, &out, keys) catch continue;
+                const of = &(maybe_of.* catch {
+                    unreadable.* += 1;
+                    continue;
+                });
+                try enumerateDwarf(allocator, &of.dwarf, &out, keys, unreadable);
             }
         },
     }
@@ -1299,12 +1307,18 @@ fn enumerateDwarf(
     d: *debug.Dwarf,
     out: *std.ArrayList(ResolvedLocation),
     keys: *std.ArrayList(AddrKey),
+    unreadable: *usize,
 ) !void {
     const obj = @intFromPtr(d);
     for (d.compile_units.items(.compile_unit), 0..) |*cu, i| {
         // Address resolution may already have populated this CU's cache, and
         // populateSrcLocCache asserts it has not.
-        if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, @fromBackingInt(i)) catch continue;
+        if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, @fromBackingInt(i)) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // A unit with no line table has nothing to lose.
+            if (cu.stmt_list != null) unreadable.* += 1;
+            continue;
+        };
         const slc = &cu.src_loc_cache.?;
         for (slc.line_table.keys(), slc.line_table.values()) |addr, entry| {
             if (entry.isInvalid()) continue; // end_sequence marker

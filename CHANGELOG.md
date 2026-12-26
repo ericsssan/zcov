@@ -6,8 +6,24 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 **Coverage percentages can change for optimised builds, for projects with fetched dependencies, and for GitHub Action users, and `--fail-under` can change its result.**
 
+**Some runs that pass `--fail-under` today will fail.** `zig-cov test --fail-under` now exits 1, whatever the percentage, when:
+
+- a test compile is built for a target other than this machine's. These were listed but did not fail. Without the optional setup this covers every test compile that any top-level step reaches, including steps `zig build test` does not run;
+- zig-cov runs `build.zig` directly and cannot list such tests: a project directory it cannot write to (or a `build.zig` over 16 MiB), a `build.zig` that calls `b.lazyImport` (on Zig 0.17 with `"coverage-rt"` in the file, the listing still works), or a listing that fails. This is so even if the project has no test for another target;
+- the project directory cannot be listed, or a line table in a test binary cannot be read.
+
+These apply to the CLI. The GitHub Action runs v0.4.1, so they reach it when it pins a later release.
+
+### Added
+
+- `--status-file=<path>`, for every format: JSON saying whether the run was complete, what it is missing or could not check, and the tests' exit code. See the README for what it does not detect.
+- The GitHub Action checks the status file after each run and has a `complete` output, once it pins a release that writes the file. With v0.4.1 it behaves as before. The change that moves the pin also removes the matching of messages.
+
 ### Fixed
 
+- A test for another target could go unmeasured with nothing said: with the optional setup in a step named in the arguments after `--`, in a project directory zig-cov cannot write to, or with `b.lazyImport` when the options are declared in an imported file. The first is now listed, and the others are reported as not checked.
+- A line table that cannot be read is reported, where its lines were left out silently.
+- `report` says that it cannot know whether it was given every capture.
 - In optimised builds such as `ReleaseSafe`, the compiler can merge the counters of several paths into one increment that picks its counter at run time, so that its table of blocks no longer points at the code each counter counts, and lines that ran could be reported missed. zig-cov now also reads from each increment which counter it adds to, and reports a line it would have called missed as run when that shows it ran. No other line changes. Percentages of optimised builds can rise, so an existing `--fail-under` can change its result. Debug reports do not change, nor do AArch64 builds without LSE atomics, such as `-Dcpu=generic`. Optimised line figures stay approximate. ([#70](https://github.com/ericsssan/zcov/issues/70))
 - The GitHub Action no longer passes `fail-under` when zig-cov says it could not check for tests built for another target, which left any such tests unmeasured and unlisted. Without `fail-under` it now warns. With the manual setup on Zig 0.18, this happens to a build.zig that calls `b.lazyImport`, so `fail-under` now fails for such a project, whether or not it has tests for another target.
 
