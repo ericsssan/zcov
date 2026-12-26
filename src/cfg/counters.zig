@@ -4,8 +4,9 @@
 //! The compiler's table gives a code address for every counter, but the
 //! optimiser can move the increment away from it: it merges two increments
 //! into one that picks its counter at run time, for instance. The counter
-//! values stay right, so what a counter says is applied to the code that
-//! increments it, not to the address the table names.
+//! values stay right, so zig-cov reads them twice: by the address the table
+//! names, and by the code that increments them. The second reading only turns
+//! lines the first calls missed into run ones.
 
 const std = @import("std");
 const Insn = @import("insn.zig").Insn;

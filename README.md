@@ -181,9 +181,8 @@ not through the wrapper, in these cases:
   wrapper in this case, and after the run configures the project a second time
   through it (`zig build --build-file .zig-cov-build-<random>.zig
   --list-steps`, which builds and runs nothing) to list the tests built for
-  another target. They are not listed when zig-cov runs your `build.zig`
-  directly: when the wrapper cannot be written, or on Zig 0.18 when `build.zig`
-  calls `b.lazyImport`.
+  another target. They are not listed when the wrapper cannot
+  be written, or on Zig 0.18 when `build.zig` calls `b.lazyImport`.
 - Your `build.zig` calls `b.lazyImport`. That call only compiles when your
   `build.zig` is the build script `zig build` runs, so it cannot work under the
   wrapper. Such a project needs the optional setup; without it, the run fails
@@ -783,7 +782,7 @@ zig build bench
   - Counters are 8 bits and wrap, so a body that ran a multiple of 256 times reads as missed (see Block coverage).
   - In Debug builds, the last line of a multi-line `switch` prong other than `else` or `_` can read as run when the prong did not run ([#70](https://github.com/ericsssan/zcov/issues/70)).
   - In optimised builds, line figures are approximate. A line the optimiser removed, merged or turned into a branch-free select can read as missed although it ran, or as run although it did not. `zig-cov test` prints a note when a module of a test is built that way, but not when it cannot use its wrapper: a `build.zig` that calls `b.lazyImport`, or a project directory it cannot write to.
-  - In optimised builds, the debug info can give a line's number to an instruction on another path, such as to `break :blk` in a `catch` prong that never ran. If that path ran and its counter's increment was merged, the line can read as run.
+  - In `ReleaseSafe`, `ReleaseFast` and `ReleaseSmall`, a line that never ran can read as run when it shares code with a path that did, such as one error return. This has been seen for `break :blk` in a `catch` or `switch` value prong, a plain `try`, and `return e` in a `catch` prong.
   - Zig's debug info for inline calls sometimes files a line under the wrong source file. Rows that point past the end of a file are dropped; the rest cannot be detected.
   - Functions that are never referenced are not compiled, so their files or lines are absent rather than 0%.
   - A function zig-cov cannot decode (an architecture other than AArch64 or x86-64, or an instruction its decoder does not know) falls back to address order, where a line is hit if the last counter before it ran. That method has the old errors: lines after a successful `try` read as missed, and lines after code that left early can read as hit.
