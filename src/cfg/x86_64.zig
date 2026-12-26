@@ -192,6 +192,19 @@ pub fn isByteAtomicAdd(code: []const u8) bool {
     };
 }
 
+/// `call r/m` (FF /2): a call through a register or memory.
+pub fn isIndirectCall(code: []const u8) bool {
+    var i: usize = 0;
+    while (i < code.len and i < 14) : (i += 1) {
+        switch (code[i]) {
+            0x66, 0x67, 0xF0, 0xF2, 0xF3, 0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65 => {},
+            else => break,
+        }
+    }
+    if (i < code.len and code[i] & 0xF0 == 0x40) i += 1; // REX
+    return i + 1 < code.len and code[i] == 0xFF and (code[i + 1] >> 3) & 7 == 2;
+}
+
 /// Opcodes in the 0F map that take an 8-bit immediate when VEX/EVEX encoded.
 fn hasImm8Map1(op: u8) bool {
     return switch (op) {
@@ -299,4 +312,11 @@ test "the coverage counter increment" {
     try testing.expect(isByteAtomicAdd(&.{ 0xF0, 0x80, 0x05, 0, 0, 0, 0, 1 })); // lock add byte [rip], 1
     try testing.expect(!isByteAtomicAdd(&.{ 0xFE, 0x05, 0, 0, 0, 0 })); // not locked
     try testing.expect(!isByteAtomicAdd(&.{ 0xF0, 0xFF, 0x05, 0, 0, 0, 0 })); // lock inc dword
+}
+
+test "indirect calls" {
+    try testing.expect(isIndirectCall(&.{ 0xFF, 0xD0 })); // call rax
+    try testing.expect(isIndirectCall(&.{ 0x41, 0xFF, 0x53, 0x08 })); // call [r11 + 8]
+    try testing.expect(!isIndirectCall(&.{ 0xFF, 0xE0 })); // jmp rax
+    try testing.expect(!isIndirectCall(&.{ 0xFF, 0x30 })); // push [rax]
 }

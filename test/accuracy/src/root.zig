@@ -23,6 +23,21 @@ test "branches and loops" {
     try expectEqual(@as(u8, 'b'), cases.safeIndex("abc", 1)); //@H
 }
 
+test "inlined calls" {
+    // Unknown to the optimiser, so the branches stay in the binary.
+    var no = false; //@H
+    std.mem.doNotOptimizeAway(&no);
+    var seven: u64 = 7; //@H
+    std.mem.doNotOptimizeAway(&seven);
+    var none: []const u64 = &.{};
+    std.mem.doNotOptimizeAway(&none);
+    try expectEqual(@as(usize, 3), try cases.deferredInline("abc")); //@H
+    try expectEqual(@as(u64, 7), cases.neverInlined(no, seven)); //@H
+    cases.neverIteratedInline(none); //@H
+    try expectEqual(false, cases.shortCircuitInline(no, seven)); //@H
+    try expectEqual(@as(u64, 10), cases.oneArmInline(no, seven)); //@H
+}
+
 test "switch prongs whose first statement has a counter" {
     try expectEqual(@as(i32, 1), cases.prongGuard(0x74, 5)); //@H
     try expectEqual(@as(i32, 2), try cases.prongTry(0x74, 1)); //@H

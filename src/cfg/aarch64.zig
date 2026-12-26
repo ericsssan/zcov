@@ -50,6 +50,11 @@ pub fn isByteAtomicAdd(w: u32) bool {
     return w & 0xFF20_FC00 == 0x3820_0000;
 }
 
+/// BLR, and its pointer-authenticated forms: a call through a register.
+pub fn isIndirectCall(w: u32) bool {
+    return w & 0xFE00_0000 == 0xD600_0000 and ((w >> 21) & 0xF == 1 or (w >> 21) & 0xF == 9);
+}
+
 /// `pc` plus a signed `bits`-wide word offset.
 fn offset(pc: u64, imm: u32, comptime bits: u6) u64 {
     const shift: u6 = 32 - bits;
@@ -82,6 +87,9 @@ test "register branches, returns and traps" {
     try testing.expectEqual(Insn.Kind.ret, decode(0xD65F_03C0, 0).kind); // ret
     try testing.expectEqual(Insn.Kind.indirect_jump, decode(0xD61F_0100, 0).kind); // br x8
     try testing.expectEqual(Insn.Kind.normal, decode(0xD63F_0100, 0).kind); // blr x8
+    try testing.expect(isIndirectCall(0xD63F_0100)); // blr x8
+    try testing.expect(isIndirectCall(0xD73F_0901)); // blraa x8, x1
+    try testing.expect(!isIndirectCall(0xD61F_0100)); // br x8
     try testing.expectEqual(Insn.Kind.indirect_jump, decode(0xD71F_0901, 0).kind); // braa x8, x1
     try testing.expectEqual(Insn.Kind.indirect_jump, decode(0xD61F_091F, 0).kind); // braaz x8
     try testing.expectEqual(Insn.Kind.normal, decode(0xD73F_0901, 0).kind); // blraa x8, x1

@@ -308,6 +308,13 @@ pub fn analyze(
         break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, blocks, counts, entries.items, doubt);
     };
     errdefer freeLocations(allocator, hits);
+    // After the rules above: a call inlined into code that ran did happen,
+    // whatever its line's own rows say.
+    if (flow_input) |fl| {
+        const calls = try flow.runCalls(allocator, image.?, fl.result, flow_fns.items);
+        defer allocator.free(calls);
+        hits = try addInlinedCallHits(allocator, &info, fl.spans, calls, hits);
+    }
 
     var unsettled: std.ArrayList(ResolvedLocation) = .empty;
     errdefer {
@@ -529,6 +536,72 @@ fn findBodyEntries(
 }
 
 const FlowInput = struct { result: flow.Result, spans: []const Span };
+
+/// The optimiser can leave an inlined call's line without a row in any code
+/// that runs, while the DWARF inline record still names that line. Append to
+/// `hits` the call line of every inlined range holding a call that ran (see
+/// `flow.runCalls`). The range having run is not enough: it may hold only code
+/// moved out of a branch that was not taken.
+///
+/// Takes ownership of `hits` on success.
+fn addInlinedCallHits(
+    allocator: std.mem.Allocator,
+    info: *debug.Info,
+    spans: []const Span,
+    calls: []const u64,
+    hits: []ResolvedLocation,
+) error{OutOfMemory}![]ResolvedLocation {
+    var seen: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
+    defer seen.deinit(allocator);
+    for (hits) |h| try seen.put(allocator, .{ .file = h.file, .line = h.line }, {});
+
+    var list: std.ArrayList(ResolvedLocation) = .empty;
+    defer list.deinit(allocator);
+    errdefer for (list.items) |loc| allocator.free(loc.file);
+    switch (info.impl) {
+        .elf => |*ef| if (ef.dwarf) |*d| try inlinedCalls(allocator, d, spans, calls, &seen, &list),
+        .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
+            const of = &(maybe_of.* catch continue);
+            try inlinedCalls(allocator, &of.dwarf, spans, calls, &seen, &list);
+        },
+    }
+    if (list.items.len == 0) return hits;
+    const out = try std.mem.concat(allocator, ResolvedLocation, &.{ hits, list.items });
+    allocator.free(hits);
+    return out;
+}
+
+fn inlinedCalls(
+    allocator: std.mem.Allocator,
+    d: *const debug.Dwarf,
+    spans: []const Span,
+    calls: []const u64,
+    seen: *std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80),
+    out: *std.ArrayList(ResolvedLocation),
+) error{OutOfMemory}!void {
+    for (d.compile_units.items(.compile_unit)) |*cu| {
+        // The line enumeration has already populated these caches.
+        const slc = if (cu.src_loc_cache) |*cache| cache else continue;
+        for (cu.funcs_by_pc.items(.low_pc), cu.funcs_by_pc.items(.high_pc), cu.funcs_by_pc.items(.func)) |low, high, fi| {
+            if (low >= high) continue;
+            // Only an inline instance has a call site. Line 0 is what merged
+            // calls from different lines are left with.
+            const call = cu.funcs.items[@backingInt(fi)].call_loc orelse continue;
+            if (call.line == 0) continue;
+            const start = Span.vaddrOf(spans, .{ .obj = @intFromPtr(d), .addr = low }) orelse continue;
+            const n = std.sort.lowerBound(u64, calls, start, debug.Dwarf.order_u64);
+            if (n == calls.len or calls[n] - start >= high - low) continue;
+            const file = try sourcePath(allocator, cu, slc, call.file) orelse continue;
+            errdefer allocator.free(file);
+            const gop = try seen.getOrPut(allocator, .{ .file = file, .line = call.line });
+            if (gop.found_existing) {
+                allocator.free(file);
+                continue;
+            }
+            try out.append(allocator, .{ .file = file, .line = call.line, .column = call.column });
+        }
+    }
+}
 
 /// A line-table row says where an instruction came from, not that the line ran.
 /// Code with no source of its own (the join after an `else` prong, the test of
