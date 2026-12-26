@@ -8,7 +8,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Changed
 
-- Dependencies that Zig fetches into the project's `zig-pkg/` are no longer reported by default, in any format or in `--fail-under`. Their lines could raise the total enough to pass a threshold that your own code did not meet. `.path` dependencies inside the project are still reported. To count fetched ones, name what to report with `--include`, such as `--include=src/ --include=zig-pkg/`. The GitHub Action does the same when its `include` input is empty. ([#79](https://github.com/ericsssan/zcov/issues/79))
+- Dependencies that Zig fetches into the project's `zig-pkg/` are no longer reported by default, in any format or in `--fail-under`. Their lines could raise the total enough to pass a threshold that your own code did not meet. `.path` dependencies inside the project and outside that directory are still reported. The GitHub Action also leaves fetched ones out when its `include` input is empty. To count them, name what to report with `--include`, such as `--include=src/ --include=zig-pkg/`. ([#79](https://github.com/ericsssan/zcov/issues/79))
 
 ## [0.4.1] - 2026-12-26
 

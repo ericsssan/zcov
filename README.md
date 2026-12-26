@@ -407,7 +407,7 @@ in every format and in `--fail-under`:
   beside your `build.zig`. That directory is left out. A directory named
   `zig-pkg` anywhere deeper is yours and is reported.
 - A `.path` dependency is used where it is, so it is reported if it is under
-  `--project`. Use `--exclude` to leave it out.
+  `--project` and outside that `zig-pkg/`. Use `--exclude` to leave it out.
 - If you move the package directory inside the project (`--pkg-dir`,
   `--system` or `ZIG_LOCAL_PKG_DIR`), leave it out with `--exclude`.
 
