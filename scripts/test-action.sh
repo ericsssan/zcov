@@ -1,0 +1,79 @@
+#!/bin/sh
+# Checks that action/run.sh gives no figure when zig-cov says coverage was lost.
+# zig, curl and the downloaded zig-cov are stand-ins, so this needs only jq.
+set -eu
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+mkdir "$tmp/action" "$tmp/bin" "$tmp/project"
+cp "$repo/action/run.sh" "$tmp/action/run.sh"
+
+name=zig-cov-x86_64-linux-zig-0.17.1
+mkdir "$tmp/$name"
+cat >"$tmp/$name/zig-cov" <<'EOF'
+#!/bin/sh
+for a; do
+    case $a in --output=*) out=${a#--output=} ;; esac
+done
+echo '{"summary":{"lines_hit":1,"lines_found":2,"lines_unsettled":0},"files":[]}' >"$out"
+[ -z "$STUB_MESSAGE" ] || printf '%s\n' "$STUB_MESSAGE" >&2
+EOF
+chmod +x "$tmp/$name/zig-cov"
+tar -C "$tmp" -czf "$tmp/$name.tar.gz" "$name"
+(
+    cd "$tmp"
+    if command -v sha256sum >/dev/null; then
+        sha256sum "$name.tar.gz"
+    else
+        shasum -a 256 "$name.tar.gz"
+    fi
+) >"$tmp/action/SHA256SUMS"
+
+cat >"$tmp/bin/zig" <<'EOF'
+#!/bin/sh
+echo 0.17.1
+EOF
+cat >"$tmp/bin/curl" <<EOF
+#!/bin/sh
+while [ \$# -gt 1 ]; do
+    [ "\$1" != --output ] || cp "$tmp/$name.tar.gz" "\$2"
+    shift
+done
+EOF
+chmod +x "$tmp/bin/zig" "$tmp/bin/curl"
+
+# run_action <message zig-cov prints>: sets `status`.
+run_action() {
+    : >"$tmp/outputs"
+    status=0
+    env PATH="$tmp/bin:$PATH" STUB_MESSAGE="$1" RUNNER_OS=Linux RUNNER_ARCH=X64 \
+        RUNNER_TEMP="$tmp" GITHUB_OUTPUT="$tmp/outputs" GITHUB_STEP_SUMMARY="$tmp/summary" \
+        INPUT_WORKING_DIRECTORY="$tmp/project" INPUT_FORMAT= INPUT_OUTPUT= \
+        INPUT_EXCLUDE_TESTS=false INPUT_INCLUDE= INPUT_EXCLUDE= INPUT_BUILD_ARGS= \
+        INPUT_FAIL_UNDER= INPUT_ANNOTATE=false INPUT_MAX_ANNOTATIONS=10 \
+        bash "$tmp/action/run.sh" >"$tmp/log" 2>&1 || status=$?
+}
+
+fail() {
+    printf '%s\n' "$1" >&2
+    cat "$tmp/log" >&2
+    exit 1
+}
+
+run_action ''
+[ "$status" -eq 0 ] && grep -q '^line-percent=50.0$' "$tmp/outputs" ||
+    fail "a clean run must succeed with a figure"
+
+while IFS= read -r message; do
+    run_action "$message"
+    [ "$status" -ne 0 ] && [ ! -s "$tmp/outputs" ] ||
+        fail "exit $status and outputs '$(cat "$tmp/outputs")' after: $message"
+done <<'EOF'
+zig-cov: warning: failed to process a.zcov: error.InvalidFormat
+zig-cov: failed to write coverage
+zig-cov: warning: a test process wrote coverage outside zig-cov's directory, to a.zcov in the
+zig-cov: warning: 1 test process(es) could not write their coverage; it is not in the report
+EOF
+echo "action/run.sh: ok"
