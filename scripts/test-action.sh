@@ -62,9 +62,12 @@ fail() {
     exit 1
 }
 
-run_action ''
-[ "$status" -eq 0 ] && grep -q '^line-percent=50.0$' "$tmp/outputs" ||
-    fail "a clean run must succeed with a figure"
+# Neither a quiet run nor a test that prints part of a message loses coverage.
+for message in '' 'two workers could not write their coverage'; do
+    run_action "$message"
+    [ "$status" -eq 0 ] && grep -q '^line-percent=50.0$' "$tmp/outputs" ||
+        fail "exit $status, but a figure is due after: '$message'"
+done
 
 while IFS= read -r message; do
     run_action "$message"

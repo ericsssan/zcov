@@ -120,7 +120,7 @@ run_cov() {
     if grep -q "zig-cov: warning: failed to process " "$tmp/log"; then
         incomplete "zig-cov could not read some coverage data"
     fi
-    if grep -qE "zig-cov: (failed to write coverage|not writing coverage|counter/PC table length mismatch)|zig-cov: warning: a test process wrote coverage outside |could not write their coverage" "$tmp/log"; then
+    if grep -qE "zig-cov: (failed to write coverage|not writing coverage|counter/PC table length mismatch)|zig-cov: warning: a test process wrote coverage outside |test process\(es\) could not write their coverage" "$tmp/log"; then
         incomplete "a test process did not write its coverage"
     fi
     partial=false

@@ -6,10 +6,11 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [0.4.1] - 2026-12-26
 
-**Coverage percentages can differ from v0.4.0 on unchanged code, and `--fail-under` can change its result.** Two things move the figures:
+**Coverage percentages can differ from v0.4.0 on unchanged code, and `--fail-under` can change its result.** Three things move the figures:
 
 - Lines that the counters cannot settle are now left out, where they could be reported as run or missed before.
 - Lines that only an inlined call shows to have run are now counted as run.
+- Under the wrapper, test binaries that v0.4.0 missed are now measured: release builds such as `ReleaseSmall`, binaries used by run steps that call `clearEnvironment()`, and binaries another command runs by path. This can move the percentage either way.
 
 `--fail-under` also now fails when coverage was lost. Details are below.
 
