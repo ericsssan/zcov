@@ -1,5 +1,5 @@
-// Judged in every build, including one for `-Dcpu=generic`, where a counter
-// increment is a retry loop rather than one instruction.
+// Judged in every build, including one for AArch64 `-Dcpu=generic`, where a
+// counter increment is a retry loop rather than one instruction.
 
 /// A line that never runs must stay listed as missed.
 pub fn classify(n: u32) u32 {

@@ -19,6 +19,7 @@
 //! Run with: zig build itest
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const zcov_format = @import("runtime/zcov_format.zig");
@@ -316,12 +317,14 @@ pub fn main(init: std.process.Init) !void {
         step += 1;
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked ({s})\n", .{ step, marked, mode });
     }
-    // And for a CPU with the fewest features, where counters are incremented
-    // differently.
+    // And for a CPU with the fewest features: on AArch64 `generic` lacks LSE,
+    // so counters are incremented differently. Zig's compiler_rt does not build
+    // for x86-64 `generic`.
     {
-        const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir, "Debug", "generic");
+        const cpu = if (builtin.cpu.arch == .aarch64) "generic" else "baseline";
+        const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir, "Debug", cpu);
         step += 1;
-        std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked (Debug, -Dcpu=generic)\n", .{ step, marked });
+        std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked (Debug, -Dcpu={s})\n", .{ step, marked, cpu });
     }
 
     // An optimised build is noted as approximate, with the wrapper
