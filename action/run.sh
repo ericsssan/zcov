@@ -7,7 +7,7 @@ set -euo pipefail
 # The release this action runs. SHA256SUMS next to this script is that
 # release's own file, committed so that replacing a published asset (and the
 # SHA256SUMS beside it) fails the check. Change both together.
-version=v0.4.0
+version=v0.4.1
 
 die() {
     printf '::error::zig-cov action: %s\n' "$1" >&2

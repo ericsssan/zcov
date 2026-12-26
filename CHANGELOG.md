@@ -4,10 +4,11 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
-**Coverage percentages can change for projects with fetched dependencies, and `--fail-under` can change its result.**
+**Coverage percentages can change for projects with fetched dependencies, and for GitHub Action users, and `--fail-under` can change its result.**
 
 ### Changed
 
+- The GitHub Action runs zig-cov v0.4.1 instead of v0.4.0, so the changes to the figures listed under 0.4.1 now reach it. Its percentages can change on unchanged code, and `fail-under` can change its result. The step now also fails when v0.4.1 reports lost coverage, such as for a stripped test binary. It still leaves out fetched dependencies when `include` is empty. ([#61](https://github.com/ericsssan/zcov/issues/61))
 - Dependencies that Zig fetches into the project's `zig-pkg/` are no longer reported by default, in any format or in `--fail-under`. Their lines could raise the total enough to pass a threshold that your own code did not meet. `.path` dependencies inside the project and outside that directory are still reported. The GitHub Action also leaves fetched ones out when its `include` input is empty. To count them, name what to report with `--include`, such as `--include=src/ --include=zig-pkg/`. ([#79](https://github.com/ericsssan/zcov/issues/79))
 
 ## [0.4.1] - 2026-12-26
@@ -22,7 +23,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Added
 
-- A GitHub Action (`uses: ericsssan/zcov@<commit>`) that downloads the v0.4.0 release, checks it against committed checksums, runs `zig-cov test`, writes a job summary and annotates missed lines on pull requests. Because it runs v0.4.0, the changes to the figures described here do not reach it yet. Tested on Linux; on macOS runners it uses the untested macOS archives. (Part of [#61](https://github.com/ericsssan/zcov/issues/61))
+- A GitHub Action (`uses: ericsssan/zcov@<commit>`) that downloads the v0.4.0 release, checks it against committed checksums, runs `zig-cov test`, writes a job summary and annotates missed lines on pull requests. At the v0.4.1 tag it runs v0.4.0, so the changes to the figures described here do not reach it through that tag. Tested on Linux; on macOS runners it uses the untested macOS archives. (Part of [#61](https://github.com/ericsssan/zcov/issues/61))
 
 ### Changed
 
@@ -35,7 +36,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 - A test binary that another command runs by path (`addFileArg(getEmittedBin())`) now runs and is measured under the wrapper.
 - A release test build such as `ReleaseSmall` keeps its debug info under the wrapper, unless the project sets `strip = true`.
 - A run step that uses a test binary and calls `clearEnvironment()` no longer loses its coverage under the wrapper. With the optional setup, the `.zcov` it leaves in the project directory is reported.
-- With the optional setup, tests built for another target are listed as not measured. This fails the GitHub Action's `fail-under` once it uses a release with this change.
+- With the optional setup, tests built for another target are listed as not measured. This fails the GitHub Action's `fail-under` when it runs a release with this change.
 - In Debug builds, never-run lines of a `switch`'s `else` or `_` prong, of the right side of `and`, `or`, `orelse` or `catch`, and of `if`, `while` and `for` bodies without braces are less often reported as run. Where the counters cannot show that such a line ran, it is now left out as not settled, which can also happen to a line that did run. (Part of [#70](https://github.com/ericsssan/zcov/issues/70))
 - With several test binaries, a line that one of them cannot settle is no longer reported as missed because another reports no hit. It is left out as not settled unless one shows that it ran. This can raise the percentage, so a `--fail-under` that failed before can pass.
 - A line whose inlined call ran is no longer reported as missed, such as `defer list.deinit(gpa);` in a `ReleaseSafe` build. This applies when the inlined code made a call that ran; other inlined lines can still read as missed. Lines that reports used to leave out can now appear as run, which raises the percentage, so a `--fail-under` that failed before can pass. (Part of [#70](https://github.com/ericsssan/zcov/issues/70))
