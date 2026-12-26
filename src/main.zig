@@ -16,7 +16,8 @@
 //!   --project=<dir>           Project directory containing build.zig
 //!                             (default: current directory)
 //!   --include=<substr>        Only report files matching (repeatable;
-//!                             overrides the default project-dir filter)
+//!                             overrides the default filter: under the project
+//!                             directory, but not in its zig-pkg/)
 //!   --exclude=<substr>        Drop files matching (repeatable)
 //!   --exclude-tests           Leave lines inside `test` blocks out
 //!
@@ -135,7 +136,8 @@ fn printUsage() void {
         \\  --max-annotations=<n>     Cap for --format=github (default 10, 0 = all)
         \\
         \\By default only files under --project are reported (the Zig std library
-        \\and out-of-tree files are hidden). Pass --include=<substr> to override.
+        \\and out-of-tree files are hidden), except the dependencies Zig fetched
+        \\into its zig-pkg/. Pass --include=<substr> to override.
         \\
         \\Setup: none. `zig-cov test` runs your build.zig through a wrapper that
         \\instruments every test compile step reachable from your build steps.
@@ -159,7 +161,7 @@ const Opts = struct {
     color: bool = true,
     project: []const u8 = ".",
     /// Substrings; if any given, only files matching one are reported (replaces
-    /// the default "under the project directory" filter).
+    /// the default filter, see PathFilter).
     include: std.ArrayList([]const u8) = .empty,
     /// Substrings; files matching any are dropped (applied after include).
     exclude: std.ArrayList([]const u8) = .empty,
@@ -184,7 +186,8 @@ const Opts = struct {
 const PathFilter = struct {
     /// Absolute path of the project directory. When no `include` is given, only
     /// files under this prefix are kept (drops the Zig std library, global
-    /// cache, and other out-of-tree files). null = keep everything.
+    /// cache, and other out-of-tree files), apart from fetched dependencies.
+    /// null = keep everything.
     project_prefix: ?[]const u8,
     include: []const []const u8,
     exclude: []const []const u8,
@@ -212,7 +215,11 @@ const PathFilter = struct {
             const clean = std.fs.path.resolveAlloc(fba.allocator(), &.{path}) catch return false;
             if (!std.mem.startsWith(u8, clean, prefix)) return false;
             // Match a directory boundary so /a/proj does not match /a/project2.
-            return clean.len == prefix.len or clean[prefix.len] == '/';
+            if (clean.len == prefix.len) return true;
+            if (clean[prefix.len] != '/') return false;
+            // Zig fetches dependencies into zig-pkg/ beside the root build.zig.
+            // A directory of that name further down is the project's own.
+            return !std.mem.startsWith(u8, clean[prefix.len + 1 ..], "zig-pkg/");
         }
         return true;
     }
@@ -834,6 +841,26 @@ test "PathFilter default keeps only files under the project prefix" {
     try std.testing.expect(f.accept("/home/u/proj")); // the dir itself
     try std.testing.expect(!f.accept("/usr/lib/std/mem.zig")); // std lib dropped
     try std.testing.expect(!f.accept("/home/u/proj2/x.zig")); // sibling, not under prefix
+}
+
+test "PathFilter default drops fetched dependencies" {
+    const f = PathFilter{ .project_prefix = "/home/u/proj", .include = &.{}, .exclude = &.{} };
+    try std.testing.expect(!f.accept("/home/u/proj/zig-pkg/dep-1.0.0-abc/src/root.zig"));
+    try std.testing.expect(!f.accept("/home/u/proj/src/../zig-pkg/dep-1.0.0-abc/root.zig"));
+    // Only the directory Zig owns, at the project root.
+    try std.testing.expect(f.accept("/home/u/proj/src/zig-pkg/own.zig"));
+    try std.testing.expect(f.accept("/home/u/proj/zig-pkg-tools/a.zig"));
+    try std.testing.expect(f.accept("/home/u/proj/zig-pkg.zig"));
+    // A project that is itself a fetched package still reports its own files.
+    const inner = PathFilter{ .project_prefix = "/home/u/proj/zig-pkg/dep", .include = &.{}, .exclude = &.{} };
+    try std.testing.expect(inner.accept("/home/u/proj/zig-pkg/dep/src/root.zig"));
+}
+
+test "PathFilter include brings fetched dependencies back" {
+    const inc = [_][]const u8{"zig-pkg/"};
+    // generateReport drops the project prefix when --include is given.
+    const f = PathFilter{ .project_prefix = null, .include = &inc, .exclude = &.{} };
+    try std.testing.expect(f.accept("/home/u/proj/zig-pkg/dep-1.0.0-abc/src/root.zig"));
 }
 
 test "PathFilter default resolves .. before the prefix check" {

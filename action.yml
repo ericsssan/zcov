@@ -10,7 +10,7 @@ inputs:
     description: Fail the step if line coverage is below this percentage (0 to 100).
     default: ""
   include:
-    description: Only report files whose path contains one of these substrings, one per line. Replaces the default "inside the project directory" filter.
+    description: Only report files whose path contains one of these substrings, one per line. Replaces the default filter, which keeps files inside the project directory but not its zig-pkg/.
     default: ""
   exclude:
     description: Leave out files whose path contains one of these substrings, one per line.
