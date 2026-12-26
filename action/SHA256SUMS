@@ -1,8 +1,8 @@
-70286c73175e064d4064ff0901b0b53a98c2b8d21324c0c362d51a0e6b48fce0  zig-cov-aarch64-linux-zig-0.17.1.tar.gz
-8681bd6005da89a8cfa1fcdce787ad276c0b63aa89898463dd191cd3c70e7fc2  zig-cov-aarch64-linux-zig-0.18.0-dev.1708.tar.gz
-b7d19ac49d5d1c11d8ed6c6a0cd58eec3470109944c30a212fecf18b2c072da4  zig-cov-aarch64-macos-zig-0.17.1-untested.tar.gz
-7bc99919eb2967160889ec1cc249422da7daf271ddce47c383028f3e45830921  zig-cov-aarch64-macos-zig-0.18.0-dev.1708-untested.tar.gz
-3dcde1b27324d849e2f32432d1ddde40e350b1fa62b2b7084e056ae51cd3b8ce  zig-cov-x86_64-linux-zig-0.17.1.tar.gz
-3033fdd7f7c07d023be7eb681a06ba5d3226e7ec1dc294eac6d46eab811f2cbc  zig-cov-x86_64-linux-zig-0.18.0-dev.1708.tar.gz
-e4b223a9484da7a544d31d335071ab4f59704555ba576db8b63de757c69272d0  zig-cov-x86_64-macos-zig-0.17.1-untested.tar.gz
-9abc84cfa93c4211e62cc180352cd9d4dcb8f7e5708cc77119f2a524432462d5  zig-cov-x86_64-macos-zig-0.18.0-dev.1708-untested.tar.gz
+88d0bb975a011700542d2652f65c664c0fbfb5285e053e917d8cae30f9257c28  zig-cov-aarch64-linux-zig-0.17.1.tar.gz
+ef2eadb400e63b455da9c4121dbeec83d32ca8532878fc8e57d0bfb86d089312  zig-cov-aarch64-linux-zig-0.18.0-dev.1708.tar.gz
+c3ef6d1cbfe77e96377d9ae94a84fdcf5dd2a5c7d2731cd16a527bd15e960adc  zig-cov-aarch64-macos-zig-0.17.1-untested.tar.gz
+c627eb0f8e250431c2d9efc145a4b7dcd93c4e3162fa22ca6061aa8c1c484db1  zig-cov-aarch64-macos-zig-0.18.0-dev.1708-untested.tar.gz
+e3a165dd1722e274871c5e6bd5e30c4536a4ae723c3ac5cca566c8ff1adbab9c  zig-cov-x86_64-linux-zig-0.17.1.tar.gz
+144bd69da1583798782fc1ecf53eeed7e8c72465361c2f9802624e3dad7a6abb  zig-cov-x86_64-linux-zig-0.18.0-dev.1708.tar.gz
+e6c2fa21e1d0d0ac2500ffe67246386bfa0c61db3c0703cdae8364256dfd59a1  zig-cov-x86_64-macos-zig-0.17.1-untested.tar.gz
+c4a48f0562132248ac3a760d492c88c16621abee01c7dc8d18ca1807c0abe655  zig-cov-x86_64-macos-zig-0.18.0-dev.1708-untested.tar.gz

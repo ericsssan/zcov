@@ -602,8 +602,8 @@ jobs:
           fail-under: 80
 ```
 
-The v0.4.0 tag does not contain the action, so pin the full SHA of a commit on
-`main` that does.
+At the v0.4.1 tag the action still runs zig-cov v0.4.0, so pin the full SHA of
+a commit on `main` whose [`action/run.sh`](action/run.sh) names v0.4.1.
 
 Do not use it under `pull_request_target` with the pull request head checked
 out: the action builds and runs that code, which then has the base repository's
@@ -645,21 +645,17 @@ measured, zig-cov says a capture was lost, or the download
 does not match the checksum committed in
 [`action/SHA256SUMS`](action/SHA256SUMS). Tests built for a target other than
 the runner's are not measured: that fails the step if `fail-under` is set, and
-is a warning otherwise. This relies on zig-cov listing them. With the manual
-setup, the pinned release does not, and a later one cannot for a build.zig that
-calls `b.lazyImport` or a project directory it cannot write to.
+is a warning otherwise. This relies on zig-cov listing them, which with the
+manual setup it cannot do for a build.zig that calls `b.lazyImport` or a project
+directory it cannot write to.
 That is not every way coverage can go wrong: some lines that did not run can be
 reported as run, and some lost coverage is not detected (see
 [Lost coverage](#lost-coverage))
 ([#70](https://github.com/ericsssan/zcov/issues/70), and
 [Limitations](#limitations)).
 
-The pinned release, v0.4.0, counts fetched dependencies, so the action passes
+The pinned release, v0.4.1, counts fetched dependencies, so the action passes
 it an `--exclude` for `zig-pkg/` when `include` is empty.
-
-The pinned release, v0.4.0, still leaves out a stripped test binary, and a test
-whose run step calls `clearEnvironment()`, without saying so, and the step can
-pass. Detecting those needs a later release.
 
 The action downloads the zig-cov release named in
 [`action/run.sh`](action/run.sh) at the commit you pin; it does not build that
