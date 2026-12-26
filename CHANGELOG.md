@@ -14,6 +14,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- On Zig 0.17, the correction of function start lines reads only the rows a function has.
 - A test binary without debug info is reported instead of being left out silently.
 - A test binary that another command runs by path (`addFileArg(getEmittedBin())`) now runs and is measured under the wrapper.
 - A release test build such as `ReleaseSmall` keeps its debug info under the wrapper, unless the project sets `strip = true`.
