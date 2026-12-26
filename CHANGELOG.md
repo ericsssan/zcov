@@ -4,9 +4,19 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-26
+
+**Coverage percentages can differ from v0.4.0 on unchanged code, and `--fail-under` can change its result.** Three things move the figures:
+
+- Lines that the counters cannot settle are now left out, where they could be reported as run or missed before.
+- Lines that only an inlined call shows to have run are now counted as run.
+- Under the wrapper, test binaries that v0.4.0 missed are now measured: release builds such as `ReleaseSmall`, binaries used by run steps that call `clearEnvironment()`, and binaries another command runs by path. This can move the percentage either way.
+
+`--fail-under` also now fails when coverage was lost. Details are below.
+
 ### Added
 
-- A GitHub Action (`uses: ericsssan/zcov@<commit>`) that downloads the v0.4.0 release, checks it against committed checksums, runs `zig-cov test`, writes a job summary and annotates missed lines on pull requests. Tested on Linux; on macOS runners it uses the untested macOS archives. (Part of [#61](https://github.com/ericsssan/zcov/issues/61))
+- A GitHub Action (`uses: ericsssan/zcov@<commit>`) that downloads the v0.4.0 release, checks it against committed checksums, runs `zig-cov test`, writes a job summary and annotates missed lines on pull requests. Because it runs v0.4.0, the changes to the figures described here do not reach it yet. Tested on Linux; on macOS runners it uses the untested macOS archives. (Part of [#61](https://github.com/ericsssan/zcov/issues/61))
 
 ### Changed
 
@@ -95,5 +105,6 @@ All notable changes to this project are documented here. Versions follow [Semant
 - Linux path leak: relative DWARF directory entries were not resolved against `DW_AT_comp_dir`. ([#4](https://github.com/ericsssan/zcov/pull/4))
 - Temp-file names use an address-free seed (fallback when the monotonic clock fails). ([#22](https://github.com/ericsssan/zcov/pull/22))
 
+[0.4.1]: https://github.com/ericsssan/zcov/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ericsssan/zcov/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ericsssan/zcov/compare/v0.2.0...v0.3.0

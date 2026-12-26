@@ -46,6 +46,9 @@ jobs:
       - name: Check coverage formats on zig init
         run: sh scripts/test-zig-init.sh "$PWD/zig-out/bin/zig-cov"
 
+      - name: Check the GitHub Action's script
+        run: sh scripts/test-action.sh
+
       # 32-bit targets: full cross-build; the runtime tests run under QEMU below.
       - name: Cross-build (32-bit)
         run: |
