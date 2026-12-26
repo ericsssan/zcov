@@ -181,17 +181,26 @@ not through the wrapper, in these cases:
   wrapper in this case, and after the run configures the project a second time
   through it (`zig build --build-file .zig-cov-build-<random>.zig
   --list-steps`, which builds and runs nothing) to list the tests built for
-  another target. They are not listed when the wrapper cannot
-  be written, or on Zig 0.18 when `build.zig` calls `b.lazyImport`.
-- Your `build.zig` calls `b.lazyImport`. That call only compiles when your
-  `build.zig` is the build script `zig build` runs, so it cannot work under the
-  wrapper. Such a project needs the optional setup; without it, the run fails
+  another target, among what `test` runs and any step named in the arguments
+  after `--`. The listing fails when the wrapper cannot be written, when the
+  arguments after `--` name a build file (`--build-file`), or on Zig 0.18 when
+  `build.zig` calls `b.lazyImport`; the run then counts as
+  [not checked](#incomplete-runs). On 0.17 the listing works with
+  `b.lazyImport`.
+- Your `build.zig` calls `b.lazyImport` and does not contain that literal.
+  zig-cov does not use the wrapper for it, on either Zig version: on 0.18 the
+  call only compiles when your `build.zig` is the build script `zig build`
+  runs. Such a project needs the optional setup; without it, the run fails
   with `invalid option: "coverage"`, after a note saying why.
 - The project directory is not writable, or zig-cov cannot open it to clean
   up after a signal. zig-cov says so; this, too, works when the project has
   the optional setup.
 - Your `build.zig` is over 16 MiB, too large for zig-cov to check. zig-cov
   says so.
+
+In the last three cases nothing can list the tests built for another target,
+so the run counts as [not checked](#incomplete-runs) and does not meet a
+`--fail-under` above 0.
 
 Instrumented test binaries take turns. `zig-cov test` sets `ZIG_COV_LOCK`
 to a lock file, and each instrumented binary holds it from before `main`
@@ -340,7 +349,7 @@ that ran, then exits with `zig build test`'s exit code, so CI still goes red.
 | Code | Meaning |
 |------|---------|
 | `0` | Tests passed and coverage met `--fail-under` (if given) |
-| `1` | Line coverage is below `--fail-under`, or `--fail-under` was given and a capture was lost (any `--format`) |
+| `1` | Line coverage is below `--fail-under`, or `--fail-under` is above 0 and the run is not [known to be complete](#incomplete-runs) (any `--format`) |
 | `n` | `zig build test` failed and exited with code `n`; this is `zig build`'s own exit code, passed through unchanged (normally `1`) |
 | `128+n` | `zig build test` was killed by signal `n` |
 | `125` | zig-cov itself failed: bad arguments, I/O error, no coverage data, `zig build` stopped or ended in an unknown way, or an internal error |
@@ -351,28 +360,63 @@ the same as zig-cov's own codes. Read the log to tell them apart.
 
 A test failure takes precedence over `--fail-under`.
 
-### Lost coverage
+### Incomplete runs
 
-A threshold is not met by figures that leave out a test binary, so zig-cov
-warns, and fails `--fail-under`, when:
+zig-cov keeps a list of what a run is missing or could not check, and
+a `--fail-under` above 0 is met only when that list is empty, however high the
+figure (`completeness_unknown`, below, does not count).
+It warns about each entry:
 
-- a `.zcov` file cannot be read or resolved, including one whose test binary has
-  no debug info (`strip = true`, or with the optional setup also
-  `ReleaseSmall`);
-- under `zig-cov test`, a test process cannot write its `.zcov` (a full disk, a
-  file size limit): it leaves an empty `coverage-<pid>.lost` file in zig-cov's
-  directory instead;
-- a test process writes its `.zcov` into the project directory instead of
-  zig-cov's own, as happens with the optional setup when a run step calls
-  `clearEnvironment()`. Under the wrapper, zig-cov puts its variables back into
-  the environment of a run step that uses a test binary.
+| Kind in the status file | Class | What happened |
+|------|------|------|
+| `unreadable_capture` | lost | A `.zcov` file cannot be read or resolved, including one whose test binary has no debug info (`strip = true`, or with the optional setup also `ReleaseSmall`) |
+| `unwritten_capture` | lost | Under `zig-cov test`, a test process could not write its `.zcov` (a full disk, a file size limit); it leaves an empty `coverage-<pid>.lost` file instead |
+| `stray_capture` | lost | A test process wrote its `.zcov` into the project directory, as happens with the optional setup when a run step calls `clearEnvironment()`. Under the wrapper, zig-cov puts its variables back into the environment of a run step that uses a test binary |
+| `unreadable_line_table` | lost | A line table in a test binary cannot be read, so its lines are missing |
+| `foreign_target` | lost | A test is built for another target and was not measured. Under the wrapper this covers every test compile that any top-level step reaches, run or not; with the optional setup, those reached from `test` and from steps named after `--` |
+| `no_coverage` | lost | There is nothing to report |
+| `targets_unchecked` | unchecked | zig-cov could not look for tests built for another target: it ran `build.zig` directly and could not list them (see [Setup](#setup)) |
+| `strays_unchecked` | unchecked | The project directory cannot be listed |
+| `completeness_unknown` | unchecked | `report` cannot know that it was given every capture. This one does not fail `--fail-under` |
 
-This does not find everything. A single stripped module inside an otherwise
-debuggable test binary is left out without a warning, and so is a capture
-written to any other directory. A failed write goes unnoticed if not even the
-empty file can be created (no free inodes, say), or if the process does not have
-`ZIG_COV_DIR`, and `report` sees only the files you give it. Tests built for
-another target are listed but do not fail `--fail-under`.
+#### Status file
+
+`--status-file=<path>`, with any format, writes the list as JSON:
+
+```json
+{"version":1,"complete":false,"tests_exit_code":0,"gaps":[{"kind":"foreign_target","class":"lost","detail":"test (x86_64-windows-gnu)"}]}
+```
+
+`complete` is true only when `gaps` is empty and the tests exited 0.
+`tests_exit_code` is null for `report`. The path must not exist yet, so that an
+earlier run's file cannot pass for this one's. The file is written last, under
+another name and then renamed. zig-cov does not write it when it fails before
+`zig build` has run or while writing the report, so a caller must treat a
+missing file as a failed run. `version` changes if a field changes meaning; new
+kinds can appear without that.
+
+#### What is not detected
+
+A run can be missing code and still be called complete:
+
+- zig-cov does not track each test compile. One that never runs (its run step
+  is missing or skipped, or the build does not depend on it), one with the
+  optional setup that the setup does not instrument, or a test process killed
+  before it could write (a timeout the run does not report as a failure)
+  leaves no entry.
+- With the optional setup, a test for another target that the setup did
+  instrument is not listed, and nor is one in a step reached only by some other
+  route than `test` and the arguments after `--`.
+- A single stripped module inside an otherwise debuggable test binary is left
+  out without a warning.
+- A capture written to a directory other than zig-cov's or the project's is not
+  seen. A failed write goes unnoticed if not even the empty file can be created
+  (no free inodes, say), or if the process does not have `ZIG_COV_DIR`.
+- `report` sees only the files you give it.
+
+Some lines that did not run can also be reported as run
+([#70](https://github.com/ericsssan/zcov/issues/70), and
+[Limitations](#limitations)).
 
 ### Generate a report from existing .zcov files
 
@@ -380,6 +424,10 @@ another target are listed but do not fail `--fail-under`.
 zig-cov report coverage-1234.zcov
 zig-cov report --format=lcov *.zcov
 ```
+
+`report` says that it cannot tell whether these files are all of a run's
+coverage. `--fail-under` still judges them, and can pass on part of a run; use
+`zig-cov test` to gate a build.
 
 `report` does not detect captures from different builds. Given old and new
 `.zcov` files it merges them, and if a test binary was rebuilt at the same path
@@ -392,12 +440,13 @@ build.
 |------|---------|-------------|
 | `--format=summary\|lcov\|html\|html-pages\|json\|cobertura\|github` | `summary` | Output format |
 | `--output=<path>` | Varies by format | Output file (HTML defaults to `coverage.html`, others to stdout) or a new directory for `html-pages` (defaults to `coverage`) |
-| `--fail-under=<pct>` | `0` | Exit 1 if line coverage is below this percentage (every format) |
+| `--fail-under=<pct>` | `0` | Exit 1 if line coverage is below this percentage, or, above 0, if the run is [not known to be complete](#incomplete-runs) (every format) |
 | `--color=on\|off\|auto` | `auto` | Terminal colour in summary output |
 | `--project=<dir>` | `.` | Directory containing `build.zig` |
 | `--include=<substr>` | — | Only report files matching (repeatable; overrides the default filter below) |
 | `--exclude=<substr>` | — | Drop files matching (repeatable) |
 | `--exclude-tests` | off | Leave lines inside `test` blocks out (see below) |
+| `--status-file=<path>` | none | Write what the run is missing as JSON ([Status file](#status-file)) |
 | `--max-annotations=<n>` | `10` | Cap for `--format=github` (`0` = no cap) |
 
 By default only files under `--project` are reported — the Zig standard library
@@ -632,6 +681,10 @@ Outputs: `line-percent` (rounded down), `lines-hit`, `lines-found` and
 `report`, the report file's path. None is set if the tests did not all build and
 pass; the job summary then says the run was partial and gives no figures.
 
+`complete` is `false` when zig-cov does not know the run to be complete (see
+[Incomplete runs](#incomplete-runs)). It is set only when the pinned release
+writes a status file, which v0.4.1 does not, so for now it is empty.
+
 The job summary lists up to 100 files, those with the most missed lines first.
 GitHub shows at most 10 warning annotations per step, whatever
 `max-annotations` says. A file at the `output` path is deleted before the run;
@@ -650,14 +703,15 @@ is a warning otherwise. The step treats zig-cov saying that it could not check
 for them the same way. With the manual setup on Zig 0.18, that happens for a
 build.zig that calls `b.lazyImport`, so such a project cannot use `fail-under`;
 without it the step still reports a percentage, with a warning.
-When zig-cov runs `build.zig` directly, for example because it cannot write to
-the project directory, it may not check for tests built for another target, and
-the step does not always notice.
-That is not every way coverage can go wrong: some lines that did not run can be
-reported as run, and some lost coverage is not detected (see
-[Lost coverage](#lost-coverage))
-([#70](https://github.com/ericsssan/zcov/issues/70), and
-[Limitations](#limitations)).
+The pinned release, v0.4.1, has no status file, so the step relies on its
+messages, and v0.4.1 does not always say when it could not check: for example
+when it runs `build.zig` directly because it cannot write to the project
+directory. With a release that writes one, the step also requires the file
+after each run, and fails when it is missing or unreadable or lists lost
+coverage other than tests for another target, and, with `fail-under`, when the
+run is not complete.
+That is not every way coverage can go wrong (see
+[What is not detected](#what-is-not-detected)).
 
 The pinned release, v0.4.1, counts fetched dependencies, so the action passes
 it an `--exclude` for `zig-pkg/` when `include` is empty.
@@ -807,6 +861,7 @@ src/
 ├── main.zig                  CLI entry point
 ├── build_orchestrator.zig    Invokes zig build test with coverage flags
 ├── coverage.zig              Unified coverage data model
+├── gaps.zig                  What a run is missing, and the status file
 ├── cfg/
 │   ├── binary.zig            Finds each function's machine code (ELF + Mach-O)
 │   ├── aarch64.zig           AArch64 branch decoder

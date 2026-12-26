@@ -10,7 +10,8 @@
 //!                             Output format (default: summary)
 //!   --output=<path>           Output file path (default: stdout for summary,
 //!                             coverage.html for html, coverage/ for html-pages)
-//!   --fail-under=<pct>        Exit 1 if line coverage is below this %
+//!   --fail-under=<pct>        Exit 1 if line coverage is below this %, or,
+//!                             above 0, if the run is not known to be complete
 //!                             (every format)
 //!   --color=on|off|auto       Terminal color (default: auto)
 //!   --project=<dir>           Project directory containing build.zig
@@ -20,10 +21,13 @@
 //!                             directory, but not in its zig-pkg/)
 //!   --exclude=<substr>        Drop files matching (repeatable)
 //!   --exclude-tests           Leave lines inside `test` blocks out
+//!   --status-file=<path>      Write whether the run was complete, and what it
+//!                             is missing, as JSON (a path that does not exist)
 //!
 //! Exit codes (see the README):
 //!   0      success
-//!   1      line coverage below --fail-under, or coverage was lost
+//!   1      line coverage below --fail-under, or --fail-under above 0 on a run
+//!          not known to be complete
 //!   n      `zig build test` failed with exit code n (passed through)
 //!   128+n  `zig build test` was killed by signal n
 //!   125    zig-cov itself failed: bad arguments, I/O or internal error
@@ -42,6 +46,7 @@ const cobertura_report = @import("report/cobertura.zig");
 const github_report = @import("report/github.zig");
 const orchestrator = @import("build_orchestrator.zig");
 const test_blocks = @import("test_blocks.zig");
+const gaps = @import("gaps.zig");
 /// Line coverage fell short of --fail-under.
 pub const exit_below_threshold: u8 = 1;
 /// zig-cov's own failure (bad arguments, I/O, internal error). 125 because a
@@ -126,13 +131,18 @@ fn printUsage() void {
         \\  --output=<path>           Output file (html defaults to coverage.html;
         \\                            html-pages needs a new directory, default coverage;
         \\                            others go to stdout unless set)
-        \\  --fail-under=<pct>        Exit 1 if line coverage below threshold
+        \\  --fail-under=<pct>        Exit 1 if line coverage is below this %, or,
+        \\                            above 0, if the run is not known to be complete
+        \\                            (not counting that `report` cannot know it
+        \\                            was given every capture)
         \\  --color=on|off|auto       Terminal color (default: auto)
         \\  --project=<dir>           Project directory (default: .)
         \\  --include=<substr>        Only report files matching (repeatable;
         \\                            overrides the default project-dir filter)
         \\  --exclude=<substr>        Drop files matching (repeatable)
         \\  --exclude-tests           Leave lines inside `test` blocks out
+        \\  --status-file=<path>      Write what the run is missing as JSON
+        \\                            (the path must not exist yet)
         \\  --max-annotations=<n>     Cap for --format=github (default 10, 0 = all)
         \\
         \\By default only files under --project are reported (the Zig std library
@@ -167,6 +177,8 @@ const Opts = struct {
     exclude: std.ArrayList([]const u8) = .empty,
     /// Leave lines inside `test` blocks out of the report.
     exclude_tests: bool = false,
+    /// Where to write what the run is missing.
+    status_file: ?[]const u8 = null,
     /// Cap on annotations emitted by --format=github (0 = unlimited).
     max_annotations: usize = 10,
     /// Arguments before `--` that are not zig-cov options, and all after it.
@@ -282,6 +294,8 @@ fn parseOpts(gpa: std.mem.Allocator, raw_args: []const []const u8) !Opts {
             try opts.exclude.append(gpa, arg["--exclude=".len..]);
         } else if (std.mem.eql(u8, arg, "--exclude-tests")) {
             opts.exclude_tests = true;
+        } else if (std.mem.startsWith(u8, arg, "--status-file=")) {
+            opts.status_file = arg["--status-file=".len..];
         } else if (std.mem.startsWith(u8, arg, "--max-annotations=")) {
             const val = arg["--max-annotations=".len..];
             opts.max_annotations = std.fmt.parseInt(usize, val, 10) catch {
@@ -309,8 +323,14 @@ fn cmdTest(
 ) !void {
     var opts = try parseOpts(gpa, raw_args);
     defer opts.deinit(gpa);
+    try requireNewStatusFile(io, &opts);
 
     std.debug.print("zig-cov: running tests with coverage...\n", .{});
+
+    var missing: gaps.List = .init(gpa);
+    defer missing.deinit();
+    // What `zig build test` ended with, once it has run.
+    var tests_exit_code: ?u8 = null;
 
     // Scoped so the temp dir is removed before exiting: std.process.exit does
     // not run defers.
@@ -321,6 +341,7 @@ fn cmdTest(
             .allocator = gpa,
             .io = io,
             .parent_environ = parent_environ,
+            .gaps = &missing,
         }) catch |e| switch (e) {
             // The orchestrator has said what went wrong (no build.zig, an
             // unreadable project directory).
@@ -329,10 +350,15 @@ fn cmdTest(
         };
         defer run_result.deinit();
         const test_code = run_result.test_exit_code;
+        tests_exit_code = test_code;
 
         if (run_result.zcov_files.len == 0) {
             // With nothing to report, what was lost has been said already.
-            if (run_result.lost_captures != 0) break :code if (test_code != 0) test_code else exit_error;
+            const lost_captures = for (missing.items.items) |gap| {
+                if (gap.kind == .unwritten_capture or gap.kind == .stray_capture) break true;
+            } else false;
+            try missing.add(.no_coverage, "no test process left coverage data", .{});
+            if (lost_captures) break :code if (test_code != 0) test_code else exit_error;
             if (test_code != 0) {
                 std.debug.print("zig-cov: zig build test failed (exit code {d}) and left no coverage data\n", .{test_code});
                 break :code test_code;
@@ -348,7 +374,7 @@ fn cmdTest(
 
         // Report first, then pass a test failure on: the coverage of the tests
         // that did run is still worth having, and CI must still go red.
-        const outcome = try generateReport(gpa, io, run_result.zcov_files, run_result.lost_captures, &opts);
+        const outcome = try generateReport(gpa, io, run_result.zcov_files, &missing, &opts);
         if (test_code != 0) {
             std.debug.print(
                 "zig-cov: tests failed (zig build test exit code {d}); the report covers the tests that ran\n",
@@ -358,7 +384,56 @@ fn cmdTest(
         }
         break :code outcome.exitCode();
     };
+    // Only after zig-cov reached a verdict: with no `zig build` to judge, there
+    // is no file, which a caller must not read as complete.
+    if (tests_exit_code) |code| try writeStatusFile(io, &opts, &missing, code);
     if (exit_code != 0) std.process.exit(exit_code);
+}
+
+/// A status file left by an earlier run must not pass for this one's, and
+/// whatever else is at the path is not zig-cov's to replace.
+fn requireNewStatusFile(io: std.Io, opts: *const Opts) !void {
+    const path = opts.status_file orelse return;
+    // Found out now rather than after the tests have run.
+    if (path.len == 0) {
+        std.debug.print("zig-cov: --status-file needs a path\n", .{});
+        std.process.exit(exit_error);
+    }
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const is_dir = if (std.Io.Dir.cwd().statFile(io, parent, .{})) |stat| stat.kind == .directory else |_| false;
+    if (!is_dir) {
+        std.debug.print("zig-cov: --status-file: {s} is not a directory\n", .{parent});
+        std.process.exit(exit_error);
+    }
+    _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |e| switch (e) {
+        error.FileNotFound => return,
+        else => return e,
+    };
+    std.debug.print("zig-cov: --status-file: {s} already exists; give each run a new path\n", .{path});
+    std.process.exit(exit_error);
+}
+
+/// Write the status file, the last thing a run does, under another name first
+/// so that a reader sees all of it or none.
+fn writeStatusFile(io: std.Io, opts: *const Opts, missing: *const gaps.List, tests_exit_code: ?u8) !void {
+    const path = opts.status_file orelse return;
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    const hex = std.fmt.bytesToHex(raw, .lower);
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.{s}.tmp", .{ path, &hex });
+
+    const cwd = std.Io.Dir.cwd();
+    errdefer cwd.deleteFile(io, tmp) catch {};
+    {
+        var file = try cwd.createFile(io, tmp, .{ .exclusive = true });
+        defer file.close(io);
+        var buf: [4096]u8 = undefined;
+        var fw = file.writer(io, &buf);
+        try gaps.writeStatus(&fw.interface, missing, tests_exit_code);
+        try fw.interface.flush();
+    }
+    try cwd.rename(tmp, cwd, path, io);
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +455,13 @@ fn cmdReport(gpa: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !
         std.debug.print("zig-cov: report: no .zcov files specified\n", .{});
         std.process.exit(exit_error);
     }
-    const code = (try generateReport(gpa, io, zcov_files, 0, &opts)).exitCode();
+    try requireNewStatusFile(io, &opts);
+    var missing: gaps.List = .init(gpa);
+    defer missing.deinit();
+    std.debug.print("zig-cov: note: report cannot tell whether these files are all of a run's coverage\n", .{});
+    try missing.add(.completeness_unknown, "report sees only the .zcov files it is given", .{});
+    const code = (try generateReport(gpa, io, zcov_files, &missing, &opts)).exitCode();
+    try writeStatusFile(io, &opts, &missing, null);
     if (code != 0) std.process.exit(code);
 }
 
@@ -408,8 +489,8 @@ fn generateReport(
     gpa: std.mem.Allocator,
     io: std.Io,
     zcov_files: []const []const u8,
-    /// Captures already known to be lost.
-    lost_before: usize,
+    /// What is already known to be missing; resolving adds to it.
+    missing: *gaps.List,
     opts: *const Opts,
 ) !Outcome {
     var builder = coverage.Builder.init(gpa);
@@ -435,10 +516,8 @@ fn generateReport(
     defer test_lines.deinit();
     const tests: ?*test_blocks.Lines = if (opts.exclude_tests) &test_lines else null;
 
-    // Code that ran, or should have, and is missing from the figures.
-    var lost = lost_before;
     for (zcov_files) |zcov_path| {
-        processZcovFile(gpa, io, zcov_path, &builder, filter, tests) catch |err| {
+        processZcovFile(gpa, io, zcov_path, &builder, filter, tests, missing) catch |err| {
             // A partly filtered report would be wrong, not just incomplete.
             if (err == error.TestSourceUnreadable) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
@@ -446,7 +525,7 @@ fn generateReport(
                 "         its test binary has no debug info (built with strip, or ReleaseSmall?)\n",
                 .{},
             );
-            lost += 1;
+            try missing.add(.unreadable_capture, "{s}: {t}", .{ zcov_path, err });
         };
     }
 
@@ -460,6 +539,7 @@ fn generateReport(
         } else {
             std.debug.print("zig-cov: no coverage data could be resolved\n", .{});
         }
+        try missing.add(.no_coverage, "nothing to report", .{});
         return .no_data;
     }
 
@@ -468,23 +548,24 @@ fn generateReport(
     var stdout_fw = stdoutWriter(std.Io.File.stdout(), io, &stdout_buf);
     const stdout = &stdout_fw.interface;
     const outcome = try writeReport(gpa, io, stdout, &cov_data, opts, project_abs);
-    return withLost(outcome, lost, opts.fail_under);
+    return withGaps(outcome, missing.failing(), opts.fail_under);
 }
 
-/// A threshold is not met by figures that leave code out, however high.
-fn withLost(outcome: Outcome, lost: usize, fail_under: f64) Outcome {
-    if (lost == 0 or fail_under == 0) return outcome;
+/// A threshold is met only by a run not missing anything zig-cov knows to look
+/// for, however high the figure.
+fn withGaps(outcome: Outcome, count: usize, fail_under: f64) Outcome {
+    if (count == 0 or fail_under == 0) return outcome;
     std.debug.print(
-        "zig-cov: --fail-under={d:.1}% not met: {d} coverage capture(s) were lost (see above)\n",
-        .{ fail_under, lost },
+        "zig-cov: --fail-under={d:.1}% not met: the run is not known to be complete ({d} gap(s), see above)\n",
+        .{ fail_under, count },
     );
     return .below_threshold;
 }
 
-test withLost {
-    try std.testing.expectEqual(Outcome.pass, withLost(.pass, 0, 80));
-    try std.testing.expectEqual(Outcome.pass, withLost(.pass, 1, 0));
-    try std.testing.expectEqual(Outcome.below_threshold, withLost(.pass, 1, 80));
+test withGaps {
+    try std.testing.expectEqual(Outcome.pass, withGaps(.pass, 0, 80));
+    try std.testing.expectEqual(Outcome.pass, withGaps(.pass, 1, 0));
+    try std.testing.expectEqual(Outcome.below_threshold, withGaps(.pass, 1, 80));
 }
 
 /// Streaming, not positional: a positional writer starts at offset 0 and
@@ -615,6 +696,7 @@ fn processZcovFile(
     builder: *coverage.Builder,
     filter: PathFilter,
     tests: ?*test_blocks.Lines,
+    missing: *gaps.List,
 ) !void {
     var data = try zcov_format.read(gpa, io, zcov_path);
     defer data.deinit();
@@ -632,6 +714,14 @@ fn processZcovFile(
         data.counts,
     );
     defer analysis.deinit();
+
+    if (analysis.unreadable_line_tables != 0) {
+        std.debug.print(
+            "zig-cov: warning: could not read {d} line table(s) of '{s}'; their lines are not in the report\n",
+            .{ analysis.unreadable_line_tables, data.bin_path },
+        );
+        try missing.add(.unreadable_line_table, "{s}: {d} line table(s)", .{ data.bin_path, analysis.unreadable_line_tables });
+    }
 
     // Not one instrumented block has a source line: the binary has no debug
     // info, and nothing it ran can be reported. Some blocks without one are
@@ -1005,4 +1095,5 @@ test "zig-cov's own failure code is distinct from the pass-through codes" {
 test {
     _ = orchestrator;
     _ = test_blocks;
+    _ = gaps;
 }

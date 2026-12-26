@@ -146,6 +146,10 @@ pub fn build(b: *std.Build) void {
     itest_options.addOptionPathUntracked("accuracy_dir", b.path("test/accuracy"));
     itest_options.addOptionPathUntracked("function_coverage_dir", b.path("test/function-coverage"));
     itest_options.addOptionPathUntracked("exclude_tests_dir", b.path("test/exclude-tests"));
+    // Runs that cannot know, or must find, that another target went unmeasured.
+    itest_options.addOptionPathUntracked("manual_foreign_dir", b.path("test/manual-foreign"));
+    itest_options.addOptionPathUntracked("lazy_options_dir", b.path("test/lazy-options"));
+    itest_options.addOptionPathUntracked("named_step_dir", b.path("test/named-step"));
     itest_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
 
     const itest_exe = b.addExecutable(.{

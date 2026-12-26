@@ -15,9 +15,15 @@ mkdir "$tmp/$name"
 cat >"$tmp/$name/zig-cov" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$@" >"$RUNNER_TEMP/args"
+said=$STUB_STATUS
 for a; do
-    case $a in --output=*) out=${a#--output=} ;; esac
+    case $a in
+    --output=*) out=${a#--output=} ;;
+    --status-file=*) status_file=${a#--status-file=} ;;
+    --format=lcov) said=$STUB_STATUS_SECOND ;;
+    esac
 done
+[ -z "$said" ] || printf '%s\n' "$said" >"$status_file"
 echo '{"summary":{"lines_hit":1,"lines_found":2,"lines_unsettled":0},"files":[]}' >"$out"
 [ -z "$STUB_MESSAGE" ] || printf '%s\n' "$STUB_MESSAGE" >&2
 EOF
@@ -45,14 +51,19 @@ done
 EOF
 chmod +x "$tmp/bin/zig" "$tmp/bin/curl"
 
-# run_action <message zig-cov prints> [include] [fail-under]: sets `status`.
+# run_action <message zig-cov prints> [include] [fail-under] [format]: sets
+# `status`. STUB_STATUS and STUB_STATUS_SECOND are the status files the stub
+# writes, on the first run and the second; empty writes none.
+STUB_STATUS=
+STUB_STATUS_SECOND=
 run_action() {
     : >"$tmp/outputs"
     : >"$tmp/summary"
     status=0
-    env PATH="$tmp/bin:$PATH" STUB_MESSAGE="$1" RUNNER_OS=Linux RUNNER_ARCH=X64 \
+    env PATH="$tmp/bin:$PATH" STUB_MESSAGE="$1" STUB_STATUS="$STUB_STATUS" \
+        STUB_STATUS_SECOND="$STUB_STATUS_SECOND" RUNNER_OS=Linux RUNNER_ARCH=X64 \
         RUNNER_TEMP="$tmp" GITHUB_OUTPUT="$tmp/outputs" GITHUB_STEP_SUMMARY="$tmp/summary" \
-        INPUT_WORKING_DIRECTORY="$tmp/project" INPUT_FORMAT= INPUT_OUTPUT= \
+        INPUT_WORKING_DIRECTORY="$tmp/project" INPUT_FORMAT="${4-}" INPUT_OUTPUT= \
         INPUT_EXCLUDE_TESTS=false INPUT_INCLUDE="${2-}" INPUT_EXCLUDE= INPUT_BUILD_ARGS= \
         INPUT_FAIL_UNDER="${3-}" INPUT_ANNOTATE=false INPUT_MAX_ANNOTATIONS=10 \
         bash "$tmp/action/run.sh" >"$tmp/log" 2>&1 || status=$?
@@ -112,4 +123,67 @@ for message in 'could not check build.zig for tests built for another target' \
     [ "$status" -eq 0 ] && grep -q '^line-percent=50.0$' "$tmp/outputs" ||
         fail "exit $status, but a figure is due after: '$message'"
 done
+# The pinned release has no --status-file, so it must not be passed one. A newer
+# pin has to require the file instead of matching messages (see run.sh).
+run_action ''
+! grep -q -- --status-file "$tmp/args" || fail "--status-file passed to the pinned release"
+grep -q '^version=v0\.4\.1$' "$repo/action/run.sh" || grep -q '^writes_status=true$' "$repo/action/run.sh" ||
+    fail "run.sh pins a new release: set writes_status=true and remove the message matching"
+
+# The same script with a release that writes the status file.
+sed 's/^writes_status=false$/writes_status=true/' "$repo/action/run.sh" >"$tmp/action/run.sh"
+grep -q '^writes_status=true$' "$tmp/action/run.sh" || fail "cannot turn writes_status on"
+
+# status_of <complete> <tests exit code> [<gap kind> <gap class>]
+status_of() {
+    gaps=
+    [ $# -lt 4 ] || gaps="{\"kind\":\"$3\",\"class\":\"$4\",\"detail\":\"d\"}"
+    printf '{"version":1,"complete":%s,"tests_exit_code":%s,"gaps":[%s]}' "$1" "$2" "$gaps"
+}
+complete=$(status_of true 0)
+
+STUB_STATUS=$complete
+run_action '' '' 10
+[ "$status" -eq 0 ] && grep -q '^line-percent=50.0$' "$tmp/outputs" && grep -q '^complete=true$' "$tmp/outputs" ||
+    fail "exit $status, but a figure and complete=true are due for a complete run"
+grep -q -- --status-file= "$tmp/args" || fail "no --status-file among the arguments"
+
+# No file, an empty one, one that cannot be read, a version this does not know,
+# and lost coverage: no figure, with or without fail-under.
+for said in '' ' ' 'not json' '{}' '{"version":2,"complete":true,"tests_exit_code":0,"gaps":[]}' \
+    "$(status_of false 0 unreadable_line_table lost)"; do
+    STUB_STATUS=$said
+    run_action ''
+    [ "$status" -ne 0 ] && [ ! -s "$tmp/outputs" ] ||
+        fail "exit $status and outputs '$(cat "$tmp/outputs")' with status file: '$said'"
+done
+
+# Another target unmeasured or unchecked: complete=false, or a failure with
+# fail-under, whether or not any message says so.
+for gap in 'foreign_target lost' 'targets_unchecked unchecked'; do
+    # shellcheck disable=SC2086
+    STUB_STATUS=$(status_of false 0 $gap)
+    run_action ''
+    [ "$status" -eq 0 ] && grep -q '^complete=false$' "$tmp/outputs" ||
+        fail "exit $status, but complete=false is due for: $gap"
+    run_action '' '' 10
+    [ "$status" -ne 0 ] && [ ! -s "$tmp/outputs" ] ||
+        fail "exit $status and outputs '$(cat "$tmp/outputs")' with fail-under for: $gap"
+done
+
+# Failed tests by the status file alone give no figure.
+STUB_STATUS=$(status_of false 1)
+run_action '' '' 10
+! grep -q '^line-percent=' "$tmp/outputs" && grep -q '^complete=false$' "$tmp/outputs" ||
+    fail "a figure despite failed tests in the status file"
+
+# The second run is checked too.
+STUB_STATUS=$complete
+STUB_STATUS_SECOND=$complete
+run_action '' '' 10 lcov
+[ "$status" -eq 0 ] && grep -q '^report=' "$tmp/outputs" || fail "exit $status, but a report is due"
+STUB_STATUS_SECOND=
+run_action '' '' 10 lcov
+[ "$status" -ne 0 ] && ! grep -q '^report=' "$tmp/outputs" ||
+    fail "a report although the second run wrote no status file"
 echo "action/run.sh: ok"

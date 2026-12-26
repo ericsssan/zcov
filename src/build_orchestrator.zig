@@ -17,6 +17,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zcov_format = @import("runtime/zcov_format.zig");
+const gaps = @import("gaps.zig");
+
+/// The file the wrapper records its look at the test targets in.
+const walk_file = "targets.walk";
 
 pub const OrchestratorError = error{
     ZigNotFound,
@@ -37,9 +41,6 @@ pub const RunResult = struct {
     test_exit_code: u8,
     /// Paths to all .zcov files collected (may be empty if no tests ran).
     zcov_files: [][]u8,
-    /// Captures missing from zcov_dir: written into the project directory, or
-    /// not written at all.
-    lost_captures: usize,
     allocator: std.mem.Allocator,
     io: std.Io,
 
@@ -65,6 +66,8 @@ pub const Options = struct {
     io: std.Io,
     /// Parent process environment (to inherit + add ZIG_COV_DIR).
     parent_environ: *const std.process.Environ.Map,
+    /// Takes what the run is missing or could not check.
+    gaps: *gaps.List,
 };
 
 /// Run `zig build test` with coverage instrumentation.
@@ -124,7 +127,11 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     if (wrapper_name) |name| if (!manual_setup) try argv.appendSlice(allocator, &.{ "--build-file", name });
     try argv.appendSlice(allocator, &.{ "test", "-Dcoverage=true", cov_rt_arg });
 
-    for (opts.extra_args) |arg| try argv.append(allocator, arg);
+    // A --cache-dir of the user's would replace the run's own cache (below), and
+    // a test run cached there is skipped, leaving no coverage.
+    const proj_cache = try std.fs.path.join(allocator, &.{ zcov_dir, "cache" });
+    defer allocator.free(proj_cache);
+    try appendWithCacheDir(allocator, &argv, opts.extra_args, proj_cache);
 
     // Build child environment: copy parent + add ZIG_COV_DIR.
     var child_env = try buildChildEnv(allocator, opts.parent_environ, zcov_dir);
@@ -137,8 +144,6 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     // `zig-cov test` would otherwise report "no .zcov files found". Fresh per
     // invocation under our temp dir. ZIG_GLOBAL_CACHE_DIR is left inherited so
     // the std library and dependencies stay cached.
-    const proj_cache = try std.fs.path.join(allocator, &.{ zcov_dir, "cache" });
-    defer allocator.free(proj_cache);
     try child_env.put("ZIG_LOCAL_CACHE_DIR", proj_cache);
 
     // Instrumented test processes take turns on this lock (see `serialize` in
@@ -149,10 +154,15 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     defer allocator.free(lock_path);
     try child_env.put("ZIG_COV_LOCK", lock_path);
 
+    // Steps the user names besides `test`, for the wrapper to look at with it.
+    const named_steps = try namedSteps(allocator, opts.extra_args);
+    defer allocator.free(named_steps);
+    try child_env.put("ZIG_COV_STEPS", named_steps);
+
     // A test process without ZIG_COV_DIR (a run step that clears the
     // environment) writes its .zcov into its working directory.
     var captures_before = try projectCaptures(allocator, io, opts.project_dir);
-    defer freeNames(allocator, &captures_before);
+    defer if (captures_before) |*names| freeNames(allocator, names);
 
     // Run the build.
     // Print the command as text. ({any} on [][]const u8 renders each argument as
@@ -181,29 +191,40 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     // the caller report first and pass the failure on afterwards.
     const test_exit_code = exitCodeOf(result.term);
 
+    var listed = true;
     if (manual_setup) if (wrapper_name) |name| {
         // A cache of its own: in the run's, 0.17 reuses the configuration of
         // the direct build and never runs the wrapper.
         const list_cache = try std.fs.path.join(allocator, &.{ zcov_dir, "list-cache" });
         defer allocator.free(list_cache);
-        try listForeignTests(allocator, io, opts, &child_env, zig_path, name, cov_rt_arg, list_cache);
+        listed = try listForeignTests(allocator, io, opts, &child_env, zig_path, name, cov_rt_arg, list_cache);
     };
+    try recordTargets(allocator, io, zcov_dir, listed, opts.gaps);
 
     var captures_after = try projectCaptures(allocator, io, opts.project_dir);
-    defer freeNames(allocator, &captures_after);
-    var lost_captures: usize = try countUnwritten(io, zcov_dir);
-    if (lost_captures != 0) std.debug.print(
+    defer if (captures_after) |*names| freeNames(allocator, names);
+    const unwritten = try countUnwritten(io, zcov_dir);
+    if (unwritten != 0) std.debug.print(
         "zig-cov: warning: {d} test process(es) could not write their coverage; it is not in the report\n",
-        .{lost_captures},
+        .{unwritten},
     );
-    for (captures_after.keys()) |name| {
-        if (captures_before.contains(name)) continue;
-        lost_captures += 1;
+    for (0..unwritten) |_| try opts.gaps.add(.unwritten_capture, "a test process could not write its coverage", .{});
+    if (captures_before != null and captures_after != null) {
+        for (captures_after.?.keys()) |name| {
+            if (captures_before.?.contains(name)) continue;
+            try opts.gaps.add(.stray_capture, "{s}", .{name});
+            std.debug.print(
+                "zig-cov: warning: a test process wrote coverage outside zig-cov's directory, to {s} in the\n" ++
+                    "         project; it is not in the report (does a run step clear the environment?)\n",
+                .{name},
+            );
+        }
+    } else {
         std.debug.print(
-            "zig-cov: warning: a test process wrote coverage outside zig-cov's directory, to {s} in the\n" ++
-                "         project; it is not in the report (does a run step clear the environment?)\n",
-            .{name},
+            "zig-cov: warning: cannot list {s}, so coverage written there would go unnoticed\n",
+            .{opts.project_dir},
         );
+        try opts.gaps.add(.strays_unchecked, "cannot list {s}", .{opts.project_dir});
     }
 
     // Collect .zcov files.
@@ -218,7 +239,6 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
         .zcov_dir = zcov_dir_owned,
         .test_exit_code = test_exit_code,
         .zcov_files = zcov_files,
-        .lost_captures = lost_captures,
         .allocator = allocator,
         .io = io,
     };
@@ -239,15 +259,107 @@ fn countUnwritten(io: std.Io, zcov_dir: []const u8) OrchestratorError!usize {
 
 const Names = std.array_hash_map.String(void);
 
-/// The names of the .zcov files in the project directory.
-fn projectCaptures(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8) OrchestratorError!Names {
+/// Append the user's arguments for `zig build`, with `--cache-dir` after them so
+/// that it wins over one of theirs, and before any "--", past which `zig build`
+/// does not read.
+fn appendWithCacheDir(
+    allocator: std.mem.Allocator,
+    argv: *std.ArrayList([]const u8),
+    args: []const []const u8,
+    cache_dir: []const u8,
+) error{OutOfMemory}!void {
+    const end = for (args, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--")) break i;
+    } else args.len;
+    try argv.appendSlice(allocator, args[0..end]);
+    try argv.appendSlice(allocator, &.{ "--cache-dir", cache_dir });
+    try argv.appendSlice(allocator, args[end..]);
+}
+
+test appendWithCacheDir {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(std.testing.allocator);
+    try appendWithCacheDir(std.testing.allocator, &argv, &.{ "--cache-dir", "theirs", "--", "-v" }, "ours");
+    const expected = [_][]const u8{ "--cache-dir", "theirs", "--cache-dir", "ours", "--", "-v" };
+    try std.testing.expectEqual(expected.len, argv.items.len);
+    for (expected, argv.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+/// The options of `zig build` (0.17.1 and 0.18) that take the next argument as
+/// their value.
+const options_with_value = std.StaticStringMap(void).initComptime(.{
+    .{"-p"},               .{"--prefix"},             .{"--prefix-lib-dir"},
+    .{"--prefix-exe-dir"}, .{"--prefix-include-dir"}, .{"--build-file"},
+    .{"--cache-dir"},      .{"--pkg-dir"},            .{"--system"},
+    .{"--fork"},           .{"--search-prefix"},      .{"--sysroot"},
+    .{"--libc"},           .{"--libc-runtimes"},      .{"--glibc-runtimes"},
+    .{"--color"},          .{"--error-style"},        .{"--multiline-errors"},
+    .{"--summary"},        .{"--maxrss"},             .{"--test-timeout"},
+    .{"--debounce"},       .{"--error-limit"},        .{"--debug-log"},
+    .{"--debug-target"},
+});
+
+/// The arguments for `zig build` that name a step, one per line: those before
+/// any "--" that are neither options nor the value of one.
+fn namedSteps(allocator: std.mem.Allocator, args: []const []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var value = false;
+    for (args) |arg| {
+        if (value) {
+            value = false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (arg.len == 0) continue;
+        if (arg[0] == '-') {
+            value = options_with_value.has(arg);
+            continue;
+        }
+        try out.print(allocator, "{s}\n", .{arg});
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test namedSteps {
+    const got = try namedSteps(std.testing.allocator, &.{ "-j4", "matrix", "--summary", "all", "--prefix=out", "-p", "dir", "check", "--", "after" });
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("matrix\ncheck\n", got);
+}
+
+/// Add the tests built for another target to `list`, or that they were not
+/// looked for: the wrapper did not run, or the listing through it failed.
+fn recordTargets(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    zcov_dir: []const u8,
+    listed: bool,
+    list: *gaps.List,
+) OrchestratorError!void {
+    const path = try std.fs.path.join(allocator, &.{ zcov_dir, walk_file });
+    defer allocator.free(path);
+    const found: ?[]u8 = if (listed) std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20)) catch null else null;
+    const data = found orelse {
+        std.debug.print("zig-cov: could not check build.zig for tests built for another target\n", .{});
+        return list.add(.targets_unchecked, "tests built for another target were not looked for", .{});
+    };
+    defer allocator.free(data);
+    var lines = std.mem.tokenizeScalar(u8, data, '\n');
+    while (lines.next()) |line| try list.add(.foreign_target, "{s}", .{line});
+}
+
+/// The names of the .zcov files in the project directory, or null if it cannot
+/// be listed.
+fn projectCaptures(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8) OrchestratorError!?Names {
     var names: Names = .empty;
     errdefer freeNames(allocator, &names);
-    // Only to warn about: an unlistable directory is not an error.
-    var dir = std.Io.Dir.cwd().openDir(io, project_dir, .{ .iterate = true }) catch return names;
+    var dir = std.Io.Dir.cwd().openDir(io, project_dir, .{ .iterate = true }) catch return null;
     defer dir.close(io);
     var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
+    while (it.next(io) catch {
+        freeNames(allocator, &names);
+        return null;
+    }) |entry| {
         if (!std.mem.startsWith(u8, entry.name, "coverage-") or !std.mem.endsWith(u8, entry.name, ".zcov")) continue;
         const name = try allocator.dupe(u8, entry.name);
         errdefer allocator.free(name);
@@ -273,18 +385,11 @@ fn listForeignTests(
     wrapper_name: []const u8,
     cov_rt_arg: []const u8,
     cache_dir: []const u8,
-) OrchestratorError!void {
+) OrchestratorError!bool {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{ zig_path, "build", "--build-file", wrapper_name, "--list-steps", "-Dcoverage=true", cov_rt_arg });
-    // After the user's arguments, so that this --cache-dir wins over one of
-    // theirs, and before any "--", past which `zig build` does not read.
-    const end = for (opts.extra_args, 0..) |arg, i| {
-        if (std.mem.eql(u8, arg, "--")) break i;
-    } else opts.extra_args.len;
-    try argv.appendSlice(allocator, opts.extra_args[0..end]);
-    try argv.appendSlice(allocator, &.{ "--cache-dir", cache_dir });
-    try argv.appendSlice(allocator, opts.extra_args[end..]);
+    try appendWithCacheDir(allocator, &argv, opts.extra_args, cache_dir);
     const result = try std.process.run(allocator, io, .{
         .argv = argv.items,
         .cwd = .{ .path = opts.project_dir },
@@ -292,11 +397,9 @@ fn listForeignTests(
     });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
-    if (exitCodeOf(result.term) != 0) {
-        std.debug.print("zig-cov: could not check build.zig for tests built for another target\n", .{});
-        return;
-    }
+    if (exitCodeOf(result.term) != 0) return false;
     std.debug.print("{s}{s}", .{ foreignList(result.stderr), optimisedNote(result.stderr) });
+    return true;
 }
 
 /// The wrapper's line about optimised builds within `output`, or empty.
@@ -338,7 +441,7 @@ test foreignList {
 pub fn exitCodeOf(term: std.process.Child.Term) u8 {
     return switch (term) {
         .exited => |code| code,
-        .signal => |sig| 128 +| @as(u8, @truncate(@intFromEnum(sig))),
+        .signal => |sig| 128 +| @as(u8, @truncate(@backingInt(sig))),
         .stopped, .unknown => 125,
     };
 }
@@ -587,7 +690,7 @@ fn findRm(io: std.Io, path_env: []const u8, out: *[std.Io.Dir.max_path_bytes:0]u
     }
     if (tryRm(io, out, "/bin")) return;
     if (tryRm(io, out, "/usr/bin")) return;
-    @memcpy(out[0.."/bin/rm".len + 1], "/bin/rm\x00");
+    @memcpy(out[0 .. "/bin/rm".len + 1], "/bin/rm\x00");
 }
 
 fn tryRm(io: std.Io, out: *[std.Io.Dir.max_path_bytes:0]u8, dir: []const u8) bool {
@@ -674,7 +777,7 @@ fn removeTmpDirInHandler() void {
         std.c._exit(127);
     }
     var status: c_int = 0;
-    while (std.c.waitpid(pid, &status, 0) < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) {}
+    while (std.c.waitpid(pid, &status, 0) < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) {}
 }
 
 /// fork() that is safe in a signal handler: the raw system call on Linux,
@@ -727,7 +830,7 @@ test "a cleanup signal removes the temp dir and the wrapper, then kills with tha
     while (true) {
         const rc = std.c.waitpid(pid, &status, 0);
         if (rc == pid) break;
-        try std.testing.expect(rc < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR));
+        try std.testing.expect(rc < 0 and std.c._errno().* == @backingInt(std.c.E.INTR));
     }
     const term = std.Io.Threaded.statusToTerm(@bitCast(status));
     try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, term);
