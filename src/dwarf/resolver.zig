@@ -1258,6 +1258,7 @@ fn repairDwarf(
 /// Move the wrong rows among `rows`, one function's in address order, to
 /// `line`. The first row's line is the wrong one, if it is not `line` already.
 fn repairRows(rows: anytype, line: u32) void {
+    if (rows.len == 0) return;
     const first = rows[0];
     // A function that starts with a column starts with code, as a naked one
     // does: its line table is right.
@@ -1580,6 +1581,10 @@ test "repairRows moves the start rows and the wrong line's later rows without a 
 
 test "repairRows leaves a statement on the wrong line where it is" {
     try expectRepaired(4, &.{ .{ 24, 0 }, .{ 5, 9 }, .{ 24, 9 }, .{ 24, 0 } }, &.{ 4, 5, 24, 4 });
+}
+
+test "repairRows changes nothing when there are no rows" {
+    try expectRepaired(4, &.{}, &.{});
 }
 
 test "repairRows leaves a function that starts with code alone" {
