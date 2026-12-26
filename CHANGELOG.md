@@ -4,10 +4,11 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
-**Coverage percentages can change for projects with fetched dependencies, and for GitHub Action users, and `--fail-under` can change its result.**
+**Coverage percentages can change for optimised builds, for projects with fetched dependencies, and for GitHub Action users, and `--fail-under` can change its result.**
 
 ### Fixed
 
+- In optimised builds such as `ReleaseSafe`, the compiler can merge the counters of several paths into one increment that picks its counter at run time, so that its table of blocks no longer points at the code each counter counts, and lines that ran could be reported missed. zig-cov now also reads from each increment which counter it adds to, and reports a line it would have called missed as run when that shows it ran. No other line changes. Percentages of optimised builds can rise, so an existing `--fail-under` can change its result. Debug reports do not change, nor do AArch64 builds without LSE atomics, such as `-Dcpu=generic`. Optimised line figures stay approximate. ([#70](https://github.com/ericsssan/zcov/issues/70))
 - The GitHub Action no longer passes `fail-under` when zig-cov says it could not check for tests built for another target, which left any such tests unmeasured and unlisted. Without `fail-under` it now warns. With the manual setup on Zig 0.18, this happens to a build.zig that calls `b.lazyImport`, so `fail-under` now fails for such a project, whether or not it has tests for another target.
 
 ### Changed

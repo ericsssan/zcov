@@ -2,6 +2,7 @@
 // marked //@H: a `try` that succeeds must not hide the lines after it.
 const std = @import("std");
 const cases = @import("cases.zig");
+const cpu = @import("cpu.zig");
 const shared = @import("shared.zig");
 const expectEqual = std.testing.expectEqual;
 
@@ -38,6 +39,12 @@ test "inlined calls" {
     try expectEqual(@as(u64, 10), cases.oneArmInline(no, seven)); //@H
 }
 
+test "a plain branch" {
+    var twenty: u32 = 20;
+    std.mem.doNotOptimizeAway(&twenty);
+    try expectEqual(@as(u32, 1), cpu.classify(twenty)); //@H
+}
+
 test "switch prongs whose first statement has a counter" {
     try expectEqual(@as(i32, 1), cases.prongGuard(0x74, 5)); //@H
     try expectEqual(@as(i32, 2), try cases.prongTry(0x74, 1)); //@H
@@ -56,8 +63,10 @@ test "code shared between paths" {
     try expectEqual(false, shared.orRun(&s)); //@H
     var zero: u32 = 0; //@H
     _ = &zero;
-    shared.braceless(zero, &.{});
-    shared.fallbacks(zero +% 3);
-    shared.underscore(zero);
-    shared.disproven(zero, &.{ 1, 2 });
+    // An optimised build merges this test's error paths into one counter
+    // increment; that must not make the lines after them read as missed (#70).
+    shared.braceless(zero, &.{}); //@H
+    shared.fallbacks(zero +% 3); //@H
+    shared.underscore(zero); //@H
+    shared.disproven(zero, &.{ 1, 2 }); //@H
 }

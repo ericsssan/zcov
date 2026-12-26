@@ -6,4 +6,5 @@ test {
     _ = @import("binary.zig");
     _ = @import("aarch64.zig");
     _ = @import("x86_64.zig");
+    _ = @import("counters.zig");
 }
