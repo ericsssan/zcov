@@ -182,12 +182,15 @@ not through the wrapper, in these cases:
   through it (`zig build --build-file .zig-cov-build-<random>.zig
   --list-steps`, which builds and runs nothing) to list the tests built for
   another target, among what `test` runs and any step named in the arguments
-  after `--`. The listing fails when the wrapper cannot be written, or on Zig
-  0.18 when `build.zig` calls `b.lazyImport`; the run then counts as
-  [not checked](#incomplete-runs).
-- Your `build.zig` calls `b.lazyImport`. That call only compiles when your
-  `build.zig` is the build script `zig build` runs, so it cannot work under the
-  wrapper. Such a project needs the optional setup; without it, the run fails
+  after `--`. The listing fails when the wrapper cannot be written, when the
+  arguments after `--` name a build file (`--build-file`), or on Zig 0.18 when
+  `build.zig` calls `b.lazyImport`; the run then counts as
+  [not checked](#incomplete-runs). On 0.17 the listing works with
+  `b.lazyImport`.
+- Your `build.zig` calls `b.lazyImport` and does not contain that literal.
+  zig-cov does not use the wrapper for it, on either Zig version: on 0.18 the
+  call only compiles when your `build.zig` is the build script `zig build`
+  runs. Such a project needs the optional setup; without it, the run fails
   with `invalid option: "coverage"`, after a note saying why.
 - The project directory is not writable, or zig-cov cannot open it to clean
   up after a signal. zig-cov says so; this, too, works when the project has
@@ -196,8 +199,8 @@ not through the wrapper, in these cases:
   says so.
 
 In the last three cases nothing can list the tests built for another target,
-so the run counts as [not checked](#incomplete-runs) and does not meet
-`--fail-under`.
+so the run counts as [not checked](#incomplete-runs) and does not meet a
+`--fail-under` above 0.
 
 Instrumented test binaries take turns. `zig-cov test` sets `ZIG_COV_LOCK`
 to a lock file, and each instrumented binary holds it from before `main`
@@ -346,7 +349,7 @@ that ran, then exits with `zig build test`'s exit code, so CI still goes red.
 | Code | Meaning |
 |------|---------|
 | `0` | Tests passed and coverage met `--fail-under` (if given) |
-| `1` | Line coverage is below `--fail-under`, or `--fail-under` was given and the run is not [known to be complete](#incomplete-runs) (any `--format`) |
+| `1` | Line coverage is below `--fail-under`, or `--fail-under` is above 0 and the run is not [known to be complete](#incomplete-runs) (any `--format`) |
 | `n` | `zig build test` failed and exited with code `n`; this is `zig build`'s own exit code, passed through unchanged (normally `1`) |
 | `128+n` | `zig build test` was killed by signal `n` |
 | `125` | zig-cov itself failed: bad arguments, I/O error, no coverage data, `zig build` stopped or ended in an unknown way, or an internal error |
@@ -360,7 +363,8 @@ A test failure takes precedence over `--fail-under`.
 ### Incomplete runs
 
 zig-cov keeps a list of what a run is missing or could not check, and
-`--fail-under` is met only when that list is empty, however high the figure.
+a `--fail-under` above 0 is met only when that list is empty, however high the
+figure (`completeness_unknown`, below, does not count).
 It warns about each entry:
 
 | Kind in the status file | Class | What happened |
@@ -436,7 +440,7 @@ build.
 |------|---------|-------------|
 | `--format=summary\|lcov\|html\|html-pages\|json\|cobertura\|github` | `summary` | Output format |
 | `--output=<path>` | Varies by format | Output file (HTML defaults to `coverage.html`, others to stdout) or a new directory for `html-pages` (defaults to `coverage`) |
-| `--fail-under=<pct>` | `0` | Exit 1 if line coverage is below this percentage (every format) |
+| `--fail-under=<pct>` | `0` | Exit 1 if line coverage is below this percentage, or, above 0, if the run is [not known to be complete](#incomplete-runs) (every format) |
 | `--color=on\|off\|auto` | `auto` | Terminal colour in summary output |
 | `--project=<dir>` | `.` | Directory containing `build.zig` |
 | `--include=<substr>` | — | Only report files matching (repeatable; overrides the default filter below) |
@@ -704,7 +708,8 @@ messages, and v0.4.1 does not always say when it could not check: for example
 when it runs `build.zig` directly because it cannot write to the project
 directory. With a release that writes one, the step also requires the file
 after each run, and fails when it is missing or unreadable or lists lost
-coverage, and, with `fail-under`, when the run is not complete.
+coverage other than tests for another target, and, with `fail-under`, when the
+run is not complete.
 That is not every way coverage can go wrong (see
 [What is not detected](#what-is-not-detected)).
 

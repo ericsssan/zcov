@@ -16,9 +16,9 @@
 //! build.zig directly, and uses this script only to configure it once more and
 //! list the tests built for another target. Its build function has already
 //! seen `-Dcoverage=true` and the runtime path and instrumented what it chose
-//! to, so this script changes nothing. A build.zig that calls `b.lazyImport`
-//! cannot run under this script at all: std compares the caller's `@This()`
-//! with the build script's root, which is now this file.
+//! to, so this script changes nothing. On Zig 0.18 a build.zig that calls
+//! `b.lazyImport` cannot run under this script at all: std compares the
+//! caller's `@This()` with the build script's root, which is now this file.
 
 const std = @import("std");
 const project = @import("build.zig");
@@ -68,10 +68,16 @@ fn recordWalk(b: *std.Build, foreign: []const []const u8) void {
     const dir = b.graph.environ_map.get("ZIG_COV_DIR") orelse return;
     var data: std.ArrayList(u8) = .empty;
     for (foreign) |line| data.print(b.allocator, "{s}\n", .{line}) catch @panic("OOM");
-    std.Io.Dir.cwd().writeFile(b.graph.io, .{
-        .sub_path = b.pathJoin(&.{ dir, "targets.walk" }),
-        .data = data.items,
-    }) catch |e| std.debug.print("zig-cov: cannot record the test targets: {t}\n", .{e});
+    writeWhole(b, dir, data.items) catch |e| std.debug.print("zig-cov: cannot record the test targets: {t}\n", .{e});
+}
+
+/// Written under another name and renamed: a write that fails partway must not
+/// leave a short list, which would read as no test for another target.
+fn writeWhole(b: *std.Build, dir: []const u8, data: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const tmp = b.pathJoin(&.{ dir, "targets.walk.tmp" });
+    try cwd.writeFile(b.graph.io, .{ .sub_path = tmp, .data = data });
+    try cwd.rename(tmp, cwd, b.pathJoin(&.{ dir, "targets.walk" }), b.graph.io);
 }
 
 const Walk = struct {

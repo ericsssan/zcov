@@ -139,8 +139,12 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("PASS [{d}] math.zig:{d} (subtract) is correctly absent\n", .{ step, LINE_SUBTRACT });
 
     // Step 6: hit counts must be positive (not just present).
-    const add_hits = line_map.get(LINE_ADD) orelse { fail("add absent — unreachable after step 4"); };
-    const mul_hits = line_map.get(LINE_MULTIPLY) orelse { fail("multiply absent — unreachable after step 5"); };
+    const add_hits = line_map.get(LINE_ADD) orelse {
+        fail("add absent — unreachable after step 4");
+    };
+    const mul_hits = line_map.get(LINE_MULTIPLY) orelse {
+        fail("multiply absent — unreachable after step 5");
+    };
     check(add_hits >= 1, "add hit count must be >= 1");
     check(mul_hits >= 1, "multiply hit count must be >= 1");
     step += 1;
@@ -178,10 +182,16 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const merged_key = findFile(&merged, "src/math.zig") orelse { fail("math.zig absent from merged coverage"); };
+    const merged_key = findFile(&merged, "src/math.zig") orelse {
+        fail("math.zig absent from merged coverage");
+    };
     const merged_map = merged.file_map.get(merged_key).?;
-    const merged_add = merged_map.get(LINE_ADD) orelse { fail("add absent after merge"); };
-    const merged_mul = merged_map.get(LINE_MULTIPLY) orelse { fail("multiply absent after merge"); };
+    const merged_add = merged_map.get(LINE_ADD) orelse {
+        fail("add absent after merge");
+    };
+    const merged_mul = merged_map.get(LINE_MULTIPLY) orelse {
+        fail("multiply absent after merge");
+    };
     check(merged_add >= 2, "add hit count must be >= 2 after two runs");
     check(merged_mul >= 2, "multiply hit count must be >= 2 after two runs");
     step += 1;
@@ -206,14 +216,20 @@ pub fn main(init: std.process.Init) !void {
             try cov.recordHit(loc.file, loc.line);
         }
     }
-    const cov_key = findFile(&cov, "src/math.zig") orelse { fail("math.zig absent from analyze coverage"); };
+    const cov_key = findFile(&cov, "src/math.zig") orelse {
+        fail("math.zig absent from analyze coverage");
+    };
     const cov_map = cov.file_map.get(cov_key).?;
     const cov_sub = cov_map.get(LINE_SUBTRACT) orelse {
         fail("subtract must be a coverable MISS, but is absent — coverable enumeration failed");
     };
     check(cov_sub == 0, "subtract must be a miss (coverable, hit_count 0)");
-    const cov_add = cov_map.get(LINE_ADD) orelse { fail("add absent from analyze coverage"); };
-    const cov_mul = cov_map.get(LINE_MULTIPLY) orelse { fail("multiply absent from analyze coverage"); };
+    const cov_add = cov_map.get(LINE_ADD) orelse {
+        fail("add absent from analyze coverage");
+    };
+    const cov_mul = cov_map.get(LINE_MULTIPLY) orelse {
+        fail("multiply absent from analyze coverage");
+    };
     check(cov_add >= 1, "add must be hit in analyze coverage");
     check(cov_mul >= 1, "multiply must be hit in analyze coverage");
     step += 1;
@@ -754,6 +770,41 @@ fn checkStatus(
         defer gpa.free(again.stdout);
         defer gpa.free(again.stderr);
         check(again.term == .exited and again.term.exited == 125, "status: an existing status file must be refused");
+    }
+
+    // With a --cache-dir of the user's own, the second run must still run the
+    // tests rather than find them cached there.
+    const user_cache = try std.fs.path.join(gpa, &.{ temp_dir, "status-user-cache" });
+    defer gpa.free(user_cache);
+    const project_arg = try std.fmt.allocPrint(gpa, "--project={s}", .{build_options.named_step_dir});
+    defer gpa.free(project_arg);
+    for ([_][]const u8{ "cache-1", "cache-2" }) |name| {
+        const status_path = try std.fmt.allocPrint(gpa, "{s}/{s}.status.json", .{ temp_dir, name });
+        defer gpa.free(status_path);
+        const status_arg = try std.fmt.allocPrint(gpa, "--status-file={s}", .{status_path});
+        defer gpa.free(status_arg);
+        const argv = [_][]const u8{ cli, "test", "--format=lcov", "--fail-under=1", project_arg, status_arg, "--", "--cache-dir", user_cache };
+        const result = try std.process.run(gpa, io, .{ .argv = &argv, .environ_map = &env });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        std.debug.print("[zig-cov stderr, {s}]\n{s}\n", .{ name, result.stderr });
+        check(result.term == .exited and result.term.exited == 0, "status: a user's --cache-dir must not leave tests unrun");
+        check(contains(result.stdout, "root.zig"), "status: the tests' coverage must be reported");
+        const status = try readStatus(gpa, io, status_path);
+        defer status.deinit();
+        check(status.value.complete, "status: the run must be complete");
+    }
+
+    // A status file that could not be written is refused before the tests run.
+    const no_parent = try std.fmt.allocPrint(gpa, "--status-file={s}/missing/status.json", .{temp_dir});
+    defer gpa.free(no_parent);
+    for ([_][]const u8{ "--status-file=", no_parent }) |status_arg| {
+        const argv = [_][]const u8{ cli, "test", project_arg, status_arg };
+        const result = try std.process.run(gpa, io, .{ .argv = &argv, .environ_map = &env });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        check(result.term == .exited and result.term.exited == 125, "status: an unusable path must be refused");
+        check(!contains(result.stderr, "running tests"), "status: an unusable path must be refused before the tests");
     }
 }
 

@@ -127,7 +127,11 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     if (wrapper_name) |name| if (!manual_setup) try argv.appendSlice(allocator, &.{ "--build-file", name });
     try argv.appendSlice(allocator, &.{ "test", "-Dcoverage=true", cov_rt_arg });
 
-    for (opts.extra_args) |arg| try argv.append(allocator, arg);
+    // A --cache-dir of the user's would replace the run's own cache (below), and
+    // a test run cached there is skipped, leaving no coverage.
+    const proj_cache = try std.fs.path.join(allocator, &.{ zcov_dir, "cache" });
+    defer allocator.free(proj_cache);
+    try appendWithCacheDir(allocator, &argv, opts.extra_args, proj_cache);
 
     // Build child environment: copy parent + add ZIG_COV_DIR.
     var child_env = try buildChildEnv(allocator, opts.parent_environ, zcov_dir);
@@ -140,8 +144,6 @@ pub fn run(opts: Options) OrchestratorError!RunResult {
     // `zig-cov test` would otherwise report "no .zcov files found". Fresh per
     // invocation under our temp dir. ZIG_GLOBAL_CACHE_DIR is left inherited so
     // the std library and dependencies stay cached.
-    const proj_cache = try std.fs.path.join(allocator, &.{ zcov_dir, "cache" });
-    defer allocator.free(proj_cache);
     try child_env.put("ZIG_LOCAL_CACHE_DIR", proj_cache);
 
     // Instrumented test processes take turns on this lock (see `serialize` in
@@ -257,24 +259,72 @@ fn countUnwritten(io: std.Io, zcov_dir: []const u8) OrchestratorError!usize {
 
 const Names = std.array_hash_map.String(void);
 
-/// The arguments for `zig build` that could name a step, one per line: those
-/// before any "--" that are not options. The value of an option given
-/// separately is among them, and matches no step unless one is so named.
+/// Append the user's arguments for `zig build`, with `--cache-dir` after them so
+/// that it wins over one of theirs, and before any "--", past which `zig build`
+/// does not read.
+fn appendWithCacheDir(
+    allocator: std.mem.Allocator,
+    argv: *std.ArrayList([]const u8),
+    args: []const []const u8,
+    cache_dir: []const u8,
+) error{OutOfMemory}!void {
+    const end = for (args, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--")) break i;
+    } else args.len;
+    try argv.appendSlice(allocator, args[0..end]);
+    try argv.appendSlice(allocator, &.{ "--cache-dir", cache_dir });
+    try argv.appendSlice(allocator, args[end..]);
+}
+
+test appendWithCacheDir {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(std.testing.allocator);
+    try appendWithCacheDir(std.testing.allocator, &argv, &.{ "--cache-dir", "theirs", "--", "-v" }, "ours");
+    const expected = [_][]const u8{ "--cache-dir", "theirs", "--cache-dir", "ours", "--", "-v" };
+    try std.testing.expectEqual(expected.len, argv.items.len);
+    for (expected, argv.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+/// The options of `zig build` (0.17.1 and 0.18) that take the next argument as
+/// their value.
+const options_with_value = std.StaticStringMap(void).initComptime(.{
+    .{"-p"},               .{"--prefix"},             .{"--prefix-lib-dir"},
+    .{"--prefix-exe-dir"}, .{"--prefix-include-dir"}, .{"--build-file"},
+    .{"--cache-dir"},      .{"--pkg-dir"},            .{"--system"},
+    .{"--fork"},           .{"--search-prefix"},      .{"--sysroot"},
+    .{"--libc"},           .{"--libc-runtimes"},      .{"--glibc-runtimes"},
+    .{"--color"},          .{"--error-style"},        .{"--multiline-errors"},
+    .{"--summary"},        .{"--maxrss"},             .{"--test-timeout"},
+    .{"--debounce"},       .{"--error-limit"},        .{"--debug-log"},
+    .{"--debug-target"},
+});
+
+/// The arguments for `zig build` that name a step, one per line: those before
+/// any "--" that are neither options nor the value of one.
 fn namedSteps(allocator: std.mem.Allocator, args: []const []const u8) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+    var value = false;
     for (args) |arg| {
+        if (value) {
+            value = false;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--")) break;
-        if (arg.len == 0 or arg[0] == '-') continue;
+        if (arg.len == 0) continue;
+        if (arg[0] == '-') {
+            value = options_with_value.has(arg);
+            continue;
+        }
         try out.print(allocator, "{s}\n", .{arg});
     }
     return out.toOwnedSlice(allocator);
 }
 
 test namedSteps {
-    const got = try namedSteps(std.testing.allocator, &.{ "-j4", "matrix", "--summary", "all", "--", "after" });
+    const got = try namedSteps(std.testing.allocator, &.{ "-j4", "matrix", "--summary", "all", "--prefix=out", "-p", "dir", "check", "--", "after" });
     defer std.testing.allocator.free(got);
-    try std.testing.expectEqualStrings("matrix\nall\n", got);
+    try std.testing.expectEqualStrings("matrix\ncheck\n", got);
 }
 
 /// Add the tests built for another target to `list`, or that they were not
@@ -339,14 +389,7 @@ fn listForeignTests(
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{ zig_path, "build", "--build-file", wrapper_name, "--list-steps", "-Dcoverage=true", cov_rt_arg });
-    // After the user's arguments, so that this --cache-dir wins over one of
-    // theirs, and before any "--", past which `zig build` does not read.
-    const end = for (opts.extra_args, 0..) |arg, i| {
-        if (std.mem.eql(u8, arg, "--")) break i;
-    } else opts.extra_args.len;
-    try argv.appendSlice(allocator, opts.extra_args[0..end]);
-    try argv.appendSlice(allocator, &.{ "--cache-dir", cache_dir });
-    try argv.appendSlice(allocator, opts.extra_args[end..]);
+    try appendWithCacheDir(allocator, &argv, opts.extra_args, cache_dir);
     const result = try std.process.run(allocator, io, .{
         .argv = argv.items,
         .cwd = .{ .path = opts.project_dir },
@@ -398,7 +441,7 @@ test foreignList {
 pub fn exitCodeOf(term: std.process.Child.Term) u8 {
     return switch (term) {
         .exited => |code| code,
-        .signal => |sig| 128 +| @as(u8, @truncate(@intFromEnum(sig))),
+        .signal => |sig| 128 +| @as(u8, @truncate(@backingInt(sig))),
         .stopped, .unknown => 125,
     };
 }
@@ -647,7 +690,7 @@ fn findRm(io: std.Io, path_env: []const u8, out: *[std.Io.Dir.max_path_bytes:0]u
     }
     if (tryRm(io, out, "/bin")) return;
     if (tryRm(io, out, "/usr/bin")) return;
-    @memcpy(out[0.."/bin/rm".len + 1], "/bin/rm\x00");
+    @memcpy(out[0 .. "/bin/rm".len + 1], "/bin/rm\x00");
 }
 
 fn tryRm(io: std.Io, out: *[std.Io.Dir.max_path_bytes:0]u8, dir: []const u8) bool {
@@ -734,7 +777,7 @@ fn removeTmpDirInHandler() void {
         std.c._exit(127);
     }
     var status: c_int = 0;
-    while (std.c.waitpid(pid, &status, 0) < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) {}
+    while (std.c.waitpid(pid, &status, 0) < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) {}
 }
 
 /// fork() that is safe in a signal handler: the raw system call on Linux,
@@ -787,7 +830,7 @@ test "a cleanup signal removes the temp dir and the wrapper, then kills with tha
     while (true) {
         const rc = std.c.waitpid(pid, &status, 0);
         if (rc == pid) break;
-        try std.testing.expect(rc < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR));
+        try std.testing.expect(rc < 0 and std.c._errno().* == @backingInt(std.c.E.INTR));
     }
     const term = std.Io.Threaded.statusToTerm(@bitCast(status));
     try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, term);

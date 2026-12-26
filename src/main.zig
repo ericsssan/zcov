@@ -10,7 +10,8 @@
 //!                             Output format (default: summary)
 //!   --output=<path>           Output file path (default: stdout for summary,
 //!                             coverage.html for html, coverage/ for html-pages)
-//!   --fail-under=<pct>        Exit 1 if line coverage is below this %
+//!   --fail-under=<pct>        Exit 1 if line coverage is below this %, or,
+//!                             above 0, if the run is not known to be complete
 //!                             (every format)
 //!   --color=on|off|auto       Terminal color (default: auto)
 //!   --project=<dir>           Project directory containing build.zig
@@ -25,8 +26,8 @@
 //!
 //! Exit codes (see the README):
 //!   0      success
-//!   1      line coverage below --fail-under, or --fail-under on a run not
-//!          known to be complete
+//!   1      line coverage below --fail-under, or --fail-under above 0 on a run
+//!          not known to be complete
 //!   n      `zig build test` failed with exit code n (passed through)
 //!   128+n  `zig build test` was killed by signal n
 //!   125    zig-cov itself failed: bad arguments, I/O or internal error
@@ -130,7 +131,10 @@ fn printUsage() void {
         \\  --output=<path>           Output file (html defaults to coverage.html;
         \\                            html-pages needs a new directory, default coverage;
         \\                            others go to stdout unless set)
-        \\  --fail-under=<pct>        Exit 1 if line coverage below threshold
+        \\  --fail-under=<pct>        Exit 1 if line coverage is below this %, or,
+        \\                            above 0, if the run is not known to be complete
+        \\                            (not counting that `report` cannot know it
+        \\                            was given every capture)
         \\  --color=on|off|auto       Terminal color (default: auto)
         \\  --project=<dir>           Project directory (default: .)
         \\  --include=<substr>        Only report files matching (repeatable;
@@ -390,6 +394,17 @@ fn cmdTest(
 /// whatever else is at the path is not zig-cov's to replace.
 fn requireNewStatusFile(io: std.Io, opts: *const Opts) !void {
     const path = opts.status_file orelse return;
+    // Found out now rather than after the tests have run.
+    if (path.len == 0) {
+        std.debug.print("zig-cov: --status-file needs a path\n", .{});
+        std.process.exit(exit_error);
+    }
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const is_dir = if (std.Io.Dir.cwd().statFile(io, parent, .{})) |stat| stat.kind == .directory else |_| false;
+    if (!is_dir) {
+        std.debug.print("zig-cov: --status-file: {s} is not a directory\n", .{parent});
+        std.process.exit(exit_error);
+    }
     _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |e| switch (e) {
         error.FileNotFound => return,
         else => return e,
