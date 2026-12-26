@@ -178,8 +178,8 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
 /// (indices into `image.functions`, ascending).
 ///
 /// A call is evidence of the source it came from in a way other instructions
-/// are not: the optimiser does not move one out of its branch, whereas it may
-/// run a comparison or a load whether or not the source asked for it. Calls it
+/// are not: the optimiser rarely moves one out of its branch, whereas it readily
+/// runs a comparison or a load whether or not the source asked for it. Calls it
 /// inserts itself say nothing and are left out. Caller owns the result.
 pub fn runCalls(
     gpa: std.mem.Allocator,
