@@ -92,6 +92,9 @@ filters=()
 while IFS= read -r line; do
     [ -z "$line" ] || filters+=("--include=$line")
 done <<<"$INPUT_INCLUDE"
+# Leave fetched dependencies out unless `include` says what to report. The
+# pinned release does not do this itself.
+[ ${#filters[@]} -ne 0 ] || filters+=("--exclude=$project/zig-pkg/")
 while IFS= read -r line; do
     [ -z "$line" ] || filters+=("--exclude=$line")
 done <<<"$INPUT_EXCLUDE"

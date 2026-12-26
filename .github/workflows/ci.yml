@@ -46,6 +46,9 @@ jobs:
       - name: Check coverage formats on zig init
         run: sh scripts/test-zig-init.sh "$PWD/zig-out/bin/zig-cov"
 
+      - name: Check that fetched dependencies are left out
+        run: sh scripts/test-dependencies.sh "$PWD/zig-out/bin/zig-cov"
+
       - name: Check the GitHub Action's script
         run: sh scripts/test-action.sh
 

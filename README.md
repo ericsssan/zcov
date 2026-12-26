@@ -394,15 +394,27 @@ build.
 | `--fail-under=<pct>` | `0` | Exit 1 if line coverage is below this percentage (every format) |
 | `--color=on\|off\|auto` | `auto` | Terminal colour in summary output |
 | `--project=<dir>` | `.` | Directory containing `build.zig` |
-| `--include=<substr>` | — | Only report files matching (repeatable; overrides the default project-dir filter) |
+| `--include=<substr>` | — | Only report files matching (repeatable; overrides the default filter below) |
 | `--exclude=<substr>` | — | Drop files matching (repeatable) |
 | `--exclude-tests` | off | Leave lines inside `test` blocks out (see below) |
 | `--max-annotations=<n>` | `10` | Cap for `--format=github` (`0` = no cap) |
 
 By default only files under `--project` are reported — the Zig standard library
-and other out-of-tree files are hidden. To report everything, pass an
-`--include` that matches (e.g. `--include=.zig`); to see the std library too,
-`--include=/std/`.
+and other out-of-tree files are hidden — and fetched dependencies are left out,
+in every format and in `--fail-under`:
+
+- Zig fetches `.url` dependencies, `file://` URLs included, into `zig-pkg/`
+  beside your `build.zig`. That directory is left out. A directory named
+  `zig-pkg` anywhere deeper is yours and is reported.
+- A `.path` dependency is used where it is, so it is reported if it is under
+  `--project`. Use `--exclude` to leave it out.
+- If you move the package directory inside the project (`--pkg-dir`,
+  `--system` or `ZIG_LOCAL_PKG_DIR`), leave it out with `--exclude`.
+
+Any `--include` replaces both rules, so it has to name your own files too:
+`--include=src/ --include=zig-pkg/` adds the dependencies' files, and also any
+other path containing those substrings. To report everything, the std library
+included, pass `--include=.zig`.
 
 `--exclude-tests` leaves out every line of a `test` declaration, from the `test`
 keyword to its closing brace, in every format and in `--fail-under`. Functions
@@ -606,7 +618,7 @@ aarch64. On macOS runners it uses the cross-compiled macOS archives, which are
 |-------|---------|-------------|
 | `working-directory` | `.` | Directory containing `build.zig` |
 | `fail-under` | none | Fail if line coverage is below this percentage |
-| `include` | none | As `--include`, one per line |
+| `include` | none | As `--include`, one per line. Without it, `zig-pkg/` in `working-directory` is left out |
 | `exclude` | none | As `--exclude`, one per line |
 | `exclude-tests` | `false` | As `--exclude-tests` |
 | `format` | none | Also write a report: `lcov`, `cobertura`, `json`, `html` or `html-pages` |
@@ -641,6 +653,9 @@ reported as run, and some lost coverage is not detected (see
 [Lost coverage](#lost-coverage))
 ([#70](https://github.com/ericsssan/zcov/issues/70), and
 [Limitations](#limitations)).
+
+The pinned release, v0.4.0, counts fetched dependencies, so the action passes
+it an `--exclude` for `zig-pkg/` when `include` is empty.
 
 The pinned release, v0.4.0, still leaves out a stripped test binary, and a test
 whose run step calls `clearEnvironment()`, without saying so, and the step can

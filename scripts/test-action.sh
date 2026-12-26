@@ -14,6 +14,7 @@ name=zig-cov-x86_64-linux-zig-0.17.1
 mkdir "$tmp/$name"
 cat >"$tmp/$name/zig-cov" <<'EOF'
 #!/bin/sh
+printf '%s\n' "$@" >"$RUNNER_TEMP/args"
 for a; do
     case $a in --output=*) out=${a#--output=} ;; esac
 done
@@ -44,14 +45,14 @@ done
 EOF
 chmod +x "$tmp/bin/zig" "$tmp/bin/curl"
 
-# run_action <message zig-cov prints>: sets `status`.
+# run_action <message zig-cov prints> [include]: sets `status`.
 run_action() {
     : >"$tmp/outputs"
     status=0
     env PATH="$tmp/bin:$PATH" STUB_MESSAGE="$1" RUNNER_OS=Linux RUNNER_ARCH=X64 \
         RUNNER_TEMP="$tmp" GITHUB_OUTPUT="$tmp/outputs" GITHUB_STEP_SUMMARY="$tmp/summary" \
         INPUT_WORKING_DIRECTORY="$tmp/project" INPUT_FORMAT= INPUT_OUTPUT= \
-        INPUT_EXCLUDE_TESTS=false INPUT_INCLUDE= INPUT_EXCLUDE= INPUT_BUILD_ARGS= \
+        INPUT_EXCLUDE_TESTS=false INPUT_INCLUDE="${2-}" INPUT_EXCLUDE= INPUT_BUILD_ARGS= \
         INPUT_FAIL_UNDER= INPUT_ANNOTATE=false INPUT_MAX_ANNOTATIONS=10 \
         bash "$tmp/action/run.sh" >"$tmp/log" 2>&1 || status=$?
 }
@@ -61,6 +62,14 @@ fail() {
     cat "$tmp/log" >&2
     exit 1
 }
+
+# Fetched dependencies are left out, unless `include` chooses the files.
+dependencies="--exclude=$(cd "$tmp/project" && pwd -P)/zig-pkg/"
+run_action ''
+grep -qxF -- "$dependencies" "$tmp/args" || fail "no $dependencies among the arguments"
+run_action '' src/
+grep -qxF -- --include=src/ "$tmp/args" || fail "include was not passed on"
+! grep -qxF -- "$dependencies" "$tmp/args" || fail "$dependencies passed despite include"
 
 # Neither a quiet run nor a test that prints part of a message loses coverage.
 for message in '' 'two workers could not write their coverage'; do
