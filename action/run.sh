@@ -8,6 +8,10 @@ set -euo pipefail
 # release's own file, committed so that replacing a published asset (and the
 # SHA256SUMS beside it) fails the check. Change both together.
 version=v0.4.1
+# Whether that release writes --status-file. v0.4.1 does not, so what it could
+# not measure is found by its messages alone. Pinning a release that does:
+# set this to true and remove the matching of messages in run_cov.
+writes_status=false
 
 die() {
     printf '::error::zig-cov action: %s\n' "$1" >&2
@@ -105,21 +109,30 @@ while IFS= read -r line; do
     [ -z "$line" ] || build_args+=("$line")
 done <<<"$INPUT_BUILD_ARGS"
 
-# run_cov <zig-cov options...>: sets `status`, `partial` (the tests did not all
+# run_cov <zig-cov options...>: sets `status`, `status_file`, `partial` (the tests did not all
 # build and pass), `foreign` (tests for another target were not measured) and
 # `unchecked` (zig-cov could not look for such tests).
 # zig-cov only warns when a capture is lost, and its figures then leave that
 # binary out. The patterns are not anchored: a test's unterminated output can
 # precede a message on its line.
 writing=
+runs=0
+run_complete=true
 incomplete() {
     [ -z "$writing" ] || [ -d "$writing" ] || rm -f -- "$writing"
     die "$1, so the figures are incomplete (see the log)"
 }
 run_cov() {
     status=0
-    "$cov" test "$@" ${filters[@]+"${filters[@]}"} -- ${build_args[@]+"${build_args[@]}"} \
-        2>"$tmp/log" || status=$?
+    local status_args=()
+    if [ "$writes_status" = true ]; then
+        # A new path each run: an earlier run's file must not pass for this one.
+        runs=$((runs + 1))
+        status_file=$tmp/status-$runs.json
+        status_args=("--status-file=$status_file")
+    fi
+    "$cov" test "$@" ${status_args[@]+"${status_args[@]}"} ${filters[@]+"${filters[@]}"} \
+        -- ${build_args[@]+"${build_args[@]}"} 2>"$tmp/log" || status=$?
     cat "$tmp/log" >&2
     if grep -q "zig-cov: warning: failed to process " "$tmp/log"; then
         incomplete "zig-cov could not read some coverage data"
@@ -141,12 +154,34 @@ run_cov() {
     fi
 }
 
+# check_status: the second gate, on what zig-cov wrote about the last run, for a
+# release that writes it. No file, or one that cannot be understood, fails.
+check_status() {
+    [ "$writes_status" = true ] || return 0
+    local fields='' complete tests_code lost
+    if [ -s "$status_file" ]; then
+        fields=$(jq -er '
+            select(.version == 1 and (.complete | type) == "boolean" and (.gaps | type) == "array")
+            | "\(.complete) \(.tests_exit_code) \([.gaps[] | select(.class == "lost" and .kind != "foreign_target")] | length)"
+        ' "$status_file") || fields=
+    fi
+    [ -n "$fields" ] || incomplete "zig-cov left no status file that can be read"
+    read -r complete tests_code lost <<<"$fields"
+    [ "$lost" = 0 ] || incomplete "zig-cov lost coverage"
+    [ "$tests_code" = 0 ] || partial=true
+    if [ "$complete" != true ]; then
+        run_complete=false
+        # A test failure is reported as that, further down.
+        [ -z "$INPUT_FAIL_UNDER" ] || [ "$tests_code" != 0 ] ||
+            incomplete "zig-cov does not know the run to be complete"
+    fi
+}
+
 json=$tmp/coverage.json
 threshold=()
 [ -z "$INPUT_FAIL_UNDER" ] || threshold=("--fail-under=$INPUT_FAIL_UNDER")
 run_cov --format=json --output="$json" ${threshold[@]+"${threshold[@]}"}
 result=$status
-tests_partial=$partial
 tests_foreign=$foreign
 tests_unchecked=$unchecked
 
@@ -155,6 +190,8 @@ if [ ! -s "$json" ]; then
     [ "$result" -ne 0 ] || result=1
     exit "$result"
 fi
+check_status
+tests_partial=$partial
 
 counts=$(jq -er '.summary | "\(.lines_hit) \(.lines_found) \(.lines_unsettled)"' "$json") ||
     die "cannot read the JSON report"
@@ -262,10 +299,15 @@ if [ -n "$INPUT_FORMAT" ] && [ "$tests_partial" = false ]; then
             [ -d "$output" ] || rm -f -- "$output"
             written=false
             [ "$result" -ne 0 ] || result=$status
+        else
+            check_status
         fi
     fi
     [ "$written" = false ] || echo "report=$output" >>"$GITHUB_OUTPUT"
 fi
+
+# Not set when the pinned release cannot say.
+[ "$writes_status" = false ] || echo "complete=$run_complete" >>"$GITHUB_OUTPUT"
 
 [ "$result" -eq 0 ] || printf '::error::zig-cov action: zig-cov exited %s\n' "$result" >&2
 exit "$result"

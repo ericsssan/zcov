@@ -44,6 +44,9 @@ outputs:
   lines-found:
     description: Lines measured.
     value: ${{ steps.run.outputs.lines-found }}
+  complete:
+    description: false if zig-cov does not know the run to be complete, true if it found nothing missing. Set only with a zig-cov release that writes a status file, which v0.4.1 does not.
+    value: ${{ steps.run.outputs.complete }}
   report:
     description: Absolute path of the report file, when `format` is set and it was written. Not set unless the tests all built and passed.
     value: ${{ steps.run.outputs.report }}
