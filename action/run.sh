@@ -106,7 +106,8 @@ while IFS= read -r line; do
 done <<<"$INPUT_BUILD_ARGS"
 
 # run_cov <zig-cov options...>: sets `status`, `partial` (the tests did not all
-# build and pass) and `foreign` (tests for another target were not measured).
+# build and pass), `foreign` (tests for another target were not measured) and
+# `unchecked` (zig-cov could not look for such tests).
 # zig-cov only warns when a capture is lost, and its figures then leave that
 # binary out. The patterns are not anchored: a test's unterminated output can
 # precede a message on its line.
@@ -130,8 +131,13 @@ run_cov() {
     ! grep -q "zig-cov: tests failed (zig build test exit code " "$tmp/log" || partial=true
     foreign=false
     ! grep -q "zig-cov: not measuring " "$tmp/log" || foreign=true
-    if [ "$foreign" = true ] && [ -n "$INPUT_FAIL_UNDER" ]; then
-        incomplete "tests built for another target were not measured"
+    unchecked=false
+    ! grep -q "zig-cov: could not check build.zig for tests built for another target" "$tmp/log" || unchecked=true
+    if [ -n "$INPUT_FAIL_UNDER" ]; then
+        [ "$foreign" = false ] ||
+            incomplete "tests built for another target were not measured"
+        [ "$unchecked" = false ] ||
+            incomplete "zig-cov could not check for tests built for another target"
     fi
 }
 
@@ -142,6 +148,7 @@ run_cov --format=json --output="$json" ${threshold[@]+"${threshold[@]}"}
 result=$status
 tests_partial=$partial
 tests_foreign=$foreign
+tests_unchecked=$unchecked
 
 if [ ! -s "$json" ]; then
     printf '::error::zig-cov action: zig-cov exited %s without a report; coverage was not measured\n' "$result" >&2
@@ -157,8 +164,12 @@ read -r hit found unsettled <<<"$counts"
 # Rounded down, so that 99.96% does not read as 100.0%.
 percent=$(awk -v h="$hit" -v f="$found" 'BEGIN { p = int(h * 1000 / f); printf "%d.%d", p / 10, p % 10 }')
 
-foreign_warning='Tests built for a target other than the runner'\''s were not measured; see the log.'
-[ "$tests_foreign" = false ] || printf '::warning::zig-cov action: %s\n' "$foreign_warning"
+foreign_warning=
+[ "$tests_foreign" = false ] ||
+    foreign_warning='Tests built for a target other than the runner'\''s were not measured; see the log.'
+[ "$tests_unchecked" = false ] ||
+    foreign_warning='The check for tests built for a target other than the runner'\''s could not be made, so any such tests were not measured; see the log.'
+[ -z "$foreign_warning" ] || printf '::warning::zig-cov action: %s\n' "$foreign_warning"
 
 if [ "$tests_partial" = true ]; then
     # No figure, total or per file: what the missing tests would have run, or
@@ -178,7 +189,7 @@ else
     {
         echo "### zig-cov: $percent% of lines ($hit/$found)"
         echo
-        [ "$tests_foreign" = false ] || printf '**Warning:** %s\n\n' "$foreign_warning"
+        [ -z "$foreign_warning" ] || printf '**Warning:** %s\n\n' "$foreign_warning"
         [ "$unsettled" -eq 0 ] ||
             printf '%s more lines could not be settled from the counters and are not counted.\n\n' "$unsettled"
         [ "$result" -eq 0 ] ||

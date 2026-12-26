@@ -45,15 +45,16 @@ done
 EOF
 chmod +x "$tmp/bin/zig" "$tmp/bin/curl"
 
-# run_action <message zig-cov prints> [include]: sets `status`.
+# run_action <message zig-cov prints> [include] [fail-under]: sets `status`.
 run_action() {
     : >"$tmp/outputs"
+    : >"$tmp/summary"
     status=0
     env PATH="$tmp/bin:$PATH" STUB_MESSAGE="$1" RUNNER_OS=Linux RUNNER_ARCH=X64 \
         RUNNER_TEMP="$tmp" GITHUB_OUTPUT="$tmp/outputs" GITHUB_STEP_SUMMARY="$tmp/summary" \
         INPUT_WORKING_DIRECTORY="$tmp/project" INPUT_FORMAT= INPUT_OUTPUT= \
         INPUT_EXCLUDE_TESTS=false INPUT_INCLUDE="${2-}" INPUT_EXCLUDE= INPUT_BUILD_ARGS= \
-        INPUT_FAIL_UNDER= INPUT_ANNOTATE=false INPUT_MAX_ANNOTATIONS=10 \
+        INPUT_FAIL_UNDER="${3-}" INPUT_ANNOTATE=false INPUT_MAX_ANNOTATIONS=10 \
         bash "$tmp/action/run.sh" >"$tmp/log" 2>&1 || status=$?
 }
 
@@ -88,4 +89,27 @@ zig-cov: failed to write coverage
 zig-cov: warning: a test process wrote coverage outside zig-cov's directory, to a.zcov in the
 zig-cov: warning: 1 test process(es) could not write their coverage; it is not in the report
 EOF
+
+# Tests for another target, listed or not looked for, are a warning without
+# `fail-under` and no figure with it.
+while IFS='|' read -r message said; do
+    run_action "$message"
+    [ "$status" -eq 0 ] && grep -q '^line-percent=50.0$' "$tmp/outputs" &&
+        grep -q "^::warning::.*$said" "$tmp/log" && grep -q "Warning.*$said" "$tmp/summary" ||
+        fail "exit $status, but a figure and a warning are due after: $message"
+    run_action "$message" '' 10
+    [ "$status" -ne 0 ] && [ ! -s "$tmp/outputs" ] && grep -q "^::error::.*$said" "$tmp/log" ||
+        fail "exit $status and outputs '$(cat "$tmp/outputs")' with fail-under after: $message"
+done <<'EOF'
+zig-cov: not measuring 1 test compile(s) built for a target other than this machine's (x86_64-linux-gnu):|were not
+zig-cov: could not check build.zig for tests built for another target|check
+EOF
+
+# A test that prints part of that message does not fail the run.
+for message in 'could not check build.zig for tests built for another target' \
+    'zig-cov: could not check build.zig'; do
+    run_action "$message" '' 10
+    [ "$status" -eq 0 ] && grep -q '^line-percent=50.0$' "$tmp/outputs" ||
+        fail "exit $status, but a figure is due after: '$message'"
+done
 echo "action/run.sh: ok"

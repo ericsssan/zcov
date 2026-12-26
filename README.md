@@ -645,9 +645,11 @@ measured, zig-cov says a capture was lost, or the download
 does not match the checksum committed in
 [`action/SHA256SUMS`](action/SHA256SUMS). Tests built for a target other than
 the runner's are not measured: that fails the step if `fail-under` is set, and
-is a warning otherwise. This relies on zig-cov listing them, which with the
-manual setup it cannot do for a build.zig that calls `b.lazyImport` or a project
-directory it cannot write to.
+is a warning otherwise. The step treats zig-cov saying that it could not check
+for them the same way. With the manual setup on Zig 0.18, that happens for a
+build.zig that calls `b.lazyImport`, so such a project cannot use `fail-under`.
+For a project directory it cannot write to, zig-cov neither checks nor says so,
+and the step does not notice.
 That is not every way coverage can go wrong: some lines that did not run can be
 reported as run, and some lost coverage is not detected (see
 [Lost coverage](#lost-coverage))
