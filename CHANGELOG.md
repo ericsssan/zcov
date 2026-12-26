@@ -6,6 +6,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 **Coverage percentages can change for projects with fetched dependencies, and for GitHub Action users, and `--fail-under` can change its result.**
 
+### Fixed
+
+- The GitHub Action no longer passes `fail-under` when zig-cov says it could not check for tests built for another target, which left any such tests unmeasured and unlisted. Without `fail-under` it now warns. With the manual setup on Zig 0.18, this happens to a build.zig that calls `b.lazyImport`, so `fail-under` now fails for such a project, whether or not it has tests for another target.
+
 ### Changed
 
 - The GitHub Action runs zig-cov v0.4.1 instead of v0.4.0, so the changes to the figures listed under 0.4.1 now reach it. Its percentages can change on unchanged code, and `fail-under` can change its result. The step now also fails when v0.4.1 reports lost coverage, such as for a stripped test binary. It still leaves out fetched dependencies when `include` is empty. ([#61](https://github.com/ericsssan/zcov/issues/61))
