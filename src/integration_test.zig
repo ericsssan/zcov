@@ -312,9 +312,16 @@ pub fn main(init: std.process.Init) !void {
     // Steps 15-16: every marked line in test/accuracy/ comes out as marked,
     // in a Debug and in an optimised build.
     for ([_][]const u8{ "Debug", "ReleaseSafe" }) |mode| {
-        const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir, mode);
+        const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir, mode, null);
         step += 1;
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked ({s})\n", .{ step, marked, mode });
+    }
+    // And for a CPU with the fewest features, where counters are incremented
+    // differently.
+    {
+        const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir, "Debug", "generic");
+        step += 1;
+        std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked (Debug, -Dcpu=generic)\n", .{ step, marked });
     }
 
     // An optimised build is noted as approximate, with the wrapper
@@ -1309,8 +1316,8 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
 /// Build and run test/accuracy with coverage, report it the way `zig-cov`
 /// does, and compare every `//@H` / `//@M` / `//@U` / `//@X` line. Returns how
 /// many were judged.
-fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8, mode: []const u8) !usize {
-    const tag = try std.fmt.allocPrint(gpa, "accuracy-{s}", .{mode});
+fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8, mode: []const u8, cpu: ?[]const u8) !usize {
+    const tag = try std.fmt.allocPrint(gpa, "accuracy-{s}-{s}", .{ mode, cpu orelse "native" });
     defer gpa.free(tag);
     const optimize_arg = try std.fmt.allocPrint(gpa, "-Doptimize={s}", .{mode});
     defer gpa.free(optimize_arg);
@@ -1321,7 +1328,9 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
         else => return e,
     };
     std.debug.print("test/accuracy, {s}:\n", .{mode});
-    try runWithCoverage(gpa, io, env, build_options.accuracy_dir, dir, tag, &.{optimize_arg});
+    const cpu_arg = try std.fmt.allocPrint(gpa, "-Dcpu={s}", .{cpu orelse "native"});
+    defer gpa.free(cpu_arg);
+    try runWithCoverage(gpa, io, env, build_options.accuracy_dir, dir, tag, &.{ optimize_arg, cpu_arg });
     const files = try collectZcovFiles(gpa, io, dir);
     defer {
         for (files) |f| gpa.free(f);
@@ -1340,7 +1349,7 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
         for (a.hits) |loc| if (loc.line != 0) try cov.recordHit(loc.file, loc.line);
         for (a.unsettled) |loc| try cov.recordUnsettled(loc.file, loc.line);
     }
-    {
+    if (cpu == null) {
         // tryErr's lines after the failing `try` cannot be settled: they are
         // left out, and counted as such rather than silently dropped.
         var probe = try cov.build();
@@ -1350,7 +1359,9 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
 
     var judged: usize = 0;
     var failures: usize = 0;
-    for ([_][]const u8{ "src/cases.zig", "src/root.zig", "src/shared.zig" }) |rel| {
+    for ([_][]const u8{ "src/cpu.zig", "src/cases.zig", "src/root.zig", "src/shared.zig" }) |rel| {
+        // The other files have errors of their own on a generic CPU (#70).
+        if (cpu != null and !std.mem.eql(u8, rel, "src/cpu.zig")) break;
         if (std.mem.eql(u8, rel, "src/shared.zig") and !std.mem.eql(u8, mode, "Debug")) continue;
         const src_path = try std.fs.path.join(gpa, &.{ build_options.accuracy_dir, rel });
         defer gpa.free(src_path);

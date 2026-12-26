@@ -23,10 +23,6 @@ pub const Increment = struct {
     /// Running the block adds to `target`. False when the block picks among
     /// several counters, so that it may add to another one instead.
     always: bool = true,
-    /// The block holding the instruction, and its address. `block` differs
-    /// when the increment is shared and stands for a path leading to it.
-    site: u32,
-    at: u64,
     /// The instruction serves several paths, each with its own counter.
     merged: bool = false,
 };
@@ -86,7 +82,6 @@ pub fn find(
             .arena = arena,
             .list = &found,
             .block = @intCast(b),
-            .at = 0,
             .graph = graph,
         });
     }
@@ -121,8 +116,6 @@ const Sink = struct {
     arena: std.mem.Allocator,
     list: *std.ArrayList(Increment),
     block: u32,
-    /// Address of the increment being looked at.
-    at: u64,
     graph: Graph,
 
     /// The increment in `block` adds to what `reg` held on entry, which the
@@ -146,8 +139,6 @@ const Sink = struct {
                         .block = if (only) p else s.block,
                         .target = v +% offset,
                         .always = only,
-                        .site = s.block,
-                        .at = s.at,
                         .merged = true,
                     });
                 } else if (only and g.written[p] & (@as(u32, 1) << reg) == 0) {
@@ -189,15 +180,13 @@ fn walk(
                 .x86_64 => x86_64.increment(code, addrs[i]),
             };
             if (byte) |a| {
-                var here = s;
-                here.at = addrs[i];
                 const base: ?u64 = if (a.base) |r| regs[r] else 0;
                 if (base) |v| {
-                    try s.list.append(s.arena, .{ .block = s.block, .target = v +% a.offset, .site = s.block, .at = here.at });
+                    try s.list.append(s.arena, .{ .block = s.block, .target = v +% a.offset });
                 } else {
                     const untouched = written.* & (@as(u32, 1) << a.base.?) == 0;
-                    if (!untouched or !try here.chosenBefore(a.base.?, a.offset))
-                        try s.list.append(s.arena, .{ .block = s.block, .target = null, .site = s.block, .at = here.at, .merged = true });
+                    if (!untouched or !try s.chosenBefore(a.base.?, a.offset))
+                        try s.list.append(s.arena, .{ .block = s.block, .target = null, .merged = true });
                 }
             }
         }

@@ -142,12 +142,6 @@ pub fn analyze(
     var info = try loadInfo(allocator, io, handle.path, &coverage);
     defer deinitDebugFile(&info, allocator, io);
 
-    const vaddrOf = struct {
-        fn f(pc: u64, s: i64) u64 {
-            return if (s >= 0) pc -| @as(u64, @intCast(s)) else pc + @as(u64, @intCast(-s));
-        }
-    }.f;
-
     // Before any line is looked up: 0.17's line tables need repair.
     if (is_0_17) {
         // Loads every Mach-O object file that the blocks lie in.
@@ -176,13 +170,7 @@ pub fn analyze(
     if (image) |im| {
         const probes = try allocator.alloc(flow.Probe, block_pcs.len);
         defer allocator.free(probes);
-        // The table lists the blocks in the order of their counters.
-        const first_counter: ?u64 = if (im.counters) |c| (if (c.len == block_pcs.len) c.addr else null) else null;
-        for (block_pcs, counts, probes, 0..) |pc, c, *pr, i| pr.* = .{
-            .addr = vaddrOf(pc, slide),
-            .executed = c != 0,
-            .counter = if (first_counter) |first| first + i else null,
-        };
+        for (block_pcs, counts, probes) |pc, c, *pr| pr.* = .{ .addr = vaddrOf(pc, slide), .executed = c != 0 };
         std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
         flow_result = try flow.analyze(allocator, im, probes);
         for (probes) |pr| {
@@ -271,69 +259,36 @@ pub fn analyze(
     };
     std.mem.sort(Span, spans.items, {}, Span.lessThan);
 
-    const flow_input: ?FlowInput = if (flow_result) |r| .{ .result = r, .spans = spans.items } else null;
-    const row_regions = try allocator.alloc(u32, coverable.len);
-    defer allocator.free(row_regions);
-    const states = try attributeRows(allocator, exec_keys.items, block_keys.items, coverable_keys.items, flow_input, row_regions);
-    defer allocator.free(states);
-    // Judged now, on what the counters show, and applied to the rows still
-    // counted as run once `dropUnprovenBranches` has had its say.
-    const doubted = try allocator.alloc(bool, coverable.len);
-    defer allocator.free(doubted);
-    @memset(doubted, false);
-    if (flow_input) |fl| try doubtSharedRows(allocator, io, fl.result, coverable, states, row_regions, doubted);
-    if (flow_input) |fl| try settleChoices(allocator, fl.result, coverable, states, row_regions);
-
-    // The first line each counter block really executes, which tells which
-    // conditional body the counter is the entry of.
-    var entries: std.ArrayList(BodyEntry) = .empty;
-    defer entries.deinit(allocator);
-    if (flow_input) |fl| try findBodyEntries(allocator, fl, coverable, coverable_keys.items, states, row_regions, &entries);
-
-    var hits = hits: {
-        var list: std.ArrayList(ResolvedLocation) = .empty;
-        var from_flow: std.ArrayList(bool) = .empty;
-        defer from_flow.deinit(allocator);
-        var hit_rows: std.ArrayList(u32) = .empty; // the row behind each of `list`
-        defer hit_rows.deinit(allocator);
-        errdefer {
-            for (list.items) |loc| allocator.free(loc.file);
-            list.deinit(allocator);
-        }
-        for (coverable, states, 0..) |row, state, i| {
-            switch (state) {
-                .hit, .hit_by_order => {},
-                else => continue,
-            }
-            try list.append(allocator, .{ .file = try allocator.dupe(u8, row.file), .line = row.line, .column = row.column });
-            try from_flow.append(allocator, state == .hit);
-            try hit_rows.append(allocator, @intCast(i));
-        }
-        const owned = try list.toOwnedSlice(allocator);
-        const doubt: Doubt = .{
-            .rows = hit_rows.items,
-            .doubted = doubted,
-            .states = states,
-            .row_regions = row_regions,
-            .regions = if (flow_result) |r| r.regions else &.{},
-        };
-        // Where a counter is not tied to the code at its address, neither that
-        // code's line nor the count says anything about the line.
-        const shown = try allocator.dupe(ResolvedLocation, blocks);
-        defer allocator.free(shown);
-        if (flow_result) |r| for (block_pcs, shown) |pc, *loc| {
-            if (std.sort.binarySearch(u64, r.moved, vaddrOf(pc, slide), orderAddresses) != null) loc.line = 0;
-        };
-        break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, shown, counts, entries.items, doubt);
+    const input: AttributionInput = .{
+        .image = if (image) |im| im else null,
+        .flow_fns = flow_fns.items,
+        .spans = spans.items,
+        .exec_keys = exec_keys.items,
+        .block_keys = block_keys.items,
+        .coverable = coverable,
+        .coverable_keys = coverable_keys.items,
+        .block_pcs = block_pcs,
+        .counts = counts,
+        .blocks = blocks,
+        .slide = slide,
     };
+    const by_table = try attribute(allocator, io, &info, input, flow_result);
+    const states = by_table.states;
+    defer allocator.free(states);
+    var hits = by_table.hits;
     errdefer freeLocations(allocator, hits);
-    // After the rules above: a call inlined into code that ran did happen,
-    // whatever its line's own rows say.
-    if (flow_input) |fl| {
-        const calls = try flow.runCalls(allocator, image.?, fl.result, flow_fns.items);
-        defer allocator.free(calls);
-        hits = try addInlinedCallHits(allocator, &info, fl.spans, calls, hits);
-    }
+
+    // The optimiser can merge the increments of several paths into one, so
+    // that a counter belongs to code other than what the table names, and
+    // lines that ran come out missed. Read the counters a second time, from
+    // the code that increments them, and take from that only what it finds to
+    // have run among the lines missed so far. What it cannot tell, and what it
+    // would call missed, stay as they were.
+    const followed_hits = if (image) |im|
+        try hitsByIncrement(allocator, io, &info, im, input)
+    else
+        try allocator.alloc(ResolvedLocation, 0);
+    defer freeLocations(allocator, followed_hits);
 
     var unsettled: std.ArrayList(ResolvedLocation) = .empty;
     errdefer {
@@ -343,6 +298,7 @@ pub fn analyze(
     coverable = try dropUnsettledRows(allocator, coverable, states, hits, &unsettled);
     var left_out = try unsettled.toOwnedSlice(allocator);
     errdefer freeLocations(allocator, left_out);
+    hits = try addMissedHits(allocator, hits, coverable, followed_hits);
     // Only now: `coverable` must stay parallel to `coverable_keys` and
     // `states` until the attribution above is done.
     hits = try dropPastEof(allocator, io, hits);
@@ -354,6 +310,155 @@ pub fn analyze(
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
+
+/// A runtime address in the binary's own address space.
+fn vaddrOf(pc: u64, slide: i64) u64 {
+    return if (slide >= 0) pc -| @as(u64, @intCast(slide)) else pc + @as(u64, @intCast(-slide));
+}
+
+/// What `attribute` works from, the same for every reading of the counters.
+const AttributionInput = struct {
+    image: ?cfg_binary.Image,
+    flow_fns: []const u32,
+    spans: []const Span,
+    exec_keys: []const AddrKey,
+    block_keys: []const AddrKey,
+    coverable: []const ResolvedLocation,
+    coverable_keys: []const AddrKey,
+    block_pcs: []const u64,
+    counts: []const u8,
+    blocks: []const ResolvedLocation,
+    slide: i64,
+};
+
+/// The lines that ran, and each line-table row's state, under one reading of
+/// the counters. The caller owns both.
+fn attribute(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    info: *debug.Info,
+    in: AttributionInput,
+    flow_result: ?flow.Result,
+) ResolveError!struct { states: []RowState, hits: []ResolvedLocation } {
+    const flow_input: ?FlowInput = if (flow_result) |r| .{ .result = r, .spans = in.spans } else null;
+    const row_regions = try allocator.alloc(u32, in.coverable.len);
+    defer allocator.free(row_regions);
+    const states = try attributeRows(allocator, in.exec_keys, in.block_keys, in.coverable_keys, flow_input, row_regions);
+    errdefer allocator.free(states);
+    // Judged now, on what the counters show, and applied to the rows still
+    // counted as run once `dropUnprovenBranches` has had its say.
+    const doubted = try allocator.alloc(bool, in.coverable.len);
+    defer allocator.free(doubted);
+    @memset(doubted, false);
+    if (flow_input) |fl| try doubtSharedRows(allocator, io, fl.result, in.coverable, states, row_regions, doubted);
+    if (flow_input) |fl| try settleChoices(allocator, fl.result, in.coverable, states, row_regions);
+
+    // The first line each counter block really executes, which tells which
+    // conditional body the counter is the entry of.
+    var entries: std.ArrayList(BodyEntry) = .empty;
+    defer entries.deinit(allocator);
+    if (flow_input) |fl| try findBodyEntries(allocator, fl, in.coverable, in.coverable_keys, states, row_regions, &entries);
+
+    var hits = hits: {
+        var list: std.ArrayList(ResolvedLocation) = .empty;
+        var from_flow: std.ArrayList(bool) = .empty;
+        defer from_flow.deinit(allocator);
+        var hit_rows: std.ArrayList(u32) = .empty; // the row behind each of `list`
+        defer hit_rows.deinit(allocator);
+        errdefer {
+            for (list.items) |loc| allocator.free(loc.file);
+            list.deinit(allocator);
+        }
+        for (in.coverable, states, 0..) |row, state, i| {
+            switch (state) {
+                .hit, .hit_by_order => {},
+                else => continue,
+            }
+            try list.append(allocator, .{ .file = try allocator.dupe(u8, row.file), .line = row.line, .column = row.column });
+            try from_flow.append(allocator, state == .hit);
+            try hit_rows.append(allocator, @intCast(i));
+        }
+        const owned = try list.toOwnedSlice(allocator);
+        const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states };
+        break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, in.blocks, in.counts, entries.items, doubt);
+    };
+    errdefer freeLocations(allocator, hits);
+    // After the rules above: a call inlined into code that ran did happen,
+    // whatever its line's own rows say.
+    if (flow_input) |fl| {
+        const calls = try flow.runCalls(allocator, in.image.?, fl.result, in.flow_fns);
+        defer allocator.free(calls);
+        hits = try addInlinedCallHits(allocator, info, fl.spans, calls, hits);
+    }
+    return .{ .states = states, .hits = hits };
+}
+
+/// The lines that ran when each counter is applied to the code that increments
+/// it. None where the binary has no function in which that differs.
+fn hitsByIncrement(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    info: *debug.Info,
+    image: cfg_binary.Image,
+    in: AttributionInput,
+) ResolveError![]ResolvedLocation {
+    const c = image.counters orelse return allocator.alloc(ResolvedLocation, 0);
+    // A table that does not match, or wraps the address space, is damaged.
+    if (c.len != in.block_pcs.len or c.len > std.math.maxInt(u64) - c.addr) {
+        return allocator.alloc(ResolvedLocation, 0);
+    }
+    const probes = try allocator.alloc(flow.Probe, in.block_pcs.len);
+    defer allocator.free(probes);
+    // The table lists the blocks in the order of their counters.
+    for (in.block_pcs, in.counts, probes, 0..) |pc, count, *pr, i| pr.* = .{
+        .addr = vaddrOf(pc, in.slide),
+        .executed = count != 0,
+        .counter = c.addr + i,
+    };
+    std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
+    var result = try flow.analyze(allocator, image, probes);
+    defer result.deinit(allocator);
+    if (!result.followed) return allocator.alloc(ResolvedLocation, 0);
+    const attributed = try attribute(allocator, io, info, in, result);
+    allocator.free(attributed.states);
+    return attributed.hits;
+}
+
+/// Adds to `hits` the locations in `found` whose line is in `coverable` and not
+/// yet hit. Takes ownership of `hits`.
+fn addMissedHits(
+    allocator: std.mem.Allocator,
+    hits: []ResolvedLocation,
+    coverable: []const ResolvedLocation,
+    found: []const ResolvedLocation,
+) error{OutOfMemory}![]ResolvedLocation {
+    const Line = struct { file: []const u8, line: u32 };
+    const Context = struct {
+        pub fn hash(_: @This(), k: Line) u64 {
+            return std.hash.Wyhash.hash(k.line, k.file);
+        }
+        pub fn eql(_: @This(), a: Line, b: Line) bool {
+            return a.line == b.line and std.mem.eql(u8, a.file, b.file);
+        }
+    };
+    var missed: std.HashMapUnmanaged(Line, void, Context, std.hash_map.default_max_load_percentage) = .empty;
+    defer missed.deinit(allocator);
+    for (coverable) |loc| try missed.put(allocator, .{ .file = loc.file, .line = loc.line }, {});
+    for (hits) |loc| _ = missed.remove(.{ .file = loc.file, .line = loc.line });
+
+    var extra: std.ArrayList(ResolvedLocation) = .empty;
+    defer extra.deinit(allocator);
+    errdefer for (extra.items) |loc| allocator.free(loc.file);
+    for (found) |loc| {
+        if (!missed.contains(.{ .file = loc.file, .line = loc.line })) continue;
+        const file = try allocator.dupe(u8, loc.file);
+        errdefer allocator.free(file);
+        try extra.append(allocator, .{ .file = file, .line = loc.line, .column = loc.column });
+    }
+    const all = try allocator.realloc(hits, hits.len + extra.items.len);
+    @memcpy(all[hits.len..], extra.items);
+    return all;
+}
 
 const OpenedBinary = struct { dir: std.Io.Dir, path: std.Build.Cache.Path };
 
@@ -515,10 +620,6 @@ const RowState = enum {
 
 const no_region = std.math.maxInt(u32);
 
-fn orderAddresses(a: u64, b: u64) std.math.Order {
-    return std.math.order(a, b);
-}
-
 /// A counter block that opens a body, identified by the first line it runs.
 const BodyEntry = struct { file: []const u8, line: u32, column: u32, executed: bool };
 
@@ -549,13 +650,11 @@ fn findBodyEntries(
     var it = first.iterator();
     while (it.next()) |e| {
         const row = coverable[e.value_ptr.row];
-        const status = fl.result.regions[e.key_ptr.*].status;
-        if (status == .unknown) continue;
         try out.append(allocator, .{
             .file = row.file,
             .line = row.line,
             .column = row.column,
-            .executed = status == .executed,
+            .executed = fl.result.regions[e.key_ptr.*].status == .executed,
         });
     }
 }
@@ -825,11 +924,9 @@ fn attributeRows(
         if (flow_input) |fl| if (Span.vaddrOf(fl.spans, key)) |va| if (fl.result.regionAt(va)) |ri| {
             const r = fl.result.regions[ri];
             region.* = @intCast(ri);
-            // A row before the increment is kept when its block may be where
-            // the line ran, so that the line is not judged by other copies.
-            state.* = if (va < r.counter_end and !r.may_have_run) .inherited else switch (r.status) {
+            state.* = if (va < r.counter_end) .inherited else switch (r.status) {
                 .executed => .hit,
-                .not_executed => if (std.sort.binarySearch(u64, fl.result.increments, va, orderAddresses) != null) .inherited else .missed,
+                .not_executed => .missed,
                 .unknown => .unknown,
             };
             continue;
@@ -966,8 +1063,6 @@ const Doubt = struct {
     rows: []const u32,
     doubted: []const bool,
     states: []RowState,
-    row_regions: []const u32,
-    regions: []const flow.Region,
 };
 
 /// Withdraw covered claims that the evidence does not actually reach.
@@ -1144,14 +1239,7 @@ fn dropUnprovenBranches(
         if (keep and !doubt.doubted[row]) {
             try kept.append(allocator, loc);
         } else {
-            // The control flow says it ran and the body's counter says the
-            // body was not entered. Where counters were merged, that counter
-            // may be an early exit's and not the body's, so a line short of
-            // the last is not called missed.
-            const region = doubt.row_regions[row];
-            const contradicted = flow_proven and region != no_region and doubt.regions[region].merged and
-                if (branches.innermost(file_spans, loc.line)) |body| loc.line < body.end_line else false;
-            if (keep or contradicted) doubt.states[row] = .unknown;
+            if (keep) doubt.states[row] = .unknown;
             allocator.free(loc.file);
         }
     }

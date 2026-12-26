@@ -2,6 +2,7 @@
 // marked //@H: a `try` that succeeds must not hide the lines after it.
 const std = @import("std");
 const cases = @import("cases.zig");
+const cpu = @import("cpu.zig");
 const shared = @import("shared.zig");
 const expectEqual = std.testing.expectEqual;
 
@@ -36,6 +37,12 @@ test "inlined calls" {
     cases.neverIteratedInline(none); //@H
     try expectEqual(false, cases.shortCircuitInline(no, seven)); //@H
     try expectEqual(@as(u64, 10), cases.oneArmInline(no, seven)); //@H
+}
+
+test "a plain branch" {
+    var twenty: u32 = 20;
+    std.mem.doNotOptimizeAway(&twenty);
+    try expectEqual(@as(u32, 1), cpu.classify(twenty)); //@H
 }
 
 test "switch prongs whose first statement has a counter" {
