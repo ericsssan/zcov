@@ -98,6 +98,130 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
     return out.toOwnedSlice(gpa);
 }
 
+/// Every line of the functions that may be compiled more than once under one
+/// name: those in a local type that refers to a local name of a generic
+/// function or of a loop around it. Each instance or pass then has its own
+/// type. It may say so of a function that has one copy.
+/// Allocates the result and the parse tree with `arena`.
+pub fn copiedFunctionLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, void) {
+    var out: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    const tree = try std.zig.Ast.parse(arena, source, .{});
+    var newlines: std.ArrayList(usize) = .empty;
+    for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
+
+    var functions: std.ArrayList(Tokens) = .empty;
+    var types: std.ArrayList(Tokens) = .empty;
+    var scopes: std.ArrayList(Scope) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
+        const tag = tree.nodeTag(node);
+        if (tag == .root) continue;
+        const span: Tokens = .{ .first = tree.firstToken(node), .last = tree.lastToken(node) };
+        var container_buf: [2]std.zig.Ast.Node.Index = undefined;
+        if (tree.fullContainerDecl(&container_buf, node) != null) try types.append(arena, span);
+        if (tree.fullFor(node) != null or tree.fullWhile(node) != null) try scopes.append(arena, .{ .span = span });
+        if (tree.fullSwitchCase(node)) |case| {
+            if (case.inline_token != null) try scopes.append(arena, .{ .span = span });
+        }
+        if (tag != .fn_decl) continue;
+        try functions.append(arena, span);
+        var proto_buf: [1]std.zig.Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&proto_buf, node) orelse continue;
+        var params: Names = .empty;
+        var generic = false;
+        var it = proto.iterate(&tree);
+        while (it.next()) |param| {
+            if (param.name_token) |t| try params.put(arena, tree.tokenSlice(t), {});
+            if (param.anytype_ellipsis3 != null) generic = true;
+            if (param.comptime_noalias) |t| generic = generic or tree.tokenTag(t) == .keyword_comptime;
+        }
+        if (proto.ast.return_type.unwrap()) |r| {
+            var t = tree.firstToken(r);
+            while (t <= tree.lastToken(r)) : (t += 1) generic = generic or std.mem.eql(u8, tree.tokenSlice(t), "type");
+        }
+        // A parameter a local type can refer to is known at compile time, so
+        // any function's parameters are looked for.
+        try scopes.append(arena, .{ .span = span, .params = params, .generic = generic });
+    }
+
+    for (types.items) |local| {
+        for (scopes.items) |scope| {
+            if (!scope.span.contains(local)) continue;
+            var names = if (scope.generic) try boundNames(arena, tree, scope.span, local) else try scope.params.clone(arena);
+            // A type's own name is not a capture.
+            if (local.first >= 2 and tree.tokenTag(local.first - 1) == .equal) {
+                _ = names.remove(tree.tokenSlice(local.first - 2));
+            }
+            // What the type declares itself is not the enclosing scope's: Zig
+            // lets no name shadow another.
+            var own = (try boundNames(arena, tree, local, null)).keyIterator();
+            while (own.next()) |name| _ = names.remove(name.*);
+            if (!refersTo(tree, local, names)) continue;
+            for (functions.items) |f| {
+                if (!local.contains(f)) continue;
+                var line = lineOf(newlines.items, tree.tokenStart(f.first));
+                const last = lineOf(newlines.items, tree.tokenStart(f.last));
+                while (line <= last) : (line += 1) try out.put(arena, line, {});
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+const Names = std.StringHashMapUnmanaged(void);
+
+const Tokens = struct {
+    first: std.zig.Ast.TokenIndex,
+    last: std.zig.Ast.TokenIndex,
+
+    fn contains(a: Tokens, b: Tokens) bool {
+        return a.first < b.first and a.last >= b.last;
+    }
+};
+
+/// A loop, an `inline` prong or a function, around a local type.
+const Scope = struct {
+    span: Tokens,
+    params: Names = .empty,
+    /// Whether every name bound in it can differ from one copy to the next.
+    generic: bool = true,
+};
+
+/// The names declared in `scope` outside `skip`: `const` and `var`, captures,
+/// and whatever precedes a `:`, as parameters do.
+fn boundNames(arena: std.mem.Allocator, tree: std.zig.Ast, scope: Tokens, skip: ?Tokens) !Names {
+    var names: Names = .empty;
+    var t = scope.first;
+    var capture = false;
+    while (t <= scope.last) : (t += 1) {
+        if (skip) |k| if (t >= k.first and t <= k.last) continue;
+        switch (tree.tokenTag(t)) {
+            .pipe => capture = !capture,
+            .identifier => {
+                const declared = capture or
+                    (t > 0 and (tree.tokenTag(t - 1) == .keyword_const or tree.tokenTag(t - 1) == .keyword_var)) or
+                    (t < scope.last and tree.tokenTag(t + 1) == .colon);
+                if (declared) try names.put(arena, tree.tokenSlice(t), {});
+            },
+            .asterisk, .comma => {},
+            else => capture = false,
+        }
+    }
+    return names;
+}
+
+fn refersTo(tree: std.zig.Ast, span: Tokens, names: Names) bool {
+    var t = span.first;
+    while (t <= span.last) : (t += 1) {
+        if (tree.tokenTag(t) != .identifier or !names.contains(tree.tokenSlice(t))) continue;
+        // `x.name` is a member, not the local.
+        if (t > 0 and tree.tokenTag(t - 1) == .period) continue;
+        return true;
+    }
+    return false;
+}
+
 /// For every function with a body in `source`: the line its declaration starts
 /// on, with `pub` or another modifier (DWARF's `DW_AT_decl_line`), to the line
 /// of the body's opening brace.
@@ -531,6 +655,90 @@ test "functionBodyLines keys on the line the declaration starts on" {
     try std.testing.expectEqual(2, lines.count());
     try std.testing.expectEqual(3, lines.get(2).?);
     try std.testing.expectEqual(8, lines.get(6).?);
+}
+
+fn expectCopied(want: []const u32, source: [:0]const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var got = try copiedFunctionLines(arena.allocator(), source);
+    try std.testing.expectEqual(want.len, got.count());
+    for (want) |line| try std.testing.expect(got.contains(line));
+}
+
+test "copiedFunctionLines: local types that capture from a generic function or a loop" {
+    try expectCopied(&.{ 3, 4, 5, 9, 10, 11 },
+        \\fn G(comptime T: type) type {
+        \\    const H = struct {
+        \\        fn get(x: T) T {
+        \\            return x;
+        \\        }
+        \\    };
+        \\    return struct {
+        \\        const h = H;
+        \\        pub fn run(x: T) T {
+        \\            return h.get(x);
+        \\        }
+        \\    };
+        \\}
+    );
+    try expectCopied(&.{ 4, 5, 6 },
+        \\fn f(x: u32) u32 {
+        \\    inline for (0..2) |i| {
+        \\        const S = struct {
+        \\            fn add(v: u32) u32 {
+        \\                return v + i;
+        \\            }
+        \\        };
+        \\        if (i == 1) return S.add(x);
+        \\    }
+        \\    return x;
+        \\}
+    );
+    try expectCopied(&.{ 3, 4, 5 },
+        \\fn f(x: anytype) void {
+        \\    const H = struct {
+        \\        fn g(y: @TypeOf(x)) void {
+        \\            _ = y;
+        \\        }
+        \\    };
+        \\    H.g(x);
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a function with one copy" {
+    // Only the returned struct's `run`, which refers to `T`.
+    try expectCopied(&.{ 16, 17, 18 },
+        \\pub fn shared(x: u32) u32 {
+        \\    return x;
+        \\}
+        \\const S = struct {
+        \\    fn m(x: u32) u32 {
+        \\        return shared(x);
+        \\    }
+        \\};
+        \\fn G(comptime T: type) type {
+        \\    const P = struct {
+        \\        fn one(x: u32) u32 {
+        \\            return P.two(x).T;
+        \\        }
+        \\    };
+        \\    return struct {
+        \\        fn run(x: T) T {
+        \\            return P.one(x);
+        \\        }
+        \\    };
+        \\}
+        \\fn f(x: u32) u32 {
+        \\    const limit = 3;
+        \\    const L = struct {
+        \\        fn over(v: u32) bool {
+        \\            return v > limit;
+        \\        }
+        \\    };
+        \\    return @intFromBool(L.over(x));
+        \\}
+    );
 }
 
 test "sharedCodeLines: else and _ prongs and the right sides of and, or, orelse and catch" {

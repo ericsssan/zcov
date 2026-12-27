@@ -757,6 +757,7 @@ fn processZcovFile(
             .binary = data.bin_path,
             .address = function.address,
             .decl_name = function.decl_name,
+            .copied = function.copied,
             .coverage = function.coverage,
         });
     }

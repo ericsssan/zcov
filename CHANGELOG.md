@@ -21,6 +21,7 @@ These apply to the CLI. The GitHub Action runs v0.4.1, so they reach it when it 
 
 ### Fixed
 
+- With several test binaries, functions that share a name with no number, such as a method of a helper type declared inside a generic type function or inside a loop, were counted as one, so one that ran in one binary hid one that never ran in another. They are now counted like generic instances: those of one declaration count as many hit as the binary that hit the most, plus every miss of every binary. Function percentages can fall. ([#70](https://github.com/ericsssan/zcov/issues/70))
 - A test for another target could go unmeasured with nothing said: with the optional setup in a step named in the arguments after `--`, in a project directory zig-cov cannot write to, or with `b.lazyImport` when the options are declared in an imported file. The first is now listed, and the others are reported as not checked.
 - A line table that cannot be read is reported, where its lines were left out silently.
 - `report` says that it cannot know whether it was given every capture.

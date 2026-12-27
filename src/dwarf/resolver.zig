@@ -29,6 +29,9 @@ pub const ResolvedFunction = struct {
     file: []const u8,
     /// `DW_AT_name`: the declaration's own name, without its containers.
     decl_name: []const u8,
+    /// Whether there may be several functions under this name
+    /// (`branches.copiedFunctionLines`).
+    copied: bool,
     /// Entry address in the binary. Null when there is no entry counter.
     address: ?u64,
     coverage: FunctionCoverage,
@@ -226,7 +229,7 @@ pub fn analyze(
             entry.value_ptr.count = null;
         }
     };
-    const functions = try enumerateFunctions(allocator, &info, &function_entries);
+    const functions = try enumerateFunctions(allocator, io, &info, &function_entries);
     errdefer freeFunctions(allocator, functions);
 
     if (block_pcs.len == 0 or coverable.len != coverable_keys.items.len) {
@@ -1431,8 +1434,33 @@ fn freeFunctions(allocator: std.mem.Allocator, functions: []ResolvedFunction) vo
     allocator.free(functions);
 }
 
+/// Source path -> `branches.copiedFunctionLines` of that file; null when it
+/// cannot be read.
+const CopiedLines = struct {
+    io: std.Io,
+    arena: std.mem.Allocator,
+    files: std.StringHashMapUnmanaged(?std.AutoHashMapUnmanaged(u32, void)) = .empty,
+
+    /// Whether the function with code of `line` of `path` may have copies. True
+    /// when there is no source to tell by, which can only lower what is hit.
+    fn has(self: *CopiedLines, path: []const u8, line: u32) error{OutOfMemory}!bool {
+        if (!std.mem.endsWith(u8, path, ".zig")) return false;
+        const file = try self.files.getOrPut(self.arena, path);
+        if (!file.found_existing) {
+            file.key_ptr.* = try self.arena.dupe(u8, path);
+            file.value_ptr.* = null;
+            if (std.Io.Dir.cwd().readFileAllocOptions(self.io, path, self.arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src| {
+                file.value_ptr.* = try branches.copiedFunctionLines(self.arena, src);
+            } else |_| {}
+        }
+        const lines = file.value_ptr.* orelse return true;
+        return lines.contains(line);
+    }
+};
+
 fn enumerateFunctions(
     allocator: std.mem.Allocator,
+    io: std.Io,
     info: *debug.Info,
     entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
 ) error{OutOfMemory}![]ResolvedFunction {
@@ -1445,11 +1473,14 @@ fn enumerateFunctions(
         }
         out.deinit(allocator);
     }
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var copied: CopiedLines = .{ .io = io, .arena = arena.allocator() };
     switch (info.impl) {
-        .elf => |*ef| if (ef.dwarf) |*d| try enumerateDwarfFunctions(allocator, d, entries, &out),
+        .elf => |*ef| if (ef.dwarf) |*d| try enumerateDwarfFunctions(allocator, d, entries, &copied, &out),
         .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
             const of = &(maybe_of.* catch continue);
-            try enumerateDwarfFunctions(allocator, &of.dwarf, entries, &out);
+            try enumerateDwarfFunctions(allocator, &of.dwarf, entries, &copied, &out);
         },
     }
     return out.toOwnedSlice(allocator);
@@ -1459,6 +1490,7 @@ fn enumerateDwarfFunctions(
     allocator: std.mem.Allocator,
     d: *const debug.Dwarf,
     entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
+    copied: *CopiedLines,
     out: *std.ArrayList(ResolvedFunction),
 ) error{OutOfMemory}!void {
     for (d.compile_units.items(.compile_unit)) |*cu| {
@@ -1495,6 +1527,7 @@ fn enumerateDwarfFunctions(
             try out.append(allocator, .{
                 .file = file,
                 .decl_name = decl_name,
+                .copied = try copied.has(file, row.line),
                 .address = if (entry) |e| e.address else null,
                 .coverage = .{
                     .name = name,
