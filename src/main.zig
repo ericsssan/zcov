@@ -45,6 +45,7 @@ const json_report = @import("report/json.zig");
 const cobertura_report = @import("report/cobertura.zig");
 const github_report = @import("report/github.zig");
 const orchestrator = @import("build_orchestrator.zig");
+const stale = @import("stale.zig");
 const test_blocks = @import("test_blocks.zig");
 const gaps = @import("gaps.zig");
 /// Line coverage fell short of --fail-under.
@@ -374,7 +375,7 @@ fn cmdTest(
 
         // Report first, then pass a test failure on: the coverage of the tests
         // that did run is still worth having, and CI must still go red.
-        const outcome = try generateReport(gpa, io, run_result.zcov_files, &missing, &opts);
+        const outcome = try generateReport(gpa, io, run_result.zcov_files, &missing, &opts, .own_run);
         if (test_code != 0) {
             std.debug.print(
                 "zig-cov: tests failed (zig build test exit code {d}); the report covers the tests that ran\n",
@@ -460,7 +461,7 @@ fn cmdReport(gpa: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !
     defer missing.deinit();
     std.debug.print("zig-cov: note: report cannot tell whether these files are all of a run's coverage\n", .{});
     try missing.add(.completeness_unknown, "report sees only the .zcov files it is given", .{});
-    const code = (try generateReport(gpa, io, zcov_files, &missing, &opts)).exitCode();
+    const code = (try generateReport(gpa, io, zcov_files, &missing, &opts, .given)).exitCode();
     try writeStatusFile(io, &opts, &missing, null);
     if (code != 0) std.process.exit(code);
 }
@@ -484,6 +485,10 @@ const Outcome = enum {
     }
 };
 
+/// Where the captures came from: this run, or files the caller chose, which
+/// may be left from an earlier build (see stale.zig).
+const Captures = enum { own_run, given };
+
 /// The caller decides the exit code from the outcome.
 fn generateReport(
     gpa: std.mem.Allocator,
@@ -492,6 +497,7 @@ fn generateReport(
     /// What is already known to be missing; resolving adds to it.
     missing: *gaps.List,
     opts: *const Opts,
+    captures: Captures,
 ) !Outcome {
     var builder = coverage.Builder.init(gpa);
     defer builder.deinit();
@@ -516,8 +522,10 @@ fn generateReport(
     defer test_lines.deinit();
     const tests: ?*test_blocks.Lines = if (opts.exclude_tests) &test_lines else null;
 
+    const check: ?SourceCheck = if (captures == .given) .{ .project = project_abs } else null;
+
     for (zcov_files) |zcov_path| {
-        processZcovFile(gpa, io, zcov_path, &builder, filter, tests, missing) catch |err| {
+        processZcovFile(gpa, io, zcov_path, &builder, filter, tests, missing, check) catch |err| {
             // A partly filtered report would be wrong, not just incomplete.
             if (err == error.TestSourceUnreadable) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
@@ -529,12 +537,22 @@ fn generateReport(
         };
     }
 
+    const left_out = for (missing.items.items) |gap| {
+        if (gap.kind == .stale_capture) break true;
+    } else false;
+    if (left_out) std.debug.print(
+        "zig-cov: delete old .zcov files and run the tests again; if a source was only touched, clear .zig-cache first\n",
+        .{},
+    );
+
     var cov_data = try builder.build();
     defer cov_data.deinit();
 
     if (cov_data.files.len == 0) {
         const filtering = opts.include.items.len > 0 or opts.exclude.items.len > 0 or opts.exclude_tests or project_prefix != null;
-        if (filtering) {
+        if (left_out) {
+            std.debug.print("zig-cov: nothing left to report without the captures left out above\n", .{});
+        } else if (filtering) {
             std.debug.print("zig-cov: no files to report after filtering — adjust --include/--exclude/--exclude-tests/--project\n", .{});
         } else {
             std.debug.print("zig-cov: no coverage data could be resolved\n", .{});
@@ -684,9 +702,51 @@ fn writeReport(
     if (opts.fail_under == 0 or pct >= opts.fail_under) return .pass;
     std.debug.print(
         "zig-cov: line coverage {d:.1}% is below --fail-under={d:.1}%\n",
-        .{ pct, opts.fail_under },
+        .{ coverage.shownPercent(cov_data.summary.lines_hit, cov_data.summary.lines_found, 1), opts.fail_under },
     );
     return .below_threshold;
+}
+
+const SourceCheck = struct {
+    /// Sources under it are checked whether or not the report includes them:
+    /// an edit to one changes what the others run.
+    project: ?[]const u8,
+};
+
+/// Warn that a capture is not used, and record the gap.
+fn leaveOut(missing: *gaps.List, zcov_path: []const u8, comptime why: []const u8, args: anytype) !void {
+    std.debug.print("zig-cov: warning: leaving out '{s}': " ++ why ++ "\n", .{zcov_path} ++ args);
+    try missing.add(.stale_capture, "{s}: " ++ why, .{zcov_path} ++ args);
+}
+
+const ChangedSource = struct { path: []const u8, change: stale.Change };
+
+/// The first source of the binary that changed since it was built. The path is
+/// borrowed from `analysis`.
+fn changedSource(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    bin_path: []const u8,
+    analysis: *const resolver.Analysis,
+    filter: PathFilter,
+    check: SourceCheck,
+) !?ChangedSource {
+    const binary = std.Io.Dir.cwd().statFile(io, bin_path, .{}) catch return null;
+    const own: PathFilter = .{ .project_prefix = check.project, .include = &.{}, .exclude = &.{} };
+
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(gpa);
+    for ([_]@TypeOf(analysis.blocks){ analysis.blocks, analysis.coverable }) |locations| {
+        for (locations) |loc| {
+            if (loc.line == 0 or !stale.isEditable(loc.file)) continue;
+            if ((try seen.getOrPut(gpa, loc.file)).found_existing) continue;
+            if (!filter.accept(loc.file) and !own.accept(loc.file)) continue;
+            if (stale.sourceChange(io, loc.file, binary.mtime.nanoseconds)) |change| {
+                return .{ .path = loc.file, .change = change };
+            }
+        }
+    }
+    return null;
 }
 
 fn processZcovFile(
@@ -697,6 +757,8 @@ fn processZcovFile(
     filter: PathFilter,
     tests: ?*test_blocks.Lines,
     missing: *gaps.List,
+    /// Set to check that the capture is from the build on disk.
+    check: ?SourceCheck,
 ) !void {
     var data = try zcov_format.read(gpa, io, zcov_path);
     defer data.deinit();
@@ -704,6 +766,10 @@ fn processZcovFile(
     if (data.pcs.len == 0) return;
 
     std.debug.print("zig-cov: resolving {d} PCs from {s}...\n", .{ data.pcs.len, data.bin_path });
+
+    if (check != null and stale.binaryReplaced(io, zcov_path, data.bin_path)) {
+        return leaveOut(missing, zcov_path, "its test binary was rebuilt after it was written", .{});
+    }
 
     var analysis = try resolver.analyze(
         gpa,
@@ -714,6 +780,16 @@ fn processZcovFile(
         data.counts,
     );
     defer analysis.deinit();
+
+    if (analysis.counters_len) |len| if (len != data.pcs.len) {
+        return leaveOut(missing, zcov_path, "it has {d} blocks and its test binary {d}", .{ data.pcs.len, len });
+    };
+    if (check) |c| if (try changedSource(gpa, io, data.bin_path, &analysis, filter, c)) |found| {
+        return leaveOut(missing, zcov_path, "{s} {s}", .{ found.path, switch (found.change) {
+            .newer => "changed after its test binary was built",
+            .unreadable => "is gone or cannot be read, and its test binary was built from it",
+        } });
+    };
 
     if (analysis.unreadable_line_tables != 0) {
         std.debug.print(
@@ -899,8 +975,8 @@ test "parse opts - everything after -- is passed through untouched" {
 test "parse opts - a full command line" {
     const alloc = std.testing.allocator;
     var opts = try parseOpts(alloc, &.{
-        "--format=cobertura", "--output=out.xml",  "--fail-under=42.5",
-        "--color=off",        "--project=/srv/p",  "--include=src/",
+        "--format=cobertura", "--output=out.xml",    "--fail-under=42.5",
+        "--color=off",        "--project=/srv/p",    "--include=src/",
         "--exclude=/std/",    "--max-annotations=3",
     });
     defer opts.deinit(alloc);
@@ -1085,6 +1161,62 @@ test "fail-under applies to github" {
     try expectFailUnder(.github);
 }
 
+/// What every format prints for `hit` of 100000 lines.
+fn expectShown(hit: u32, never: []const []const u8, shown: []const []const u8) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const found = 100_000;
+    const lines = try gpa.alloc(coverage.LineCoverage, found);
+    defer gpa.free(lines);
+    for (lines, 1..) |*l, n| l.* = .{ .line = @intCast(n), .hit_count = @intFromBool(n <= hit) };
+    var files = [_]coverage.FileCoverage{.{ .path = "/nonexistent/zig-cov-test/x.zig", .lines = lines, .functions = &.{} }};
+    const data: coverage.CoverageData = .{
+        .allocator = gpa,
+        .files = &files,
+        .summary = .{ .lines_found = found, .lines_hit = hit, .functions_found = 0, .functions_hit = 0 },
+    };
+
+    const formats = [_]Format{ .summary, .github, .json, .cobertura, .html, .html_pages };
+    for (formats, shown) |format, want| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(dir);
+        const out_path = try std.fs.path.join(gpa, &.{ dir, "out" });
+        defer gpa.free(out_path);
+        var stdout = std.Io.Writer.Allocating.init(gpa);
+        defer stdout.deinit();
+        const opts: Opts = .{ .format = format, .output = out_path, .color = false };
+        _ = try writeReport(gpa, io, &stdout.writer, &data, &opts, null);
+
+        const file: ?[]u8 = switch (format) {
+            .summary, .github => null,
+            .html_pages => try tmp.dir.readFileAlloc(io, "out/index.html", gpa, .limited(64 << 20)),
+            else => try tmp.dir.readFileAlloc(io, "out", gpa, .limited(64 << 20)),
+        };
+        defer if (file) |f| gpa.free(f);
+        const text = file orelse stdout.written();
+        try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
+        for (never) |bad| try std.testing.expect(std.mem.indexOf(u8, text, bad) == null);
+    }
+}
+
+test "no format prints 100% unless every line was covered" {
+    try expectShown(99_999, &.{ "100.0% ", "100.0%<", "Coverage 100", "\"line_percent\": 100", "line-rate=\"1.0000\"" }, &.{
+        "99.9% (99999/100000)",     "::notice::Coverage 99.9% ",
+        "\"line_percent\": 99.99,", "line-rate=\"0.9999\"",
+        "<span>99.9%</span>",       "99.9% (99999/100000)</td>",
+    });
+}
+
+test "no format prints 0% when a line was covered" {
+    try expectShown(1, &.{ " 0.0% ", ">0.0%", "Coverage 0.0%", "\"line_percent\": 0.00", "line-rate=\"0.0000\"" }, &.{
+        "0.1% (1/100000)",         "::notice::Coverage 0.1% ",
+        "\"line_percent\": 0.01,", "line-rate=\"0.0001\"",
+        "<span>0.1%</span>",       "0.1% (1/100000)</td>",
+    });
+}
+
 test "zig-cov's own failure code is distinct from the pass-through codes" {
     try std.testing.expectEqual(@as(u8, 125), exit_error);
     try std.testing.expectEqual(exit_error, Outcome.no_data.exitCode());
@@ -1095,5 +1227,6 @@ test "zig-cov's own failure code is distinct from the pass-through codes" {
 test {
     _ = orchestrator;
     _ = test_blocks;
+    _ = stale;
     _ = gaps;
 }

@@ -631,6 +631,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("PASS [{d}] --status-file and --fail-under say when another target went unmeasured or unchecked\n", .{step});
 
     try checkReportStatus(gpa, io, cli, zcov_dir, zcov_files[0]);
+    try checkStaleCaptures(gpa, io, init.environ_map, cli, zcov_dir);
     step += 1;
     std.debug.print("PASS [{d}] report says completeness is unknown, and counts what it cannot read\n", .{step});
 
@@ -845,7 +846,12 @@ fn checkReportStatus(
     const cwd = std.Io.Dir.cwd();
     const original = try cwd.readFileAlloc(io, data.bin_path, gpa, .limited(256 << 20));
     defer gpa.free(original);
-    defer cwd.writeFile(io, .{ .sub_path = data.bin_path, .data = original }) catch {};
+    // `report` leaves out a capture older than its binary.
+    const built = (try cwd.statFile(io, data.bin_path, .{})).mtime;
+    defer {
+        cwd.writeFile(io, .{ .sub_path = data.bin_path, .data = original }) catch {};
+        setModified(io, data.bin_path, built) catch {};
+    }
     const damaged = try gpa.dupe(u8, original);
     defer gpa.free(damaged);
 
@@ -860,6 +866,7 @@ fn checkReportStatus(
         std.mem.writeInt(u16, damaged[version..][0..2], 0xff, .little);
         defer @memcpy(damaged[version..][0..2], original[version..][0..2]);
         try cwd.writeFile(io, .{ .sub_path = data.bin_path, .data = damaged });
+        try setModified(io, data.bin_path, built);
 
         try cwd.deleteFile(io, status_path);
         const result = try std.process.run(gpa, io, .{ .argv = &argv });
@@ -872,6 +879,84 @@ fn checkReportStatus(
         return;
     }
     fail("report: no damaged line table was reported");
+}
+
+fn setModified(io: std.Io, path: []const u8, time: std.Io.Timestamp) !void {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = time } });
+}
+
+/// `report` on captures of one copy of the sample: of two test binaries built
+/// from the same sources, then with one left from before an edit, with a binary
+/// replaced after its capture, and with a source gone.
+fn checkStaleCaptures(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent_env: *std.process.Environ.Map,
+    cli: []const u8,
+    temp_dir: []const u8,
+) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = std.Io.Dir.cwd();
+
+    const project = try std.fs.path.join(arena, &.{ temp_dir, "stale" });
+    try copyProject(gpa, io, build_options.sample_dir, project, &.{ "build.zig", "src/math.zig", "src/root.zig" });
+    const project_arg = try std.fmt.allocPrint(arena, "--project={s}", .{project});
+
+    var captures: [3][]const u8 = undefined;
+    for (&captures, [_][]const u8{ "first", "second", "edited" }, 0..) |*capture, tag, i| {
+        if (i == 2) {
+            const math = try std.fs.path.join(arena, &.{ project, "src/math.zig" });
+            const source = try cwd.readFileAlloc(io, math, arena, .limited(1 << 20));
+            try cwd.writeFile(io, .{ .sub_path = math, .data = try std.mem.concat(arena, u8, &.{ "// edited\n", source }) });
+        }
+        const out = try std.fs.path.join(arena, &.{ temp_dir, try std.fmt.allocPrint(arena, "stale-{s}", .{tag}) });
+        try cwd.createDirPath(io, out);
+        try runWithCoverage(gpa, io, parent_env, project, out, tag, &.{});
+        const found = try collectZcovFiles(arena, io, out);
+        check(found.len == 1, "stale: expected one capture per run");
+        capture.* = found[0];
+        if (i == 1) {
+            const result = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", "--fail-under=1", project_arg, captures[0], captures[1] } });
+            check(result.term == .exited and result.term.exited == 0, "stale: two test binaries of the same sources must merge");
+            check(!contains(result.stderr, "leaving out"), "stale: nothing to leave out before the edit");
+        }
+    }
+
+    const mixed = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", "--format=lcov", "--fail-under=1", project_arg, captures[0], captures[2] } });
+    check(mixed.term == .exited and mixed.term.exited == 1, "stale: a capture from before an edit must fail --fail-under");
+    check(contains(mixed.stderr, "math.zig changed after its test binary was built"), "stale: the edited source must be named");
+    const alone = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", "--format=lcov", project_arg, captures[2] } });
+    check(std.mem.eql(u8, mixed.stdout, alone.stdout), "stale: nothing of the old capture must reach the report");
+    const old_only = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, captures[0] } });
+    check(old_only.term == .exited and old_only.term.exited == 125, "stale: with every capture left out there is nothing to report");
+
+    const fresh = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", "--fail-under=1", project_arg, captures[2] } });
+    check(fresh.term == .exited and fresh.term.exited == 0, "stale: the capture of the current sources must pass");
+
+    // As a rebuild at the same path leaves it: the binary newer than the capture.
+    var data = try zcov_format.read(gpa, io, captures[2]);
+    defer data.deinit();
+    const built = (try cwd.statFile(io, data.bin_path, .{})).mtime;
+    const written = (try cwd.statFile(io, captures[2], .{})).mtime;
+    try setModified(io, data.bin_path, .{ .nanoseconds = written.nanoseconds + std.time.ns_per_s });
+    const replaced = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, captures[2] } });
+    check(contains(replaced.stderr, "was rebuilt after it was written"), "stale: a replaced binary must be noticed");
+    try setModified(io, data.bin_path, built);
+
+    // A table of blocks of another size.
+    const short = try std.fs.path.joinZ(arena, &.{ temp_dir, "stale-short.zcov" });
+    try zcov_format.write(short, data.slide, data.bin_path, data.pcs[1..], data.counts[1..]);
+    const resized = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, short } });
+    check(contains(resized.stderr, "blocks and its test binary"), "stale: a different block count must be noticed");
+
+    try cwd.deleteFile(io, try std.fs.path.join(arena, &.{ project, "src/math.zig" }));
+    const gone = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, captures[2] } });
+    check(contains(gone.stderr, "is gone or cannot be read"), "stale: a removed source must be noticed");
+    std.debug.print("PASS report leaves out captures from another build, and merges those of this one\n", .{});
 }
 
 /// The .debug_line section of a 64-bit little-endian ELF file.

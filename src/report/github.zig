@@ -94,9 +94,10 @@ pub fn write(
 
     // Summary. Never silently truncate: say what was dropped.
     const pct = data.summary.linePercent();
+    const shown = coverage.shownPercent(data.summary.lines_hit, data.summary.lines_found, 1);
     try writer.print(
         "::notice::Coverage {d:.1}% ({d}/{d} lines)",
-        .{ pct, data.summary.lines_hit, data.summary.lines_found },
+        .{ shown, data.summary.lines_hit, data.summary.lines_found },
     );
     if (suppressed > 0) {
         try writer.print(
@@ -110,7 +111,7 @@ pub fn write(
     if (!passes) {
         try writer.print(
             "::error::Coverage {d:.1}% is below the threshold of {d:.1}%\n",
-            .{ pct, opts.fail_under },
+            .{ shown, opts.fail_under },
         );
     }
     return passes;

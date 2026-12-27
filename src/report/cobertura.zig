@@ -184,8 +184,8 @@ fn countHitLines(lines: []const coverage.LineCoverage) usize {
 /// Cobertura rates are fractions in [0,1]. An empty file counts as fully
 /// covered, matching how the other zig-cov formats report 100% of nothing.
 fn rate(hit: usize, found: usize) f64 {
-    if (found == 0) return 1.0;
-    return @as(f64, @floatFromInt(hit)) / @as(f64, @floatFromInt(found));
+    // Printed with four places, as a percentage with two.
+    return coverage.shownPercent(hit, found, 2) / 100.0;
 }
 
 /// Escape text for use in an XML attribute or element body. Control characters

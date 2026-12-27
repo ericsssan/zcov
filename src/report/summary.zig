@@ -106,7 +106,7 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
     if (data.summary.blocks_found > 0) {
         try writer.print(
             "Blocks (counters)                       {d:.1}% ({d}/{d})\n",
-            .{ data.summary.blockPercent(), data.summary.blocks_hit, data.summary.blocks_found },
+            .{ coverage.shownPercent(data.summary.blocks_hit, data.summary.blocks_found, 1), data.summary.blocks_hit, data.summary.blocks_found },
         );
     }
 
@@ -123,7 +123,7 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
     if (!passes) {
         try writer.print(
             "Coverage {d:.1}% is below the threshold of {d:.1}%\n",
-            .{ total_lpct, opts.fail_under },
+            .{ coverage.shownPercent(total_lh, total_lf, 1), opts.fail_under },
         );
     }
     return passes;
@@ -150,7 +150,7 @@ fn writePercent(
     color: bool,
 ) !void {
     var buf: [32]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "{d:.1}% ({d}/{d})", .{ pct, hit, total }) catch buf[0..0];
+    const text = std.fmt.bufPrint(&buf, "{d:.1}% ({d}/{d})", .{ coverage.shownPercent(hit, total, 1), hit, total }) catch buf[0..0];
 
     if (color) {
         const code = colorFor(pct);

@@ -221,6 +221,10 @@ const Stats = struct {
         if (self.found == 0) return 100.0;
         return @as(f64, @floatFromInt(self.hit)) / @as(f64, @floatFromInt(self.found)) * 100.0;
     }
+
+    fn shown(self: Stats) f64 {
+        return coverage.shownPercent(self.hit, self.found, 1);
+    }
 };
 
 fn lineStats(fc: *const coverage.FileCoverage) Stats {
@@ -253,7 +257,7 @@ fn writeOverview(
     try writer.writeAll("<header>\n<h1>Coverage Report</h1>\n");
     try writer.print(
         "<div class=\"overall {s}\">{d:.1}% <span>({d}/{d} lines)</span></div>\n",
-        .{ pctClass(total_pct), total_pct, data.summary.lines_hit, data.summary.lines_found },
+        .{ pctClass(total_pct), coverage.shownPercent(data.summary.lines_hit, data.summary.lines_found, 1), data.summary.lines_hit, data.summary.lines_found },
     );
 
     if (data.summary.functions_found > 0) {
@@ -284,7 +288,7 @@ fn writeOverview(
         switch (layout) {
             .single => try writer.print(
                 "<td class=\"bar {s}\"><div class=\"track\"><div class=\"fill\" style=\"width:{d:.1}%\"></div></div><span>{d:.1}%</span></td><td class=\"num\">{d}/{d}</td>",
-                .{ pctClass(lines.percent()), lines.percent(), lines.percent(), lines.hit, lines.found },
+                .{ pctClass(lines.percent()), lines.shown(), lines.shown(), lines.hit, lines.found },
             ),
             .pages => {
                 const functions = fc.functionCounts();
@@ -304,7 +308,7 @@ fn writeCoverageCell(writer: *std.Io.Writer, stats: Stats) !void {
     const pct = stats.percent();
     try writer.print(
         "<td class=\"num {s}\" data-ratio=\"{d}/{d}\">{d:.1}% ({d}/{d})</td>",
-        .{ pctClass(pct), stats.hit, stats.found, pct, stats.hit, stats.found },
+        .{ pctClass(pct), stats.hit, stats.found, stats.shown(), stats.hit, stats.found },
     );
 }
 
@@ -365,7 +369,7 @@ fn renderFile(
     try escape(writer, fc.path);
     try writer.print(
         "</h2>\n<div class=\"filepct {s}\">{d:.1}% <span>({d}/{d} lines)</span></div>\n",
-        .{ pctClass(st.percent()), st.percent(), st.hit, st.found },
+        .{ pctClass(st.percent()), st.shown(), st.hit, st.found },
     );
 
     if (fc.functions.len > 0) {

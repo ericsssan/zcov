@@ -369,6 +369,7 @@ It warns about each entry:
 
 | Kind in the status file | Class | What happened |
 |------|------|------|
+| `stale_capture` | lost | `report` left out a `.zcov` that is [not from the build on disk](#generate-a-report-from-existing-zcov-files) |
 | `unreadable_capture` | lost | A `.zcov` file cannot be read or resolved, including one whose test binary has no debug info (`strip = true`, or with the optional setup also `ReleaseSmall`) |
 | `unwritten_capture` | lost | Under `zig-cov test`, a test process could not write its `.zcov` (a full disk, a file size limit); it leaves an empty `coverage-<pid>.lost` file instead |
 | `stray_capture` | lost | A test process wrote its `.zcov` into the project directory, as happens with the optional setup when a run step calls `clearEnvironment()`. Under the wrapper, zig-cov puts its variables back into the environment of a run step that uses a test binary |
@@ -429,10 +430,27 @@ zig-cov report --format=lcov *.zcov
 coverage. `--fail-under` still judges them, and can pass on part of a run; use
 `zig-cov test` to gate a build.
 
-`report` does not detect captures from different builds. Given old and new
-`.zcov` files it merges them, and if a test binary was rebuilt at the same path
-it reads the old capture against the new binary. Pass only the files of one
-build.
+A `.zcov` file does not say which build it is from, beyond the path of its test
+binary. So that captures of an earlier build are not merged with current ones,
+`report` leaves a file out, with a warning, when:
+
+- its test binary is newer than the file (it was rebuilt at the same path);
+- its test binary has another number of blocks than the file;
+- a source the binary was built from, under `--project` or in the report, is
+  newer than the binary, or is gone.
+
+Test binaries of one build are merged as before, whatever sources they share. A
+file left out fails `--fail-under` (above 0), and with none left there is no
+report (exit 125).
+
+The last two are judged by modification time, so they can be wrong both ways:
+
+- A source that was only touched, or checked out again after the build (binaries
+  restored from a cache or an artifact), leaves its captures out. If the tests
+  do not rebuild it, clear `.zig-cache` and run them again. Files copied without
+  their times can trip the first check the same way.
+- An edit is missed if the file kept an older time, or if no code of the binary
+  comes from the edited file (one holding only constants, say).
 
 ### Options
 
