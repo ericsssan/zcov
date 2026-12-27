@@ -730,6 +730,18 @@ fn processZcovFile(
         if (loc.line != 0) break;
     } else return error.NoDebugInfo;
 
+    try recordAnalysis(builder, &data, &analysis, filter, tests);
+}
+
+/// Feed one capture's resolved records to `builder`, leaving out what `filter`
+/// rejects and, with `tests`, what lies in a test.
+fn recordAnalysis(
+    builder: *coverage.Builder,
+    data: *const zcov_format.ZcovData,
+    analysis: *const resolver.Analysis,
+    filter: PathFilter,
+    tests: ?*test_blocks.Lines,
+) !void {
     if (tests) |t| t.setBinary(data.bin_path);
 
     // Coverable lines first (establish misses), then hits (upgrade to executed).
@@ -783,6 +795,64 @@ fn processZcovFile(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "--exclude-tests leaves test lines out of blocks and unsettled lines" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "fn f() void {}\ntest {\n    f();\n}\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "a.zig", gpa);
+    defer gpa.free(path);
+
+    // Line 1 is outside the test and line 3 inside it.
+    var locations = [_]resolver.ResolvedLocation{
+        .{ .file = path, .line = 1, .column = 1 },
+        .{ .file = path, .line = 3, .column = 1 },
+    };
+    var pcs = [_]u64{ 0x10, 0x20 };
+    var counts = [_]u8{ 0, 1 };
+    var bin_path = "/nonexistent/zig-cov-test/bin".*;
+    const data: zcov_format.ZcovData = .{ .slide = 0, .bin_path = &bin_path, .pcs = &pcs, .counts = &counts, .allocator = gpa };
+    const analysis: resolver.Analysis = .{
+        .hits = &.{},
+        .coverable = &.{},
+        .blocks = &locations,
+        .unsettled = &locations,
+        .allocator = gpa,
+    };
+    const filter: PathFilter = .{ .project_prefix = null, .include = &.{}, .exclude = &.{} };
+    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .io = io };
+    defer test_lines.deinit();
+
+    for ([_]?*test_blocks.Lines{ null, &test_lines }) |tests| {
+        var builder = coverage.Builder.init(gpa);
+        defer builder.deinit();
+        try recordAnalysis(&builder, &data, &analysis, filter, tests);
+        var cov = try builder.build();
+        defer cov.deinit();
+        const all = tests == null;
+        try std.testing.expectEqual(@as(u32, if (all) 2 else 1), cov.summary.blocks_found);
+        // The block that ran is the one in the test.
+        try std.testing.expectEqual(@as(u32, if (all) 1 else 0), cov.summary.blocks_hit);
+        try std.testing.expectEqual(@as(u32, if (all) 2 else 1), cov.summary.lines_unsettled);
+    }
+
+    // A source that cannot be read stops the report at whichever filter meets
+    // it first, rather than letting its lines through.
+    var gone = [_]resolver.ResolvedLocation{.{ .file = "/nonexistent/zig-cov-test/a.zig", .line = 1, .column = 1 }};
+    for ([_]resolver.Analysis{
+        .{ .hits = &.{}, .coverable = &.{}, .blocks = &gone, .allocator = gpa },
+        .{ .hits = &.{}, .coverable = &.{}, .blocks = &.{}, .unsettled = &gone, .allocator = gpa },
+    }) |unreadable| {
+        var builder = coverage.Builder.init(gpa);
+        defer builder.deinit();
+        var one = data;
+        one.pcs = pcs[0..unreadable.blocks.len];
+        one.counts = counts[0..unreadable.blocks.len];
+        try std.testing.expectError(error.TestSourceUnreadable, recordAnalysis(&builder, &one, &unreadable, filter, &test_lines));
+    }
+}
 
 test "parse opts - format lcov" {
     const alloc = std.testing.allocator;
