@@ -76,6 +76,24 @@ test shownPercent {
     try expect(@as(f64, 100), shownPercent(0, 0, 1));
 }
 
+/// A --fail-under threshold as printed: with one decimal place, or with all
+/// its digits where that would round it.
+pub const Threshold = struct {
+    value: f64,
+
+    pub fn format(t: Threshold, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (@round(t.value * 10) / 10 == t.value) return writer.print("{d:.1}", .{t.value});
+        try writer.print("{d}", .{t.value});
+    }
+};
+
+test Threshold {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("80.0 99.9 99.96", try std.fmt.bufPrint(&buf, "{f} {f} {f}", .{
+        Threshold{ .value = 80 }, Threshold{ .value = 99.9 }, Threshold{ .value = 99.96 },
+    }));
+}
+
 pub const Summary = struct {
     lines_found: u32,
     lines_hit: u32,

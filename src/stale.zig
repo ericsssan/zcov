@@ -24,9 +24,26 @@ pub fn binaryReplaced(io: std.Io, zcov_path: []const u8, bin_path: []const u8) b
 
 /// Whether `path` names a source that can be edited: not something Zig wrote
 /// into a cache, which is never changed in place and may since be deleted.
+///
+/// A cache may have any name, so its `o/<hash>` and `tmp/<hash>` directories
+/// are told by their hashes. The path the debug info gives for a generated
+/// source need not exist: a cache inside the project is repeated after the
+/// source's directory.
 pub fn isEditable(path: []const u8) bool {
-    return std.fs.path.isAbsolute(path) and
-        std.mem.indexOf(u8, path, "/.zig-cache/o/") == null;
+    if (!std.fs.path.isAbsolute(path)) return false;
+    var parent: []const u8 = "";
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| : (parent = part) {
+        if (std.mem.eql(u8, parent, "o") and isHex(part, 32)) return false;
+        if (std.mem.eql(u8, parent, "tmp") and isHex(part, 16)) return false;
+    }
+    return true;
+}
+
+fn isHex(text: []const u8, len: usize) bool {
+    if (text.len != len) return false;
+    for (text) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
 }
 
 pub const Change = enum { newer, unreadable };
@@ -83,6 +100,13 @@ test "a source edited or removed after the build is a change" {
 
 test "sources in a Zig cache are not checked" {
     try std.testing.expect(isEditable("/proj/src/a.zig"));
-    try std.testing.expect(!isEditable("/proj/.zig-cache/o/abc/options.zig"));
+    try std.testing.expect(!isEditable("/proj/.zig-cache/o/0fd66142b7b8fdae7aeca103fecaa5b1/options.zig"));
     try std.testing.expect(!isEditable("std/mem.zig"));
+    // A cache under another name.
+    try std.testing.expect(!isEditable("/proj/src/.cache/o/0fd66142b7b8fdae7aeca103fecaa5b1/gen.zig"));
+    try std.testing.expect(!isEditable("/proj/.cache/tmp/e48c2232a9e53650/.cache/tmp/e48c2232a9e53650/a.zig"));
+    // A project that is itself inside a cache is checked.
+    try std.testing.expect(isEditable("/proj/.zig-cache/copy/src/a.zig"));
+    try std.testing.expect(isEditable("/proj/src/o/a.zig"));
+    try std.testing.expect(isEditable("/proj/tmp/a.zig"));
 }

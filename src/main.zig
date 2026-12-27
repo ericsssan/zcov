@@ -541,7 +541,7 @@ fn generateReport(
         if (gap.kind == .stale_capture) break true;
     } else false;
     if (left_out) std.debug.print(
-        "zig-cov: delete old .zcov files and run the tests again; if a source was only touched, clear .zig-cache first\n",
+        "zig-cov: delete old .zcov files, clear .zig-cache and run the tests again (a cached test run writes none)\n",
         .{},
     );
 
@@ -574,8 +574,8 @@ fn generateReport(
 fn withGaps(outcome: Outcome, count: usize, fail_under: f64) Outcome {
     if (count == 0 or fail_under == 0) return outcome;
     std.debug.print(
-        "zig-cov: --fail-under={d:.1}% not met: the run is not known to be complete ({d} gap(s), see above)\n",
-        .{ fail_under, count },
+        "zig-cov: --fail-under={f}% not met: the run is not known to be complete ({d} gap(s), see above)\n",
+        .{ coverage.Threshold{ .value = fail_under }, count },
     );
     return .below_threshold;
 }
@@ -701,8 +701,8 @@ fn writeReport(
     const pct = cov_data.summary.linePercent();
     if (opts.fail_under == 0 or pct >= opts.fail_under) return .pass;
     std.debug.print(
-        "zig-cov: line coverage {d:.1}% is below --fail-under={d:.1}%\n",
-        .{ coverage.shownPercent(cov_data.summary.lines_hit, cov_data.summary.lines_found, 1), opts.fail_under },
+        "zig-cov: line coverage {d:.1}% is below --fail-under={f}%\n",
+        .{ coverage.shownPercent(cov_data.summary.lines_hit, cov_data.summary.lines_found, 1), coverage.Threshold{ .value = opts.fail_under } },
     );
     return .below_threshold;
 }

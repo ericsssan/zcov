@@ -95,10 +95,14 @@ pub fn write(
     // Summary. Never silently truncate: say what was dropped.
     const pct = data.summary.linePercent();
     const shown = coverage.shownPercent(data.summary.lines_hit, data.summary.lines_found, 1);
-    try writer.print(
-        "::notice::Coverage {d:.1}% ({d}/{d} lines)",
-        .{ shown, data.summary.lines_hit, data.summary.lines_found },
-    );
+    if (data.summary.lines_found == 0) {
+        try writer.writeAll("::notice::Coverage - (0/0 lines)");
+    } else {
+        try writer.print(
+            "::notice::Coverage {d:.1}% ({d}/{d} lines)",
+            .{ shown, data.summary.lines_hit, data.summary.lines_found },
+        );
+    }
     if (suppressed > 0) {
         try writer.print(
             "; {d} more uncovered region{s} not annotated (limit {d})",
@@ -110,8 +114,8 @@ pub fn write(
     const passes = opts.fail_under == 0 or pct >= opts.fail_under;
     if (!passes) {
         try writer.print(
-            "::error::Coverage {d:.1}% is below the threshold of {d:.1}%\n",
-            .{ shown, opts.fail_under },
+            "::error::Coverage {d:.1}% is below the threshold of {f}%\n",
+            .{ shown, coverage.Threshold{ .value = opts.fail_under } },
         );
     }
     return passes;

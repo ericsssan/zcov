@@ -441,14 +441,19 @@ binary. So that captures of an earlier build are not merged with current ones,
 
 Test binaries of one build are merged as before, whatever sources they share. A
 file left out fails `--fail-under` (above 0), and with none left there is no
-report (exit 125).
+report (exit 125). Not every earlier build is told apart: a capture from a build
+that differs only in options, `build.zig` or dependencies is still merged. Delete
+old `.zcov` files before collecting new ones. Sources in a Zig cache, such as
+generated files, are not checked.
 
 The last two are judged by modification time, so they can be wrong both ways:
 
 - A source that was only touched, or checked out again after the build (binaries
-  restored from a cache or an artifact), leaves its captures out. If the tests
-  do not rebuild it, clear `.zig-cache` and run them again. Files copied without
-  their times can trip the first check the same way.
+  restored from a cache or an artifact), leaves its captures out. So does a file
+  that a build writes into the source tree again, as `addUpdateSourceFiles`
+  does. Delete the old `.zcov` files, clear `.zig-cache` and run the tests again:
+  a cached test run writes no new ones. Files copied without their times can
+  trip the first check the same way.
 - An edit is missed if the file kept an older time, or if no code of the binary
   comes from the edited file (one holding only constants, say).
 
@@ -695,7 +700,7 @@ aarch64. On macOS runners it uses the cross-compiled macOS archives, which are
 | `annotate` | `auto` | `auto` annotates on pull request events; `true` or `false` |
 | `max-annotations` | `10` | Cap on annotations (`0` = no cap) |
 
-Outputs: `line-percent` (rounded down), `lines-hit`, `lines-found` and
+Outputs: `line-percent` (rounded down, but at least 0.1 when any line ran), `lines-hit`, `lines-found` and
 `report`, the report file's path. None is set if the tests did not all build and
 pass; the job summary then says the run was partial and gives no figures.
 
