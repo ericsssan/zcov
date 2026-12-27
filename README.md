@@ -566,9 +566,10 @@ both hit and missed, and instances hit by different binaries can be counted once
 Some different functions get the same name with no number, such as a method of
 a helper type declared inside a generic type function, or of a type declared in
 a loop. zig-cov finds these in the source: a function in a local type that
-refers to a local name of a generic function or of a loop around it. They are
-counted like generic instances, and so is every function of a source file that
-cannot be read when the report is made.
+refers to a local name of a generic or `inline` function, or of a loop or
+`inline` switch prong around it. They are counted like generic instances, and so
+is every function of a source file that cannot be read or parsed when the report
+is made.
 
 Functions without an identifiable entry counter and inline instances are
 unmeasured. Inline instances are listed at their DWARF call sites. LCOV

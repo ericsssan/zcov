@@ -1435,7 +1435,7 @@ fn freeFunctions(allocator: std.mem.Allocator, functions: []ResolvedFunction) vo
 }
 
 /// Source path -> `branches.copiedFunctionLines` of that file; null when it
-/// cannot be read.
+/// cannot be read or does not parse.
 const CopiedLines = struct {
     io: std.Io,
     arena: std.mem.Allocator,
