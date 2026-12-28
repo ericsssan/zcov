@@ -509,10 +509,14 @@ Alongside the line figures, `zig-cov` reports:
 Blocks (counters)                       62.5% (5/8)
 ```
 
-This is what the counters recorded — how many instrumented basic blocks
-executed — with no line attribution in between. Blocks are attributed to files
-by their own address, so the same `--include`/`--exclude` filtering applies.
-It involves no inference, but it is not exact either:
+This counts instrumented block addresses per test binary and shows how many
+recorded a hit. Repeated captures of the same binary combine hits for each
+address. When two binaries each compile a copy of the same source function,
+each copy contributes its own blocks. Counting those shared blocks once across
+binaries remains open in [#70](https://github.com/ericsssan/zcov/issues/70).
+
+Blocks are attributed to files by their own address, so the same
+`--include`/`--exclude` filtering applies. The counters have a few limitations:
 
 - The counters are 8 bits wide and wrap at 256, so a block that ran a multiple
   of 256 times reads as not executed.
@@ -528,6 +532,9 @@ ordinary code — a function whose every line executes but which never fails
 reports 2/9 blocks. That is not a bug; those branches genuinely never ran. Use
 line coverage to ask "did I execute this code", and block coverage to ask "did I
 exercise its paths".
+
+`--fail-under` uses line coverage. A positive threshold also requires the
+run to satisfy the [completeness rules](#incomplete-runs).
 
 ## JSON format
 
