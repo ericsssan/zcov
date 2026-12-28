@@ -491,7 +491,10 @@ included, pass `--include=.zig`.
 
 `--exclude-tests` leaves out every line of a `test` declaration, from the `test`
 keyword to its closing brace, in every format and in `--fail-under`. Functions
-and blocks located there are left out too. Code that a test calls but that is
+and blocks located there are left out too. It works by line, so code on the same
+line as the `test` keyword or the closing brace is left out with the test. Only
+`.zig` files are filtered. A `test` with no closing brace gets a warning and is
+not left out. Code that a test calls but that is
 declared outside a `test` block, such as a top-level helper, is still counted;
 use `--exclude` for whole files of test code. The sources are read when the
 report is made, so they must be present and unchanged since the tests were
@@ -586,11 +589,14 @@ report counts as many hit as the one binary that hit the most, and every miss
 of every binary. So for these the function figure errs low: an instance run by one test binary and only compiled into another is listed as
 both hit and missed, and instances hit by different binaries can be counted once.
 
-It can still be higher than the truth where two different functions get the same
-name with no number to tell them apart, such as a method of a helper type
-declared inside a generic type function, or of a type declared in each pass of a
-comptime loop. Those are counted as one function across binaries, so one that
-ran in one binary hides one that never ran in another.
+Some different functions get the same name with no number, such as a method of
+a helper type declared inside a generic type function, or of a type declared in
+a loop. zig-cov finds these in the source: a function in a local type that
+refers to a local name of a generic function, or of a loop or `inline` switch
+prong around it, or to a parameter, capture or `var` of any other function
+around it, or a constant computed from one. They are counted like generic
+instances, and so is every function of a source file that cannot be read or
+parsed when the report is made.
 
 Functions without an identifiable entry counter and inline instances are
 unmeasured. Inline instances are listed at their DWARF call sites. LCOV

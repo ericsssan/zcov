@@ -478,6 +478,14 @@ pub fn main(init: std.process.Init) !void {
         check(contains(generics, "FNF:3\nFNH:2\n"), "two-binaries: expected pick once and two instances of val, one of them missed");
         check(contains(generics, "FNDA:1,g.pick\n"), "two-binaries: the instance both binaries run must be listed once");
         check(std.mem.count(u8, generics, "FNDA:0,g.val") == 1 and std.mem.count(u8, generics, "FNDA:1,g.val") == 1, "two-binaries: the instance that never ran must stay a miss");
+        const local = lcovRecord(text, "src/local.zig");
+        for ([_][]const u8{ "local.Wrap.Helper.get", "local.pass.S.add" }) |name| {
+            var ran: [64]u8 = undefined;
+            var missed: [64]u8 = undefined;
+            check(contains(local, try std.fmt.bufPrint(&ran, "FNDA:1,{s}\n", .{name})) and
+                contains(local, try std.fmt.bufPrint(&missed, "FNDA:0,{s}#2\n", .{name})), "two-binaries: a local type's function that never ran was hidden by another binary's");
+        }
+        check(std.mem.count(u8, local, "Wrap.Plain.one") == 2, "two-binaries: a local type that captures nothing has one function");
         const shared = lcovRecord(text, "src/sub/x.zig");
         check(std.mem.count(u8, shared, "x.foo\n") == 2 and !contains(shared, "sub.x.foo"), "two-binaries: a function under two module paths must be listed once");
     }
@@ -1595,6 +1603,7 @@ fn recordFunction(builder: *coverage_mod.Builder, binary: []const u8, f: resolve
         .binary = binary,
         .address = f.address,
         .decl_name = f.decl_name,
+        .copied = f.copied,
         .coverage = f.coverage,
     });
 }

@@ -14,8 +14,9 @@ pub const Span = struct {
 };
 
 /// Spans of every test declaration in `source`, in source order. A test whose
-/// closing brace is missing yields no span. Caller owns the result.
-pub fn find(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
+/// closing brace is missing yields no span; `unclosed` is set to the line of its
+/// `test` keyword. Caller owns the result.
+pub fn find(gpa: std.mem.Allocator, source: [:0]const u8, unclosed: *?u32) ![]Span {
     var out: std.ArrayList(Span) = .empty;
     errdefer out.deinit(gpa);
 
@@ -50,6 +51,7 @@ pub fn find(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
         }
     }
 
+    unclosed.* = start;
     return out.toOwnedSlice(gpa);
 }
 
@@ -85,9 +87,10 @@ pub const Lines = struct {
 
     /// A file that cannot be read is an error: its test lines would otherwise
     /// be counted although the user asked for them to be left out. Line 0
-    /// (unknown) is in no test.
+    /// (unknown) is in no test, and neither is any line of a file that is not
+    /// Zig source.
     pub fn contains(self: *Lines, path: []const u8, line: u32) !bool {
-        if (line == 0) return false;
+        if (line == 0 or !std.mem.endsWith(u8, path, ".zig")) return false;
         const file = self.files.getPtr(path) orelse try self.load(path);
         // The tests of an edited file may not be where they were when the
         // binary was built, so code outside them could be left out.
@@ -122,20 +125,28 @@ pub const Lines = struct {
             std.debug.print("zig-cov: --exclude-tests: cannot read '{s}': {t}\n", .{ path, err });
             return error.TestSourceUnreadable;
         };
-        const spans = try find(self.gpa, source);
+        var unclosed: ?u32 = null;
+        const spans = try find(self.gpa, source, &unclosed);
         errdefer self.gpa.free(spans);
         const key = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(key);
         const entry = try self.files.getOrPut(self.gpa, key);
         entry.value_ptr.* = .{ .spans = spans, .modified = stat.mtime };
+        // Printed once: each file is loaded once.
+        if (unclosed) |line| std.debug.print(
+            "zig-cov: warning: --exclude-tests: '{s}': the test at line {d} has no closing brace, so it is not left out\n",
+            .{ path, line },
+        );
         return entry.value_ptr;
     }
 };
 
 fn expectSpans(source: [:0]const u8, expected: []const Span) !void {
-    const spans = try find(std.testing.allocator, source);
+    var unclosed: ?u32 = null;
+    const spans = try find(std.testing.allocator, source, &unclosed);
     defer std.testing.allocator.free(spans);
     try std.testing.expectEqualSlices(Span, expected, spans);
+    try std.testing.expectEqual(null, unclosed);
 }
 
 test "named, unnamed and declaration tests" {
@@ -204,8 +215,12 @@ test "`test` as a field or declaration name, in a comment or a string" {
     , &.{});
 }
 
-test "an unclosed test yields no span" {
-    try expectSpans("test {\n    if (true) {\n", &.{});
+test "an unclosed test yields no span, and its line is given" {
+    var unclosed: ?u32 = null;
+    const spans = try find(std.testing.allocator, "test {}\n\ntest {\n    if (true) {}\n", &unclosed);
+    defer std.testing.allocator.free(spans);
+    try std.testing.expectEqualSlices(Span, &.{.{ .start_line = 1, .end_line = 1 }}, spans);
+    try std.testing.expectEqual(3, unclosed);
 }
 
 test "Lines answers by line, and fails on a file it cannot read" {
@@ -239,4 +254,32 @@ test "Lines notes a source modified after the test binary was built" {
     lines.built = .{ .nanoseconds = 0 };
     _ = try lines.contains(path, 1);
     try std.testing.expect(lines.files.get(path).?.warned);
+}
+
+test "Lines fails on a missing Zig source" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+    const path = try std.fs.path.join(std.testing.allocator, &.{ dir, "gone.zig" });
+    defer std.testing.allocator.free(path);
+
+    var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    defer lines.deinit();
+    try std.testing.expectError(error.TestSourceUnreadable, lines.contains(path, 1));
+}
+
+test "Lines leaves out nothing from a file that is not Zig source" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A C function named `test` would otherwise start a "test".
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.c", .data = "void test(void) {\n}\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.c", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+
+    var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    defer lines.deinit();
+    try std.testing.expect(!try lines.contains(path, 1));
+    // It is not read, so it need not be there.
+    try std.testing.expect(!try lines.contains("/nonexistent/zig-cov-test/a.h", 1));
 }

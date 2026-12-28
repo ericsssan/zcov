@@ -149,7 +149,15 @@ pub const FunctionRecord = struct {
     address: ?u64,
     /// The declaration's own name, without its containers.
     decl_name: []const u8,
+    /// The source allows several functions under this name.
+    copied: bool = false,
     coverage: FunctionCoverage,
+
+    /// Whether this may be another function than one of the same name in
+    /// another test binary.
+    fn isAmbiguous(r: FunctionRecord) bool {
+        return r.copied or isAmbiguousName(r.coverage.name);
+    }
 
     fn sameAs(a: FunctionRecord, b: FunctionRecord) bool {
         if (a.coverage.start_line != b.coverage.start_line or a.address != b.address) return false;
@@ -181,7 +189,7 @@ fn numberLength(text: []const u8) usize {
 /// Whether `name` may name different functions in two test binaries, or two
 /// names one function: it carries a compiler-assigned number, or comptime
 /// arguments, which the compiler abbreviates and qualifies by module.
-fn isAmbiguous(name: []const u8) bool {
+fn isAmbiguousName(name: []const u8) bool {
     if (std.mem.indexOfScalar(u8, name, '(') != null) return true;
     for (0..name.len) |i| if (numberLength(name[i..]) > 0) return true;
     return false;
@@ -210,13 +218,12 @@ fn isQualified(long: []const u8, short: []const u8) bool {
 }
 
 /// Turn the per-binary records of one file into its functions. Errs towards
-/// fewer hit, except where distinct functions share a name that carries no
-/// number (helper types inside generic type functions), which count as one:
+/// fewer hit:
 ///
 /// - A function with an unambiguous name is one function in every binary.
-/// - Generic instances cannot be matched across binaries. Those of one
-///   declaration contribute as many hit functions as the one binary that hit
-///   the most, and every miss of every binary.
+/// - Generic instances, and functions that are `copied`, cannot be matched
+///   across binaries. Those of one declaration contribute as many hit functions
+///   as the one binary that hit the most, and every miss of every binary.
 ///
 /// Caller owns the result and its names.
 fn mergeFunctions(allocator: std.mem.Allocator, records: []const FunctionRecord) ![]FunctionCoverage {
@@ -243,11 +250,11 @@ fn mergeFunctions(allocator: std.mem.Allocator, records: []const FunctionRecord)
     // Unambiguous names.
     for (sorted) |r| {
         const count = r.coverage.hit_count orelse continue;
-        if (isAmbiguous(r.coverage.name)) continue;
+        if (r.isAmbiguous()) continue;
         var name = r.coverage.name;
         for (sorted) |other| {
             if (other.coverage.start_line != r.coverage.start_line or other.coverage.hit_count == null) continue;
-            if (!isAmbiguous(other.coverage.name) and isQualified(name, other.coverage.name)) name = other.coverage.name;
+            if (!other.isAmbiguous() and isQualified(name, other.coverage.name)) name = other.coverage.name;
         }
         for (out.items) |*f| {
             if (f.start_line != r.coverage.start_line or !std.mem.eql(u8, f.name, name)) continue;
@@ -260,7 +267,7 @@ fn mergeFunctions(allocator: std.mem.Allocator, records: []const FunctionRecord)
     var declarations: std.ArrayList(std.ArrayList(FunctionRecord)) = .empty;
     var indexes: std.StringHashMapUnmanaged(usize) = .empty;
     for (sorted) |r| {
-        if (r.coverage.hit_count == null or !isAmbiguous(r.coverage.name)) continue;
+        if (r.coverage.hit_count == null or !r.isAmbiguous()) continue;
         const key = try std.fmt.allocPrint(arena, "{d}:{s}", .{ r.coverage.start_line, try withoutNumbers(arena, r.decl_name) });
         const index = try indexes.getOrPut(arena, key);
         if (!index.found_existing) {
@@ -814,6 +821,18 @@ test "a missed instance survives another with its number" {
         testRecord("a", 1, "g.val__func_960", "val__func_960", 1),
         testRecord("b", 1, "g.val__func_960", "val__func_960", 0),
     }, 2, 1);
+}
+
+test "a copied function missed in one binary is not hidden by another's hit" {
+    var records = [_]FunctionRecord{
+        testRecord("a", 1, "g.G.H.get", "get", 1),
+        testRecord("b", 1, "g.G.H.get", "get", 0),
+    };
+    try expectFunctions(&records, 1, 1); // one function, shared
+    for (&records) |*r| r.copied = true;
+    try expectFunctions(&records, 2, 1);
+    records[1].coverage.hit_count = 1;
+    try expectFunctions(&records, 1, 1);
 }
 
 test "instances of one binary stay apart, and its runs are one" {
