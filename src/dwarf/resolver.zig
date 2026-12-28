@@ -322,9 +322,9 @@ pub fn analyze(
 
 /// A runtime address in the binary's own address space.
 pub fn vaddrOf(pc: u64, slide: i64) error{AddressSlideOutOfRange}!u64 {
-    // Optimized Mach-O binaries can leave a 1 in the PC table for a discarded
-    // block. Keep that entry unmapped when removing a positive slide.
-    if (builtin.object_format == .macho and pc == 1 and slide > 1) return 0;
+    // LLVM uses 1 for a discarded block's address. It is a placeholder in
+    // the PC table and has no virtual address to rebase.
+    if (pc == 1) return 0;
     // @abs returns an unsigned magnitude, including for the minimum i64.
     return if (slide >= 0)
         std.math.sub(u64, pc, @abs(slide)) catch error.AddressSlideOutOfRange
@@ -1729,6 +1729,11 @@ test "report binary paths must name a file" {
         defer gpa.free(path);
         try std.testing.expectError(error.InvalidBinaryFile, openBinary(io, path));
     }
+    const missing = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(missing);
+    const missing_bin = try std.fs.path.join(gpa, &.{ missing, "missing-bin" });
+    defer gpa.free(missing_bin);
+    try std.testing.expectError(error.FileNotFound, openBinary(io, missing_bin));
     const path = try tmp.dir.realPathFileAlloc(io, "test-bin", gpa);
     defer gpa.free(path);
     const binary = try openBinary(io, path);
@@ -1741,7 +1746,7 @@ test "report address slides must fit in a virtual address" {
     const min_slide = std.math.minInt(i64);
     const half = @as(u64, 1) << 63;
     try std.testing.expectEqual(max, try vaddrOf(max, 0));
-    try std.testing.expectEqual(@as(u64, 0), try vaddrOf(1, 1));
+    try std.testing.expectEqual(@as(u64, 0), try vaddrOf(2, 2));
     try std.testing.expectError(error.AddressSlideOutOfRange, vaddrOf(0, 1));
     try std.testing.expectError(error.AddressSlideOutOfRange, vaddrOf(2, 3));
     try std.testing.expectEqual(max, try vaddrOf(max - 1, -1));
@@ -1751,9 +1756,10 @@ test "report address slides must fit in a virtual address" {
     try std.testing.expectError(error.AddressSlideOutOfRange, vaddrOf(half, min_slide));
 }
 
-test "report address slides preserve discarded Mach-O PC entries" {
-    if (builtin.object_format != .macho) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(u64, 0), try vaddrOf(1, 4096));
+test "report address slides preserve discarded PC entries" {
+    for ([_]i64{ -4096, 0, 4096 }) |slide| {
+        try std.testing.expectEqual(@as(u64, 0), try vaddrOf(1, slide));
+    }
 }
 
 test "joinSourcePath resolves a relative directory against comp_dir (Linux std/compiler_rt)" {
