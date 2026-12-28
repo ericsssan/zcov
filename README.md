@@ -493,13 +493,13 @@ included, pass `--include=.zig`.
 keyword to its closing brace, in every format and in `--fail-under`. Functions
 and blocks located there are left out too. It works by line, so code on the same
 line as the `test` keyword or the closing brace is left out with the test. Only
-`.zig` files are filtered. A `test` with no closing brace gets a warning and is
-not left out. Code that a test calls but that is
-declared outside a `test` block, such as a top-level helper, is still counted;
-use `--exclude` for whole files of test code. The sources are read when the
-report is made, so they must be present and unchanged since the tests were
-built. A source modified after the test binary was built gets a warning, since
-moved `test` blocks would leave out the wrong lines.
+`.zig` files are filtered. A `test` with no closing brace gets a warning, and the
+filter keeps the lines from that test keyword to the end of the file. Code that
+a test calls but that is declared outside a `test` block, such as a top-level
+helper, is still counted. Use `--exclude` for whole files of test code. The
+sources are read when the report is made, so they must be present and unchanged
+since the tests were built. A source modified after the test binary was built
+gets a warning, since moved `test` blocks would leave out the wrong lines.
 
 ## Block coverage
 

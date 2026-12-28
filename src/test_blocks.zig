@@ -59,6 +59,8 @@ pub fn find(gpa: std.mem.Allocator, source: [:0]const u8, unclosed: *?u32) ![]Sp
 pub const Lines = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
+    /// Destination for unclosed-test warnings. Defaults to stderr.
+    warning_writer: ?*std.Io.Writer = null,
     /// file path → what was read from it.
     files: std.StringHashMapUnmanaged(File) = .empty,
     /// When the test binary being reported was built, if known.
@@ -139,10 +141,15 @@ pub const Lines = struct {
         const entry = try self.files.getOrPut(self.gpa, key);
         entry.value_ptr.* = .{ .spans = spans, .modified = stat.mtime };
         // Printed once: each file is loaded once.
-        if (unclosed) |line| std.debug.print(
-            "zig-cov: warning: --exclude-tests: '{s}': the test at line {d} has no closing brace, so it is not left out\n",
-            .{ path, line },
-        );
+        if (unclosed) |line| {
+            var buffer: [64]u8 = undefined;
+            const writer = self.warning_writer orelse &std.debug.lockStderr(&buffer).file_writer.interface;
+            defer if (self.warning_writer == null) std.debug.unlockStderr();
+            writer.print(
+                "zig-cov: warning: --exclude-tests: '{s}': the test at line {d} has no closing brace. The filter keeps lines from there to the end of the file.\n",
+                .{ path, line },
+            ) catch {};
+        }
         return entry.value_ptr;
     }
 };
@@ -227,6 +234,34 @@ test "an unclosed test yields no span, and its line is given" {
     defer std.testing.allocator.free(spans);
     try std.testing.expectEqualSlices(Span, &.{.{ .start_line = 1, .end_line = 1 }}, spans);
     try std.testing.expectEqual(3, unclosed);
+}
+
+test "Lines warns once about an unclosed test and keeps the remaining lines" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "a.zig",
+        .data = "fn f() void {}\ntest {\n    f();\n}\n\ntest {\n    f();\n    if (true) {}\n",
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "a.zig", gpa);
+    defer gpa.free(path);
+    var warnings: std.Io.Writer.Allocating = .init(gpa);
+    defer warnings.deinit();
+    var lines: Lines = .{ .gpa = gpa, .io = io, .warning_writer = &warnings.writer };
+    defer lines.deinit();
+
+    for ([_]bool{ false, true, true, true, false, false, false, false }, 1..) |excluded, line| {
+        try std.testing.expectEqual(excluded, try lines.contains(path, @intCast(line)));
+    }
+    const expected = try std.fmt.allocPrint(
+        gpa,
+        "zig-cov: warning: --exclude-tests: '{s}': the test at line 6 has no closing brace. The filter keeps lines from there to the end of the file.\n",
+        .{path},
+    );
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(expected, warnings.written());
 }
 
 test "Lines answers by line, and fails on a file it cannot read" {
