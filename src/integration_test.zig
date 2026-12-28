@@ -1145,6 +1145,7 @@ fn checkReportArgs(
             const status = try readStatus(gpa, io, status_path);
             defer status.deinit();
             check(!status.value.complete and status.value.has("unreadable_capture"), "report: status must record the unreadable capture");
+            try std.Io.Dir.cwd().deleteFile(io, status_path);
             if (std.mem.eql(u8, unreadable, invalid_binary)) {
                 check(contains(lost.stderr, "InvalidBinaryFile") and contains(lost.stderr, "run the tests again"), "report: explain the binary path error");
             }
