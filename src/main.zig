@@ -533,6 +533,17 @@ fn generateReport(
                 "         its test binary has no debug info (built with strip, or ReleaseSmall?)\n",
                 .{},
             );
+            switch (err) {
+                error.InvalidBinaryPath, error.InvalidBinaryFile => std.debug.print(
+                    "         the capture must name a non-empty regular test binary; run the tests again to record a fresh capture\n",
+                    .{},
+                ),
+                error.AddressSlideOutOfRange => std.debug.print(
+                    "         the capture's address slide produces an address outside the 64-bit range; run the tests again to record a fresh capture\n",
+                    .{},
+                ),
+                else => {},
+            }
             try missing.add(.unreadable_capture, "{s}: {t}", .{ zcov_path, err });
         };
     }
@@ -763,6 +774,7 @@ fn processZcovFile(
     var data = try zcov_format.read(gpa, io, zcov_path);
     defer data.deinit();
 
+    try resolver.validateBinaryPath(data.bin_path);
     if (data.pcs.len == 0) return;
 
     std.debug.print("zig-cov: resolving {d} PCs from {s}...\n", .{ data.pcs.len, data.bin_path });
@@ -830,11 +842,7 @@ fn recordAnalysis(
         for (analysis.blocks, data.pcs, data.counts) |loc, pc, count| {
             if (!filter.accept(loc.file)) continue;
             if (tests) |t| if (try t.contains(loc.file, loc.line)) continue;
-            const vaddr = if (data.slide >= 0)
-                pc -| @as(u64, @intCast(data.slide))
-            else
-                pc + @as(u64, @intCast(-data.slide));
-            try builder.recordBlock(data.bin_path, vaddr, count != 0);
+            try builder.recordBlock(data.bin_path, try resolver.vaddrOf(pc, data.slide), count != 0);
         }
     }
 
@@ -1297,6 +1305,7 @@ test "zig-cov's own failure code is distinct from the pass-through codes" {
 
 test {
     _ = orchestrator;
+    _ = resolver;
     _ = test_blocks;
     _ = stale;
     _ = gaps;
