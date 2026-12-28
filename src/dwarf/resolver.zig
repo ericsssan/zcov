@@ -37,7 +37,10 @@ pub const ResolvedFunction = struct {
     coverage: FunctionCoverage,
 };
 
-pub const ResolveError = debug.Info.LoadError || debug.Info.ResolveAddressesError || error{
+pub const ResolveError = debug.Info.LoadError || debug.Info.ResolveAddressesError || std.Io.Dir.StatFileError || error{
+    InvalidBinaryPath,
+    InvalidBinaryFile,
+    AddressSlideOutOfRange,
     OutOfMemory,
     NoDebugInfo,
 };
@@ -154,7 +157,7 @@ pub fn analyze(
     // Before any line is looked up: 0.17's line tables need repair.
     if (is_0_17) {
         // Loads every Mach-O object file that the blocks lie in.
-        for (block_pcs) |pc| _ = translate(&info, allocator, io, vaddrOf(pc, slide));
+        for (block_pcs) |pc| _ = translate(&info, allocator, io, try vaddrOf(pc, slide));
         try repairFunctionStarts(allocator, io, &info);
     }
 
@@ -179,7 +182,7 @@ pub fn analyze(
     if (image) |im| {
         const probes = try allocator.alloc(flow.Probe, block_pcs.len);
         defer allocator.free(probes);
-        for (block_pcs, counts, probes) |pc, c, *pr| pr.* = .{ .addr = vaddrOf(pc, slide), .executed = c != 0 };
+        for (block_pcs, counts, probes) |pc, c, *pr| pr.* = .{ .addr = try vaddrOf(pc, slide), .executed = c != 0 };
         std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
         flow_result = try flow.analyze(allocator, im, probes);
         for (probes) |pr| {
@@ -194,7 +197,7 @@ pub fn analyze(
     // would invalidate the `*Dwarf` pointers used below as object identity.
     // Touching every address first means no later step inserts, so the pointers
     // taken afterwards stay valid.
-    for (block_pcs) |pc| _ = translate(&info, allocator, io, vaddrOf(pc, slide));
+    for (block_pcs) |pc| _ = translate(&info, allocator, io, try vaddrOf(pc, slide));
     if (image) |im| for (flow_fns.items) |fi| {
         _ = translate(&info, allocator, io, im.functions[fi].addr);
     };
@@ -220,7 +223,7 @@ pub fn analyze(
     var function_entries: std.AutoHashMapUnmanaged(AddrKey, FunctionEntry) = .empty;
     defer function_entries.deinit(allocator);
     if (image) |im| for (block_pcs, counts) |pc, count| {
-        const addr = vaddrOf(pc, slide);
+        const addr = try vaddrOf(pc, slide);
         const f = im.functions[cfg_binary.find(im.functions, addr) orelse continue];
         if (f.addr != addr or f.name.len == 0) continue;
         const key = translate(&info, allocator, io, addr) orelse continue;
@@ -249,13 +252,13 @@ pub fn analyze(
     var exec_keys: std.ArrayList(AddrKey) = .empty;
     defer exec_keys.deinit(allocator);
     for (pcs) |pc| {
-        if (translate(&info, allocator, io, vaddrOf(pc, slide))) |k| try exec_keys.append(allocator, k);
+        if (translate(&info, allocator, io, try vaddrOf(pc, slide))) |k| try exec_keys.append(allocator, k);
     }
 
     var block_keys: std.ArrayList(AddrKey) = .empty;
     defer block_keys.deinit(allocator);
     for (block_pcs) |pc| {
-        if (translate(&info, allocator, io, vaddrOf(pc, slide))) |k| try block_keys.append(allocator, k);
+        if (translate(&info, allocator, io, try vaddrOf(pc, slide))) |k| try block_keys.append(allocator, k);
     }
 
     // Where each analysed function's code sits in DWARF address space, so a
@@ -317,14 +320,21 @@ pub fn analyze(
     return .{ .counters_len = countersLen(image), .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
 }
 
+/// A runtime address in the binary's own address space.
+pub fn vaddrOf(pc: u64, slide: i64) error{AddressSlideOutOfRange}!u64 {
+    // LLVM uses 1 for a discarded block's address. It is a placeholder in
+    // the PC table and has no virtual address to rebase.
+    if (pc == 1) return 0;
+    // @abs returns an unsigned magnitude, including for the minimum i64.
+    return if (slide >= 0)
+        std.math.sub(u64, pc, @abs(slide)) catch error.AddressSlideOutOfRange
+    else
+        std.math.add(u64, pc, @abs(slide)) catch error.AddressSlideOutOfRange;
+}
+
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
-
-/// A runtime address in the binary's own address space.
-fn vaddrOf(pc: u64, slide: i64) u64 {
-    return if (slide >= 0) pc -| @as(u64, @intCast(slide)) else pc + @as(u64, @intCast(-slide));
-}
 
 /// What `attribute` works from, the same for every reading of the counters.
 const AttributionInput = struct {
@@ -421,7 +431,7 @@ fn hitsByIncrement(
     defer allocator.free(probes);
     // The table lists the blocks in the order of their counters.
     for (in.block_pcs, in.counts, probes, 0..) |pc, count, *pr, i| pr.* = .{
-        .addr = vaddrOf(pc, in.slide),
+        .addr = try vaddrOf(pc, in.slide),
         .executed = count != 0,
         .counter = c.addr + i,
     };
@@ -477,7 +487,20 @@ fn countersLen(image: ?cfg_binary.Image) ?u64 {
 
 const OpenedBinary = struct { dir: std.Io.Dir, path: std.Build.Cache.Path };
 
+/// Check the captured path before passing it to filesystem APIs or splitting it.
+pub fn validateBinaryPath(bin_path: []const u8) error{InvalidBinaryPath}!void {
+    if (bin_path.len == 0 or std.fs.path.isSep(bin_path[bin_path.len - 1]) or
+        std.mem.indexOfScalar(u8, bin_path, 0) != null)
+    {
+        return error.InvalidBinaryPath;
+    }
+}
+
 fn openBinary(io: std.Io, bin_path: []const u8) !OpenedBinary {
+    try validateBinaryPath(bin_path);
+    const stat = try std.Io.Dir.cwd().statFile(io, bin_path, .{});
+    if (stat.kind != .file or stat.size == 0) return error.InvalidBinaryFile;
+
     const dirname = std.fs.path.dirname(bin_path) orelse ".";
     const dir_handle = try std.Io.Dir.cwd().openDir(io, dirname, .{});
     return .{
@@ -522,10 +545,7 @@ fn resolvePcs(
     }
 
     for (pcs, result) |pc, *out| {
-        const vaddr = if (slide >= 0)
-            pc -| @as(u64, @intCast(slide))
-        else
-            pc + @as(u64, @intCast(-slide));
+        const vaddr = try vaddrOf(pc, slide);
         out.* = try locate(allocator, io, info, vaddr);
         done += 1;
     }
@@ -1688,6 +1708,59 @@ fn freeLocations(allocator: std.mem.Allocator, locs: []ResolvedLocation) void {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "report binary paths must name a file" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try validateBinaryPath("test-bin");
+    try validateBinaryPath("out/test-bin");
+    try validateBinaryPath("/out/test-bin");
+    for ([_][]const u8{ "", "out/test-bin/", "test\x00bin" }) |path| {
+        try std.testing.expectError(error.InvalidBinaryPath, openBinary(io, path));
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "directory", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "test-bin", .data = "test" });
+    for ([_][]const u8{ "directory", "empty" }) |name| {
+        const path = try tmp.dir.realPathFileAlloc(io, name, gpa);
+        defer gpa.free(path);
+        try std.testing.expectError(error.InvalidBinaryFile, openBinary(io, path));
+    }
+    const missing = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(missing);
+    const missing_bin = try std.fs.path.join(gpa, &.{ missing, "missing-bin" });
+    defer gpa.free(missing_bin);
+    try std.testing.expectError(error.FileNotFound, openBinary(io, missing_bin));
+    const path = try tmp.dir.realPathFileAlloc(io, "test-bin", gpa);
+    defer gpa.free(path);
+    const binary = try openBinary(io, path);
+    defer binary.dir.close(io);
+    try std.testing.expectEqualStrings("test-bin", binary.path.sub_path);
+}
+
+test "report address slides must fit in a virtual address" {
+    const max = std.math.maxInt(u64);
+    const min_slide = std.math.minInt(i64);
+    const half = @as(u64, 1) << 63;
+    try std.testing.expectEqual(max, try vaddrOf(max, 0));
+    try std.testing.expectEqual(@as(u64, 0), try vaddrOf(2, 2));
+    try std.testing.expectError(error.AddressSlideOutOfRange, vaddrOf(0, 1));
+    try std.testing.expectError(error.AddressSlideOutOfRange, vaddrOf(2, 3));
+    try std.testing.expectEqual(max, try vaddrOf(max - 1, -1));
+    try std.testing.expectError(error.AddressSlideOutOfRange, vaddrOf(max, -1));
+    try std.testing.expectEqual(half, try vaddrOf(0, min_slide));
+    try std.testing.expectEqual(max, try vaddrOf(half - 1, min_slide));
+    try std.testing.expectError(error.AddressSlideOutOfRange, vaddrOf(half, min_slide));
+}
+
+test "report address slides preserve discarded PC entries" {
+    for ([_]i64{ -4096, 0, 4096 }) |slide| {
+        try std.testing.expectEqual(@as(u64, 0), try vaddrOf(1, slide));
+    }
+}
 
 test "joinSourcePath resolves a relative directory against comp_dir (Linux std/compiler_rt)" {
     const a = std.testing.allocator;

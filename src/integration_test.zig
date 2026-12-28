@@ -632,7 +632,7 @@ pub fn main(init: std.process.Init) !void {
 
     try checkReportArgs(gpa, io, cli, zcov_dir, zcov_files[0]);
     step += 1;
-    std.debug.print("PASS [{d}] report takes relative paths and rejects unknown options\n", .{step});
+    std.debug.print("PASS [{d}] report takes relative paths and reports input errors\n", .{step});
 
     try checkStatus(gpa, io, init.environ_map, cli, zcov_dir);
     step += 1;
@@ -1122,18 +1122,34 @@ fn checkReportArgs(
         check(contains(result.stdout, "SF:"), "report: the report must list source files");
     }
 
-    // A capture that cannot be read fails a threshold the others meet.
+    // A capture or its binary that cannot be loaded fails a threshold the others meet.
     const broken = try std.fs.path.join(gpa, &.{ temp_dir, "broken.zcov" });
     defer gpa.free(broken);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = broken, .data = "not a capture" });
-    for ([_][]const u8{ "--fail-under=1", "--fail-under=0" }, [_]u8{ 1, 0 }) |threshold, want| {
-        const lost = try std.process.run(gpa, io, .{
-            .argv = &.{ cli, "report", threshold, abs_project_arg, zcov_path, broken },
-        });
-        defer gpa.free(lost.stdout);
-        defer gpa.free(lost.stderr);
-        check(lost.term == .exited and lost.term.exited == want, "report: a lost capture must fail --fail-under, and only that");
-        check(contains(lost.stderr, "failed to process"), "report: a lost capture must be named");
+    const invalid_binary = try std.fs.path.joinZ(gpa, &.{ temp_dir, "invalid-binary.zcov" });
+    defer gpa.free(invalid_binary);
+    try zcov_format.write(invalid_binary, data.slide, temp_dir, data.pcs, data.counts);
+    const status_path = try std.fs.path.join(gpa, &.{ temp_dir, "report-args.status.json" });
+    defer gpa.free(status_path);
+    const status_arg = try std.fmt.allocPrint(gpa, "--status-file={s}", .{status_path});
+    defer gpa.free(status_arg);
+    for ([_][]const u8{ broken, invalid_binary }) |unreadable| {
+        for ([_][]const u8{ "--fail-under=1", "--fail-under=0" }, [_]u8{ 1, 0 }) |threshold, want| {
+            const lost = try std.process.run(gpa, io, .{
+                .argv = &.{ cli, "report", threshold, abs_project_arg, status_arg, zcov_path, unreadable },
+            });
+            defer gpa.free(lost.stdout);
+            defer gpa.free(lost.stderr);
+            check(lost.term == .exited and lost.term.exited == want, "report: a lost capture must fail --fail-under, and only that");
+            check(contains(lost.stderr, "failed to process") and contains(lost.stderr, unreadable), "report: a lost capture must be named");
+            const status = try readStatus(gpa, io, status_path);
+            defer status.deinit();
+            check(!status.value.complete and status.value.has("unreadable_capture"), "report: status must record the unreadable capture");
+            try std.Io.Dir.cwd().deleteFile(io, status_path);
+            if (std.mem.eql(u8, unreadable, invalid_binary)) {
+                check(contains(lost.stderr, "InvalidBinaryFile") and contains(lost.stderr, "run the tests again"), "report: explain the binary path error");
+            }
+        }
     }
 
     const result = try std.process.run(gpa, io, .{

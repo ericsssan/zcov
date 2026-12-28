@@ -19,6 +19,7 @@ const std = @import("std");
 pub fn binaryReplaced(io: std.Io, zcov_path: []const u8, bin_path: []const u8) bool {
     const capture = std.Io.Dir.cwd().statFile(io, zcov_path, .{}) catch return false;
     const binary = std.Io.Dir.cwd().statFile(io, bin_path, .{}) catch return false;
+    if (binary.kind != .file or binary.size == 0) return false;
     return binary.mtime.nanoseconds > capture.mtime.nanoseconds;
 }
 
@@ -58,6 +59,7 @@ pub fn sourceChange(io: std.Io, path: []const u8, built: i96) ?Change {
 fn setTime(io: std.Io, dir: std.Io.Dir, name: []const u8, seconds: i96) !void {
     var file = try dir.createFile(io, name, .{ .truncate = false });
     defer file.close(io);
+    try file.writeStreamingAll(io, "test");
     try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = seconds * std.time.ns_per_s } } });
 }
 

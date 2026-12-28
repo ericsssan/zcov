@@ -23,6 +23,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     if (coverage) {
+        // Exercise address sliding on Linux as well as on macOS.
+        if (target.result.os.tag == .linux) tests.pie = true;
         tests.use_llvm = true;
         tests.root_module.addObjectFile(.{ .cwd_relative = rt_path.? });
     }
