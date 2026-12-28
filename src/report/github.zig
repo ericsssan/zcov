@@ -11,8 +11,8 @@
 //! Two things make this usable on a real project:
 //!
 //!   * Runs of uncovered lines are merged into a single ranged annotation
-//!     instead of one per line. A run is broken by a *covered* line, so lines
-//!     that simply have no generated code (comments, blanks) do not split it.
+//!     instead of one per line. Covered lines and excluded tests break runs.
+//!     Lines with no generated code (comments, blanks) do not split them.
 //!   * The number of annotations is capped (`max_annotations`). GitHub only
 //!     surfaces a limited number per step, and a file with a thousand misses
 //!     would otherwise bury everything else. Whatever is dropped is reported in
@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const coverage = @import("../coverage.zig");
+const test_blocks = @import("../test_blocks.zig");
 const paths = @import("paths.zig");
 
 pub const Options = struct {
@@ -34,6 +35,8 @@ pub const Options = struct {
     /// Minimum line coverage; below it an `::error::` is emitted and `write`
     /// returns false. 0 = no threshold.
     fail_under: f64 = 0,
+    /// Spans used to filter coverage with --exclude-tests.
+    excluded_tests: ?*const test_blocks.Lines = null,
 };
 
 /// Write annotations to `writer`. Returns false when `fail_under` is set and
@@ -59,17 +62,24 @@ pub fn write(
 
     for (sorted.items) |fc| {
         const rel = paths.relativize(fc.path, opts.source_root);
+        var excluded = if (opts.excluded_tests) |tests| tests.cachedSpans(fc.path) else &.{};
         var i: usize = 0;
         while (i < fc.lines.len) {
             if (fc.lines[i].hit_count > 0) {
                 i += 1;
                 continue;
             }
-            // Start of a run of uncovered lines; extend while they stay uncovered.
             const start = fc.lines[i].line;
+            // Both the coverage lines and the test spans are in source order.
+            // Only the first span after this run starts can end it.
+            while (excluded.len > 0 and excluded[0].end_line < start) {
+                excluded = excluded[1..];
+            }
             var end = start;
-            var missed: usize = 0;
+            var missed: usize = 1;
+            i += 1;
             while (i < fc.lines.len and fc.lines[i].hit_count == 0) : (i += 1) {
+                if (excluded.len > 0 and excluded[0].start_line <= fc.lines[i].line) break;
                 end = fc.lines[i].line;
                 missed += 1;
             }

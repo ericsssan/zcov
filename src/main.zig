@@ -576,7 +576,7 @@ fn generateReport(
     var stdout_buf: [4096]u8 = undefined;
     var stdout_fw = stdoutWriter(std.Io.File.stdout(), io, &stdout_buf);
     const stdout = &stdout_fw.interface;
-    const outcome = try writeReport(gpa, io, stdout, &cov_data, opts, project_abs);
+    const outcome = try writeReport(gpa, io, stdout, &cov_data, opts, project_abs, tests);
     return withGaps(outcome, missing.failing(), opts.fail_under);
 }
 
@@ -614,6 +614,7 @@ fn writeReport(
     cov_data: *const coverage.CoverageData,
     opts: *const Opts,
     project_abs: ?[]const u8,
+    excluded_tests: ?*const test_blocks.Lines,
 ) !Outcome {
     switch (opts.format) {
         .summary => {
@@ -662,6 +663,7 @@ fn writeReport(
                 .source_root = project_abs,
                 .max_annotations = opts.max_annotations,
                 .fail_under = opts.fail_under,
+                .excluded_tests = excluded_tests,
             });
             try stdout.flush();
             return if (passes) .pass else .below_threshold;
@@ -939,6 +941,67 @@ test "--exclude-tests leaves test lines out of blocks and unsettled lines" {
     }
 }
 
+test "github annotations split at tests only with --exclude-tests" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data =
+        \\fn first() void {
+        \\    work();
+        \\}
+        \\test {
+        \\    work();
+        \\}
+        \\fn second() void {
+        \\    work();
+        \\    // A comment and blank line still do not split a range.
+        \\
+        \\    work();
+        \\}
+        \\test {
+        \\    work();
+        \\}
+        \\fn third() void { work(); }
+    });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const path = try std.fs.path.join(gpa, &.{ dir, "a.zig" });
+    defer gpa.free(path);
+
+    // The first test has no coverage records. The second has a missed line.
+    var coverable: [5]resolver.ResolvedLocation = undefined;
+    for (&coverable, [_]u32{ 2, 8, 11, 14, 16 }) |*loc, line| {
+        loc.* = .{ .file = path, .line = line, .column = 1 };
+    }
+    const data: zcov_format.ZcovData = .{ .slide = 0, .bin_path = &.{}, .pcs = &.{}, .counts = &.{}, .allocator = gpa };
+    const analysis: resolver.Analysis = .{ .hits = &.{}, .coverable = &coverable, .blocks = &.{}, .allocator = gpa };
+    const filter: PathFilter = .{ .project_prefix = null, .include = &.{}, .exclude = &.{} };
+    const cases = [_][]const u8{
+        "::warning file=a.zig,line=2,endLine=16::5 lines not covered\n" ++
+            "::notice::Coverage 0.0% (0/5 lines)\n",
+        "::warning file=a.zig,line=2,endLine=2::line not covered\n" ++
+            "::warning file=a.zig,line=8,endLine=11::2 lines not covered\n" ++
+            "::warning file=a.zig,line=16,endLine=16::line not covered\n" ++
+            "::notice::Coverage 0.0% (0/4 lines)\n",
+    };
+    for (cases, [_]bool{ false, true }) |expected, exclude_tests| {
+        var test_lines: test_blocks.Lines = .{ .gpa = gpa, .io = io };
+        defer test_lines.deinit();
+        const tests = if (exclude_tests) &test_lines else null;
+        var builder = coverage.Builder.init(gpa);
+        defer builder.deinit();
+        try recordAnalysis(&builder, &data, &analysis, filter, tests);
+        var cov = try builder.build();
+        defer cov.deinit();
+        var stdout = std.Io.Writer.Allocating.init(gpa);
+        defer stdout.deinit();
+        const opts: Opts = .{ .format = .github, .exclude_tests = exclude_tests };
+        try std.testing.expectEqual(Outcome.pass, try writeReport(gpa, io, &stdout.writer, &cov, &opts, dir, tests));
+        try std.testing.expectEqualStrings(expected, stdout.written());
+    }
+}
+
 test "parse opts - format lcov" {
     const alloc = std.testing.allocator;
     var opts = try parseOpts(alloc, &.{"--format=lcov"});
@@ -1198,15 +1261,15 @@ fn expectFailUnder(format: Format) !void {
     defer buf.deinit();
     // Below the threshold: every format must report it.
     var opts: Opts = .{ .format = format, .output = out_path, .color = false, .fail_under = 80 };
-    try std.testing.expectEqual(Outcome.below_threshold, try writeReport(alloc, io, &buf.writer, &data, &opts, null));
+    try std.testing.expectEqual(Outcome.below_threshold, try writeReport(alloc, io, &buf.writer, &data, &opts, null, null));
     try std.testing.expectEqual(exit_below_threshold, Outcome.below_threshold.exitCode());
     // At or above it, and with no threshold, it passes.
     try removeThresholdReport(tmp.dir, io, format);
     opts.fail_under = 50;
-    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null));
+    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null, null));
     opts.fail_under = 0;
     try removeThresholdReport(tmp.dir, io, format);
-    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null));
+    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null, null));
 }
 
 fn removeThresholdReport(dir: std.Io.Dir, io: std.Io, format: Format) !void {
@@ -1266,7 +1329,7 @@ fn expectShown(hit: u32, never: []const []const u8, shown: []const []const u8) !
         var stdout = std.Io.Writer.Allocating.init(gpa);
         defer stdout.deinit();
         const opts: Opts = .{ .format = format, .output = out_path, .color = false };
-        _ = try writeReport(gpa, io, &stdout.writer, &data, &opts, null);
+        _ = try writeReport(gpa, io, &stdout.writer, &data, &opts, null, null);
 
         const file: ?[]u8 = switch (format) {
             .summary, .github => null,
