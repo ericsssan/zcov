@@ -85,6 +85,12 @@ pub const Lines = struct {
         self.built = if (stat) |st| st.mtime else null;
     }
 
+    /// The spans used to filter this file, in source order. Does not read it again.
+    pub fn cachedSpans(self: *const Lines, path: []const u8) []const Span {
+        const file = self.files.get(path) orelse return &.{};
+        return file.spans;
+    }
+
     /// A file that cannot be read is an error: its test lines would otherwise
     /// be counted although the user asked for them to be left out. Line 0
     /// (unknown) is in no test, and neither is any line of a file that is not

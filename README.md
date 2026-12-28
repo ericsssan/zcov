@@ -645,9 +645,9 @@ into inline annotations on the pull request diff:
 ```
 
 - Runs of uncovered lines are merged into one ranged annotation instead of one
-  per line. A run is broken by a *covered* line, so lines with no generated code
-  (comments, blanks) don't split it — the message states how many lines in the
-  range are actually uncovered.
+  per line. Covered lines split a run, as do test blocks excluded by
+  `--exclude-tests`. Comments and blank lines can fall within a run. The
+  message counts the uncovered lines in the range.
 - Output is capped at `--max-annotations` (default 10) because GitHub only
   surfaces a limited number per step. Anything dropped is reported in the
   summary rather than silently discarded; pass `--max-annotations=0` for all.
