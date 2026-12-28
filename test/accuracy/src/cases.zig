@@ -138,7 +138,8 @@ pub fn prongTry(op: u8, x: i32) !i32 {
         0x70...0x7F => {
             const a = try mayFail(x); //@H
             sink +%= op; //@H
-            return a; //@H
+            // The return all prongs share carries this line.
+            return a; //@U
         },
         // A panic path is presumed not taken, so the prong above is the one
         // that ran.
@@ -163,7 +164,7 @@ pub fn prongGuardTaken(op: u8, len: usize) i32 {
 pub fn prongDefer(op: u8, len: usize) i32 {
     switch (op) {
         0x70...0x7F => {
-            defer sink +%= 1; //@H
+            defer sink +%= 1; //@U
             if (len < 2) return -1; //@H
             sink +%= op; //@H
             return 1; //@H
@@ -178,7 +179,7 @@ pub fn prongErrdefer(op: u8, x: i32) !i32 {
             errdefer sink +%= 2; //@M
             const a = try mayFail(x); //@H
             sink +%= op; //@H
-            return a; //@H
+            return a; //@U
         },
         else => unreachable,
     }

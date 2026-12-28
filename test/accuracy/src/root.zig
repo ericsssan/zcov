@@ -69,4 +69,8 @@ test "code shared between paths" {
     shared.fallbacks(zero +% 3); //@H
     shared.underscore(zero); //@H
     shared.disproven(zero, &.{ 1, 2 }); //@H
+    shared.rangeAfterEmptyElse(zero); //@H
+    shared.mixedUnderscore(zero); //@H
+    shared.namedLast(error.First); //@H
+    _ = shared.namedLastValue(error.First); //@H
 }

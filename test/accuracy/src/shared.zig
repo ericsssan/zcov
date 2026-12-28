@@ -132,3 +132,53 @@ pub fn disproven(n: u32, list: []const u32) void {
     }
 }
 // zig fmt: on
+
+// A prong other than `else` and `_` can be the one written last. A range is
+// tested after the other prongs, so with an empty `else` the join is its.
+pub fn rangeAfterEmptyElse(n: u32) void {
+    switch (n) { //@H
+        0 => put(n), //@U
+        else => {},
+        5...9 => {
+            put(2); //@M
+            put(3); //@M
+        },
+    }
+}
+
+const Named = enum(u32) { zero, one, _ };
+
+// So is a `_` prong that names a tag too.
+pub fn mixedUnderscore(n: u32) void {
+    switch (@as(Named, @fromBackingInt(@intCast(n)))) { //@H
+        .zero => put(n), //@U
+        _, .one => {
+            put(4); //@M
+            put(5); //@M
+        },
+    }
+}
+
+// And a prong with one value, the last of its switch.
+pub fn namedLast(e: anyerror) void {
+    switch (e) { //@H
+        error.First => put(1), //@U
+        error.Second => {
+            put(2); //@M
+            put(3); //@M
+        },
+        else => {},
+    }
+}
+
+pub fn namedLastValue(e: anyerror) u32 {
+    const v = switch (e) { //@H
+        error.First => sink, //@U
+        error.Second => blk: {
+            sink +%= 4; //@M
+            break :blk sink *% 3; //@M
+        },
+        else => 0,
+    };
+    return v; //@H
+}
