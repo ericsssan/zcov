@@ -98,6 +98,205 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
     return out.toOwnedSlice(gpa);
 }
 
+/// Every line of the functions that may be compiled more than once under one
+/// name: those in a local type that refers to a local name of a generic
+/// function or of a loop or `inline` switch prong around it, or to a value of
+/// another function around it that can differ from one call to the next. Each
+/// instance, call or pass then has its own type. It may say so of a function
+/// that has one copy. Null when `source` does not parse.
+/// Allocates the result and the parse tree with `arena`.
+pub fn copiedFunctionLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.AutoHashMapUnmanaged(u32, void) {
+    var out: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    const tree = try std.zig.Ast.parse(arena, source, .{});
+    if (tree.errors.len != 0) return null;
+    var newlines: std.ArrayList(usize) = .empty;
+    for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
+
+    var functions: std.ArrayList(Tokens) = .empty;
+    var types: std.ArrayList(Tokens) = .empty;
+    var scopes: std.ArrayList(Scope) = .empty;
+    var declared: std.ArrayList(Declared) = .empty;
+    var fields: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, void) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
+        const tag = tree.nodeTag(node);
+        if (tag == .root) continue;
+        const span: Tokens = .{ .first = tree.firstToken(node), .last = tree.lastToken(node) };
+        var container_buf: [2]std.zig.Ast.Node.Index = undefined;
+        if (tree.fullContainerDecl(&container_buf, node)) |container| {
+            try types.append(arena, span);
+            // Only a struct has fields without names.
+            if (tree.tokenTag(container.ast.main_token) != .keyword_struct) {
+                for (container.ast.members) |member| {
+                    const field = tree.fullContainerField(member) orelse continue;
+                    try fields.put(arena, field.ast.main_token, {});
+                }
+            }
+        }
+        if (tree.fullFor(node) != null or tree.fullWhile(node) != null) try scopes.append(arena, .{ .span = span });
+        if (tree.fullSwitchCase(node)) |case| {
+            if (case.inline_token != null) try scopes.append(arena, .{ .span = span });
+        }
+        try addDeclared(arena, &declared, tree, node);
+        if (tree.fullContainerField(node)) |field| {
+            const t = field.ast.main_token;
+            if (tree.tokenTag(t + 1) == .colon) try fields.put(arena, t, {});
+        }
+        if (tag != .fn_decl) continue;
+        try functions.append(arena, span);
+        var proto_buf: [1]std.zig.Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&proto_buf, node) orelse continue;
+        var params: Names = .empty;
+        var generic = false;
+        var it = proto.iterate(&tree);
+        while (it.next()) |param| {
+            if (param.name_token) |t| {
+                try params.put(arena, tree.tokenSlice(t), {});
+                try declared.append(arena, .{ .name = t });
+            }
+            if (param.anytype_ellipsis3 != null) generic = true;
+            if (param.comptime_noalias) |t| generic = generic or tree.tokenTag(t) == .keyword_comptime;
+        }
+        if (proto.ast.return_type.unwrap()) |r| {
+            var t = tree.firstToken(r);
+            while (t <= tree.lastToken(r)) : (t += 1) generic = generic or std.mem.eql(u8, tree.tokenSlice(t), "type");
+        }
+        // A call at compile time or an inlined one can make any function's
+        // parameters known to a local type, so all are looked at.
+        try scopes.append(arena, .{ .span = span, .params = params, .generic = generic });
+    }
+    std.mem.sort(Declared, declared.items, {}, Declared.lessThan);
+
+    for (types.items) |local| {
+        for (scopes.items) |scope| {
+            if (!scope.span.contains(local)) continue;
+            var names = try scope.params.clone(arena);
+            // In source order, so that what a constant follows from is known.
+            for (declared.items) |d| {
+                if (!scope.span.holds(d.name) or local.holds(d.name)) continue;
+                if (!scope.generic) if (d.last) |last| {
+                    // The same in every call unless its declaration says
+                    // otherwise.
+                    if (!refersTo(tree, .{ .first = d.name + 1, .last = last }, names, fields)) continue;
+                };
+                try names.put(arena, tree.tokenSlice(d.name), {});
+            }
+            // A type's own name is not a capture.
+            if (local.first >= 2 and tree.tokenTag(local.first - 1) == .equal) {
+                _ = names.remove(tree.tokenSlice(local.first - 2));
+            }
+            // What the type declares itself is not the enclosing scope's: Zig
+            // lets no name shadow another.
+            for (declared.items) |d| {
+                if (local.holds(d.name)) _ = names.remove(tree.tokenSlice(d.name));
+            }
+            if (!refersTo(tree, local, names, fields)) continue;
+            for (functions.items) |f| {
+                if (!local.contains(f)) continue;
+                var line = lineOf(newlines.items, tree.tokenStart(f.first));
+                const last = lineOf(newlines.items, tree.tokenStart(f.last));
+                while (line <= last) : (line += 1) try out.put(arena, line, {});
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+const Names = std.StringHashMapUnmanaged(void);
+
+const Tokens = struct {
+    first: std.zig.Ast.TokenIndex,
+    last: std.zig.Ast.TokenIndex,
+
+    fn contains(a: Tokens, b: Tokens) bool {
+        return a.first < b.first and a.last >= b.last;
+    }
+
+    fn holds(a: Tokens, t: std.zig.Ast.TokenIndex) bool {
+        return t >= a.first and t <= a.last;
+    }
+};
+
+/// A loop, an `inline` prong or a function, around a local type.
+const Scope = struct {
+    span: Tokens,
+    params: Names = .empty,
+    /// Whether every name bound in it can differ from one copy to the next.
+    generic: bool = true,
+};
+
+/// A parameter, variable or capture.
+const Declared = struct {
+    name: std.zig.Ast.TokenIndex,
+    /// The last token of a constant's declaration, when that holds its value.
+    last: ?std.zig.Ast.TokenIndex = null,
+
+    fn lessThan(_: void, a: Declared, b: Declared) bool {
+        return a.name < b.name;
+    }
+};
+
+/// Appends the variables and captures that `node` declares.
+fn addDeclared(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(Declared),
+    tree: std.zig.Ast,
+    node: std.zig.Ast.Node.Index,
+) !void {
+    if (tree.fullVarDecl(node)) |v| {
+        // A destructured constant's value is not part of its declaration.
+        const constant = tree.tokenTag(v.ast.mut_token) == .keyword_const and v.ast.init_node != .none;
+        try out.append(arena, .{ .name = v.ast.mut_token + 1, .last = if (constant) tree.lastToken(node) else null });
+    } else if (tree.fullIf(node)) |full| {
+        if (full.payload_token) |t| try addCaptures(arena, out, tree, t);
+        if (full.error_token) |t| try addCaptures(arena, out, tree, t);
+    } else if (tree.fullWhile(node)) |full| {
+        if (full.payload_token) |t| try addCaptures(arena, out, tree, t);
+        if (full.error_token) |t| try addCaptures(arena, out, tree, t);
+    } else if (tree.fullFor(node)) |full| {
+        try addCaptures(arena, out, tree, full.payload_token);
+    } else if (tree.fullSwitchCase(node)) |case| {
+        if (case.payload_token) |t| try addCaptures(arena, out, tree, t);
+    } else switch (tree.nodeTag(node)) {
+        .@"catch" => {
+            const t = tree.nodeMainToken(node) + 1;
+            if (tree.tokenTag(t) == .pipe) try addCaptures(arena, out, tree, t + 1);
+        },
+        else => {},
+    }
+}
+
+/// Appends the names from `first` to the `|` that closes the captures.
+fn addCaptures(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(Declared),
+    tree: std.zig.Ast,
+    first: std.zig.Ast.TokenIndex,
+) !void {
+    var t = first;
+    while (tree.tokenTag(t) != .pipe) : (t += 1) {
+        if (tree.tokenTag(t) == .identifier) try out.append(arena, .{ .name = t });
+    }
+}
+
+fn refersTo(
+    tree: std.zig.Ast,
+    span: Tokens,
+    names: Names,
+    fields: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, void),
+) bool {
+    var t = span.first;
+    while (t <= span.last) : (t += 1) {
+        if (tree.tokenTag(t) != .identifier or !names.contains(tree.tokenSlice(t))) continue;
+        // `x.name` and a field's `name:` are members, not the local.
+        if (t > 0 and tree.tokenTag(t - 1) == .period) continue;
+        if (fields.contains(t)) continue;
+        return true;
+    }
+    return false;
+}
+
 /// For every function with a body in `source`: the line its declaration starts
 /// on, with `pub` or another modifier (DWARF's `DW_AT_decl_line`), to the line
 /// of the body's opening brace.
@@ -531,6 +730,276 @@ test "functionBodyLines keys on the line the declaration starts on" {
     try std.testing.expectEqual(2, lines.count());
     try std.testing.expectEqual(3, lines.get(2).?);
     try std.testing.expectEqual(8, lines.get(6).?);
+}
+
+fn expectCopied(want: []const u32, source: [:0]const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var got = (try copiedFunctionLines(arena.allocator(), source)).?;
+    try std.testing.expectEqual(want.len, got.count());
+    for (want) |line| try std.testing.expect(got.contains(line));
+}
+
+test "copiedFunctionLines: local types that capture from a generic function or a loop" {
+    try expectCopied(&.{ 3, 4, 5, 9, 10, 11 },
+        \\fn G(comptime T: type) type {
+        \\    const H = struct {
+        \\        fn get(x: T) T {
+        \\            return x;
+        \\        }
+        \\    };
+        \\    return struct {
+        \\        const h = H;
+        \\        pub fn run(x: T) T {
+        \\            return h.get(x);
+        \\        }
+        \\    };
+        \\}
+    );
+    try expectCopied(&.{ 4, 5, 6 },
+        \\fn f(x: u32) u32 {
+        \\    inline for (0..2) |i| {
+        \\        const S = struct {
+        \\            fn add(v: u32) u32 {
+        \\                return v + i;
+        \\            }
+        \\        };
+        \\        if (i == 1) return S.add(x);
+        \\    }
+        \\    return x;
+        \\}
+    );
+    try expectCopied(&.{ 3, 4, 5 },
+        \\fn f(x: anytype) void {
+        \\    const H = struct {
+        \\        fn g(y: @TypeOf(x)) void {
+        \\            _ = y;
+        \\        }
+        \\    };
+        \\    H.g(x);
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a function with one copy" {
+    // Only the returned struct's `run`, which refers to `T`.
+    try expectCopied(&.{ 16, 17, 18 },
+        \\pub fn shared(x: u32) u32 {
+        \\    return x;
+        \\}
+        \\const S = struct {
+        \\    fn m(x: u32) u32 {
+        \\        return shared(x);
+        \\    }
+        \\};
+        \\fn G(comptime T: type) type {
+        \\    const P = struct {
+        \\        fn one(x: u32) u32 {
+        \\            return P.two(x).T;
+        \\        }
+        \\    };
+        \\    return struct {
+        \\        fn run(x: T) T {
+        \\            return P.one(x);
+        \\        }
+        \\    };
+        \\}
+        \\fn f(x: u32) u32 {
+        \\    const limit = 3;
+        \\    const L = struct {
+        \\        fn over(v: u32) bool {
+        \\            return v > limit;
+        \\        }
+        \\    };
+        \\    return @intFromBool(L.over(x));
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a captured type after `const` in a signature" {
+    try expectCopied(&.{ 3, 4, 5 },
+        \\fn G(comptime T: type) type {
+        \\    const H = struct {
+        \\        fn get(v: []const T) T {
+        \\            return v[0];
+        \\        }
+        \\    };
+        \\    return H;
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a captured value after a bitwise or" {
+    try expectCopied(&.{ 3, 4, 5 },
+        \\fn G(comptime mask: u32) type {
+        \\    const H = struct {
+        \\        fn get(v: u32) u32 {
+        \\            return v | mask;
+        \\        }
+        \\    };
+        \\    return H;
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a captured length before `:`" {
+    try expectCopied(&.{ 3, 4, 5 },
+        \\fn G(comptime n: usize) type {
+        \\    const H = struct {
+        \\        fn get(v: [:0]u8) [:0]u8 {
+        \\            return v[0..n :0];
+        \\        }
+        \\    };
+        \\    return H;
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a field named like the captured value" {
+    try expectCopied(&.{ 4, 5, 6 },
+        \\fn G(comptime n: u32) type {
+        \\    const H = struct {
+        \\        n: u32,
+        \\        fn get(v: u32) u32 {
+        \\            return v + n;
+        \\        }
+        \\    };
+        \\    return H;
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a constant of an `inline` function" {
+    try expectCopied(&.{ 4, 5, 6 },
+        \\inline fn f(x: u32) u32 {
+        \\    const y = x + 1;
+        \\    const S = struct {
+        \\        fn get() u32 {
+        \\            return y;
+        \\        }
+        \\    };
+        \\    return S.get();
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a block label named like the captured value" {
+    try expectCopied(&.{ 3, 4, 5, 6, 7 },
+        \\fn G(comptime n: u32) type {
+        \\    return struct {
+        \\        fn get() u32 {
+        \\            return n: {
+        \\                break :n n;
+        \\            };
+        \\        }
+        \\    };
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a loop's value on the right of a bitwise or" {
+    try expectCopied(&.{ 4, 5, 6 },
+        \\fn f(v: u32) u32 {
+        \\    inline for (0..2) |k| {
+        \\        const S = struct {
+        \\            fn get(x: u32) u32 {
+        \\                return x | k;
+        \\            }
+        \\        };
+        \\        _ = S.get(v);
+        \\    }
+        \\    return v;
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a value computed from the parameter of a function called at compile time" {
+    try expectCopied(&.{ 5, 6, 7 },
+        \\fn f(x: u32) *const fn () u32 {
+        \\    const y = x + 1;
+        \\    const z = y * 2;
+        \\    const S = struct {
+        \\        fn get() u32 {
+        \\            return z;
+        \\        }
+        \\    };
+        \\    return &S.get;
+        \\}
+    );
+}
+
+test "copiedFunctionLines: an enum tag named like a parameter" {
+    try expectCopied(&.{},
+        \\fn f(on: bool) u32 {
+        \\    const E = enum {
+        \\        on,
+        \\        off,
+        \\        fn get() u32 {
+        \\            return 1;
+        \\        }
+        \\    };
+        \\    _ = on;
+        \\    return E.get();
+        \\}
+    );
+}
+
+test "copiedFunctionLines: captures of an enclosing function" {
+    try expectCopied(&.{ 4, 9, 14 },
+        \\fn G(comptime T: type) void {
+        \\    if (of(T)) |a| {
+        \\        const A = struct {
+        \\            fn get() u32 { return a; }
+        \\        };
+        \\    }
+        \\    switch (of(T)) {
+        \\        .x => |*b| {
+        \\            const B = struct { fn get() u32 { return b.*; } };
+        \\        },
+        \\    }
+        \\    _ = of(T) catch |c| {
+        \\        const C = struct {
+        \\            fn get() anyerror { return c; }
+        \\        };
+        \\    };
+        \\}
+    );
+}
+
+test "copiedFunctionLines: names a local type declares are its own" {
+    try expectCopied(&.{},
+        \\fn G(comptime T: type) type {
+        \\    _ = T;
+        \\    for (0..2) |a| _ = a;
+        \\    if (opt) |b| _ = b else |c| _ = c;
+        \\    while (next()) |*d| _ = d else |e| _ = e;
+        \\    _ = f() catch |g| g;
+        \\    switch (u) {
+        \\        .x => |*i, j| _ = .{ i, j },
+        \\    }
+        \\    const k, var l = pair;
+        \\    const Own = struct {
+        \\        a: u32,
+        \\        fn all(b: u32, c: u32) void {
+        \\            for (s, t) |d, *e| _ = .{ d, e };
+        \\            if (o) |g| _ = g else |h| _ = h;
+        \\            while (p) |i| _ = i else |j| _ = j;
+        \\            const k, var l = q;
+        \\            _ = r() catch |a| a;
+        \\            _ = .{ b, c, k, l };
+        \\        }
+        \\    };
+        \\    return Own;
+        \\}
+    );
+}
+
+test "copiedFunctionLines: a source that does not parse" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][:0]const u8{ "fn f( void {", "const S = struct {", "}", "fn f() void { for }" }) |source| {
+        try std.testing.expectEqual(null, try copiedFunctionLines(arena.allocator(), source));
+    }
 }
 
 test "sharedCodeLines: else and _ prongs and the right sides of and, or, orelse and catch" {
