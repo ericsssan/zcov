@@ -106,7 +106,7 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
     if (data.summary.blocks_found > 0) {
         try writer.print(
             "Blocks (counters)                       {d:.1}% ({d}/{d})\n",
-            .{ data.summary.blockPercent(), data.summary.blocks_hit, data.summary.blocks_found },
+            .{ coverage.shownPercent(data.summary.blocks_hit, data.summary.blocks_found, 1), data.summary.blocks_hit, data.summary.blocks_found },
         );
     }
 
@@ -122,8 +122,8 @@ pub fn write(writer: *std.Io.Writer, data: *const coverage.CoverageData, opts: O
     const passes = opts.fail_under == 0 or total_lpct >= opts.fail_under;
     if (!passes) {
         try writer.print(
-            "Coverage {d:.1}% is below the threshold of {d:.1}%\n",
-            .{ total_lpct, opts.fail_under },
+            "Coverage {d:.1}% is below the threshold of {f}%\n",
+            .{ coverage.shownPercent(total_lh, total_lf, 1), coverage.Threshold{ .value = opts.fail_under } },
         );
     }
     return passes;
@@ -150,14 +150,18 @@ fn writePercent(
     color: bool,
 ) !void {
     var buf: [32]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "{d:.1}% ({d}/{d})", .{ pct, hit, total }) catch buf[0..0];
+    // With nothing to cover there is no figure.
+    const text = if (total == 0)
+        "- (0/0)"
+    else
+        std.fmt.bufPrint(&buf, "{d:.1}% ({d}/{d})", .{ coverage.shownPercent(hit, total, 1), hit, total }) catch buf[0..0];
 
-    if (color) {
+    if (color and total != 0) {
         const code = colorFor(pct);
         try writer.writeAll(code);
     }
     try writePadded(writer, text, col_width);
-    if (color) try writer.writeAll(ANSI_RESET);
+    if (color and total != 0) try writer.writeAll(ANSI_RESET);
 }
 
 /// The Functions column. With nothing found there is nothing to report: a

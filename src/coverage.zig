@@ -49,6 +49,51 @@ pub const FileCoverage = struct {
     }
 };
 
+/// The percentage to print with `decimals` decimal places. Rounded, except
+/// that only everything reads as 100 and only nothing as 0. Thresholds compare
+/// the unrounded figure.
+pub fn shownPercent(hit: usize, found: usize, decimals: u8) f64 {
+    if (found == 0) return 100.0;
+    const scale = std.math.pow(f64, 10, @floatFromInt(decimals));
+    const pct = @as(f64, @floatFromInt(hit)) / @as(f64, @floatFromInt(found)) * 100.0;
+    var units = @round(pct * scale);
+    if (hit < found) units = @min(units, 100 * scale - 1);
+    if (hit > 0) units = @max(units, 1);
+    return units / scale;
+}
+
+test shownPercent {
+    const expect = std.testing.expectEqual;
+    try expect(@as(f64, 99.9), shownPercent(2499, 2500, 1));
+    try expect(@as(f64, 99.9), shownPercent(9999999, 10000000, 1));
+    try expect(@as(f64, 100), shownPercent(2500, 2500, 1));
+    try expect(@as(f64, 0.1), shownPercent(1, 100000, 1));
+    try expect(@as(f64, 0), shownPercent(0, 100000, 1));
+    try expect(@as(f64, 99.99), shownPercent(99999999, 100000000, 2));
+    try expect(@as(f64, 0.01), shownPercent(1, 100000000, 2));
+    // Otherwise the nearest.
+    try expect(@as(f64, 66.7), shownPercent(2, 3, 1));
+    try expect(@as(f64, 100), shownPercent(0, 0, 1));
+}
+
+/// A --fail-under threshold as printed: with one decimal place, or with all
+/// its digits where that would round it.
+pub const Threshold = struct {
+    value: f64,
+
+    pub fn format(t: Threshold, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (@round(t.value * 10) / 10 == t.value) return writer.print("{d:.1}", .{t.value});
+        try writer.print("{d}", .{t.value});
+    }
+};
+
+test Threshold {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("80.0 99.9 99.96", try std.fmt.bufPrint(&buf, "{f} {f} {f}", .{
+        Threshold{ .value = 80 }, Threshold{ .value = 99.9 }, Threshold{ .value = 99.96 },
+    }));
+}
+
 pub const Summary = struct {
     lines_found: u32,
     lines_hit: u32,

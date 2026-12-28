@@ -20,6 +20,8 @@ pub const Class = enum {
 pub const Kind = enum {
     /// A .zcov file that could not be read or resolved.
     unreadable_capture,
+    /// A .zcov file that does not match the binary or sources on disk.
+    stale_capture,
     /// A test process that could not write its .zcov.
     unwritten_capture,
     /// A .zcov written into the project instead of zig-cov's directory.
@@ -40,6 +42,7 @@ pub const Kind = enum {
     pub fn class(kind: Kind) Class {
         return switch (kind) {
             .unreadable_capture,
+            .stale_capture,
             .unwritten_capture,
             .stray_capture,
             .unreadable_line_table,

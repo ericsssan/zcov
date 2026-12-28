@@ -57,7 +57,7 @@ pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const covera
     try writer.writeAll("  \"summary\": {\n");
     try writer.print("    \"lines_found\": {d},\n", .{data.summary.lines_found});
     try writer.print("    \"lines_hit\": {d},\n", .{data.summary.lines_hit});
-    try writer.print("    \"line_percent\": {d:.2},\n", .{data.summary.linePercent()});
+    try writer.print("    \"line_percent\": {d:.2},\n", .{coverage.shownPercent(data.summary.lines_hit, data.summary.lines_found, 2)});
     // Lines left out of lines_found: the counters could not settle them.
     try writer.print("    \"lines_unsettled\": {d},\n", .{data.summary.lines_unsettled});
     try writer.print("    \"functions_found\": {d},\n", .{data.summary.functions_found});
@@ -66,12 +66,12 @@ pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const covera
     if (data.summary.functions_found == 0) {
         try writer.writeAll("    \"function_percent\": null,\n");
     } else {
-        try writer.print("    \"function_percent\": {d:.2},\n", .{data.summary.functionPercent()});
+        try writer.print("    \"function_percent\": {d:.2},\n", .{coverage.shownPercent(data.summary.functions_hit, data.summary.functions_found, 2)});
     }
     // What the counters recorded, with no line attribution in between.
     try writer.print("    \"blocks_found\": {d},\n", .{data.summary.blocks_found});
     try writer.print("    \"blocks_hit\": {d},\n", .{data.summary.blocks_hit});
-    try writer.print("    \"block_percent\": {d:.2}\n", .{data.summary.blockPercent()});
+    try writer.print("    \"block_percent\": {d:.2}\n", .{coverage.shownPercent(data.summary.blocks_hit, data.summary.blocks_found, 2)});
     try writer.writeAll("  },\n");
 
     // Per-file entries.
@@ -86,7 +86,7 @@ pub fn write(gpa: std.mem.Allocator, writer: *std.Io.Writer, data: *const covera
         const lf = fc.lines.len;
         try writer.print("      \"lines_found\": {d},\n", .{lf});
         try writer.print("      \"lines_hit\": {d},\n", .{lh});
-        try writer.print("      \"line_percent\": {d:.2},\n", .{percent(lh, lf)});
+        try writer.print("      \"line_percent\": {d:.2},\n", .{coverage.shownPercent(lh, lf, 2)});
 
         try writer.writeAll("      \"lines\": [");
         for (fc.lines, 0..) |lc, j| {
@@ -125,11 +125,6 @@ fn countHitLines(lines: []const coverage.LineCoverage) usize {
         n += 1;
     };
     return n;
-}
-
-fn percent(hit: usize, found: usize) f64 {
-    if (found == 0) return 100.0;
-    return @as(f64, @floatFromInt(hit)) / @as(f64, @floatFromInt(found)) * 100.0;
 }
 
 // ---------------------------------------------------------------------------

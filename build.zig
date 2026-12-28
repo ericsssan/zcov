@@ -122,6 +122,7 @@ pub fn build(b: *std.Build) void {
     itest_options.addOptionPathUntracked("cache_dir", .cache_root);
     itest_options.addOptionPath("rt_lib_path", rt_obj.getEmittedBin());
     itest_options.addOptionPathUntracked("sample_dir", b.path("test/sample"));
+    itest_options.addOptionPathUntracked("generated_dir", b.path("test/generated"));
     itest_options.addOptionPathUntracked("failing_dir", b.path("test/failing"));
     // A project with no zig-cov setup in its build.zig.
     itest_options.addOptionPathUntracked("zero_setup_dir", b.path("test/zero-setup"));

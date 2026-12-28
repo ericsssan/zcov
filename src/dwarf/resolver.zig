@@ -75,6 +75,9 @@ pub fn resolveAddresses(
 
 /// Line, block, and function records resolved from one coverage capture.
 pub const Analysis = struct {
+    /// How many counters the binary has, one per instrumented block. Null when
+    /// its format does not say.
+    counters_len: ?u64 = null,
     /// One entry per input PC, in input order.
     hits: []ResolvedLocation,
     /// One entry per coverable source line (whether hit or not). Feeding these
@@ -239,7 +242,7 @@ pub fn analyze(
         errdefer freeLocations(allocator, hits);
         hits = try dropPastEof(allocator, io, hits);
         coverable = try dropPastEof(allocator, io, coverable);
-        return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
+        return .{ .counters_len = countersLen(image), .hits = hits, .coverable = coverable, .blocks = blocks, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
     }
 
     // Map both the executed PCs and every block start into DWARF address space.
@@ -311,7 +314,7 @@ pub fn analyze(
     hits = try dropPastEof(allocator, io, hits);
     coverable = try dropPastEof(allocator, io, coverable);
     left_out = try dropPastEof(allocator, io, left_out);
-    return .{ .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
+    return .{ .counters_len = countersLen(image), .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
 }
 
 // ---------------------------------------------------------------------------
@@ -465,6 +468,11 @@ fn addMissedHits(
     const all = try allocator.realloc(hits, hits.len + extra.items.len);
     @memcpy(all[hits.len..], extra.items);
     return all;
+}
+
+fn countersLen(image: ?cfg_binary.Image) ?u64 {
+    const counters = (image orelse return null).counters orelse return null;
+    return counters.len;
 }
 
 const OpenedBinary = struct { dir: std.Io.Dir, path: std.Build.Cache.Path };

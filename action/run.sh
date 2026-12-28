@@ -198,8 +198,9 @@ counts=$(jq -er '.summary | "\(.lines_hit) \(.lines_found) \(.lines_unsettled)"'
 read -r hit found unsettled <<<"$counts"
 # zig-cov calls no lines 100%.
 [ "$found" -gt 0 ] || die "no lines were measured"
-# Rounded down, so that 99.96% does not read as 100.0%.
-percent=$(awk -v h="$hit" -v f="$found" 'BEGIN { p = int(h * 1000 / f); printf "%d.%d", p / 10, p % 10 }')
+# Rounded down, so that 99.96% does not read as 100.0%, but not to 0.0% when
+# some lines ran.
+percent=$(awk -v h="$hit" -v f="$found" 'BEGIN { p = int(h * 1000 / f); if (p == 0 && h > 0) p = 1; printf "%d.%d", p / 10, p % 10 }')
 
 foreign_warning=
 [ "$tests_foreign" = false ] ||
@@ -236,7 +237,7 @@ else
                 | gsub("\\|"; "&#124;") | gsub("`"; "&#96;") | gsub("\\["; "&#91;")
                 | gsub("[\r\n]"; " ");
             def pct: if .lines_found == 0 then "-"
-                else "\((.lines_hit * 1000 / .lines_found | floor) / 10)%" end;
+                else "\(([(.lines_hit * 1000 / .lines_found | floor), (if .lines_hit > 0 then 1 else 0 end)] | max) / 10)%" end;
             (.files | sort_by(.lines_hit - .lines_found, .path)) as $files
             | "| File | Lines | Missed | Coverage |",
               "| --- | ---: | ---: | ---: |",
