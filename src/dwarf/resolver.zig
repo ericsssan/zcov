@@ -743,8 +743,8 @@ fn inlinedCalls(
 }
 
 /// A line-table row says where an instruction came from, not that the line ran.
-/// Code with no source of its own (the join after an `else` prong, the test of
-/// an `and`'s result) carries the line written last, and runs when that line
+/// Code with no source of its own (the join after a `switch`, the test of an
+/// `and`'s result) carries the line written last, and runs when that line
 /// did not. So on the lines where that happens (`branches.sharedCodeLines`), a
 /// function with rows of a line in code not shown to have run keeps its rows in
 /// code that did run only if each of the former is in a block dominated by one

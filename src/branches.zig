@@ -322,8 +322,10 @@ pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Au
 
 /// The lines where a line-table row in shared code can pass for the line's own.
 /// The code after a `switch`, a skipped operand or a branch carries the line
-/// written last, which is the last of an `else` or `_` prong, of the right side
-/// of an `and`, `or`, `orelse` or `catch`, or of a body without braces.
+/// written last, which is the last of a switch prong, of the right side of an
+/// `and`, `or`, `orelse` or `catch`, or of a body without braces. Every prong
+/// counts, not only `else` and `_`: which one is written last depends on the
+/// switch.
 /// Braced bodies of `if`, loops and the like are `conditionalBodies`' concern.
 /// Allocates the result and the parse tree with `arena`.
 pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, void) {
@@ -373,9 +375,7 @@ pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Auto
         } else if (tree.fullFor(node)) |full| {
             try l.addBodies(full.ast.then_expr, full.ast.else_expr.unwrap());
         } else if (tree.fullSwitchCase(node)) |case| {
-            const catch_all = case.ast.values.len == 0 or (case.ast.values.len == 1 and
-                std.mem.eql(u8, tree.getNodeSource(case.ast.values[0]), "_"));
-            if (catch_all) try l.add(case.ast.target_expr, null);
+            try l.add(case.ast.target_expr, null);
         } else switch (tree.nodeTag(node)) {
             .bool_and, .bool_or, .@"orelse", .@"catch" => |tag| {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
@@ -1002,8 +1002,8 @@ test "copiedFunctionLines: a source that does not parse" {
     }
 }
 
-test "sharedCodeLines: else and _ prongs and the right sides of and, or, orelse and catch" {
-    try expectSharedLines(&.{ 3, 4, 10, 11, 12, 13, 17, 19 },
+test "sharedCodeLines: switch prongs and the right sides of and, or, orelse and catch" {
+    try expectSharedLines(&.{ 3, 4, 7, 8, 9, 10, 11, 12, 13, 17, 19 },
         \\fn f(a: bool, b: bool, n: u8) void {
         \\    if (a and
         \\        b or
