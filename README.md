@@ -741,7 +741,14 @@ without it the step still reports a percentage, with a warning.
 The pinned release, v0.4.1, has no status file, so the step relies on its
 messages, and v0.4.1 does not always say when it could not check: for example
 when it runs `build.zig` directly because it cannot write to the project
-directory. With a release that writes one, the step also requires the file
+directory. With the manual `coverage-rt` setup, v0.4.1 can also omit a
+fuzz-enabled test built for another target without warning, so the Action can
+pass `fail-under` based on the tests it measured. The new CLI lists these
+tests, records a `foreign_target` gap in the status file, and exits 1 when
+`--fail-under` is above 0. The Action will pick up this behavior when its
+release pin advances.
+
+With a release that writes a status file, the step also requires the file
 after each run, and fails when it is missing or unreadable or lists lost
 coverage other than tests for another target, and, with `fail-under`, when the
 run is not complete.
