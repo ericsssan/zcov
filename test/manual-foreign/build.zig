@@ -1,5 +1,5 @@
-// The manual setup with host coverage and an optional foreign test built
-// for fuzzing, without the host coverage runtime.
+// The manual setup with host coverage and an optional foreign test with
+// fuzz instrumentation but without the host coverage runtime.
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
@@ -7,8 +7,10 @@ pub fn build(b: *std.Build) void {
     const rt_path = b.option([]const u8, "coverage-rt", "zig-cov-rt path") orelse null;
     const cross = b.option(bool, "cross", "Build the foreign test") orelse true;
     const host = b.graph.host.result;
+    // Use ELF for fuzz instrumentation and a different CPU so Zig skips the
+    // foreign run on either Linux architecture.
     const foreign_query: std.Target.Query = if (host.os.tag == .linux)
-        .{ .cpu_arch = .x86_64, .os_tag = .windows }
+        .{ .cpu_arch = if (host.cpu.arch == .x86_64) .aarch64 else .x86_64, .os_tag = .linux, .abi = .musl }
     else
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl };
 
