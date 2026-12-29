@@ -132,6 +132,15 @@ jobs:
           version: master
           use-cache: false
 
+      - name: Check Zig master's LLVM major
+        continue-on-error: true
+        run: |
+          sh scripts/test-zig-llvm-major.sh
+          # Zig's built-in ar prints the version of the LLVM linked into Zig.
+          if llvm_version=$(zig ar --version 2>/dev/null); then
+            printf '%s\n' "$llvm_version" | sh scripts/check-zig-llvm-major.sh
+          fi
+
       - name: Build with Zig master
         run: zig build -j4
 
