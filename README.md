@@ -405,9 +405,8 @@ A run can be missing code and still be called complete:
   optional setup that the setup does not instrument, or a test process killed
   before it could write (a timeout the run does not report as a failure)
   leaves no entry.
-- With the optional setup, a test for another target that the setup did
-  instrument is not listed, and nor is one in a step reached only by some other
-  route than `test` and the arguments after `--`.
+- With the optional setup, a test for another target in a step reached only
+  by some other route than `test` and the arguments after `--` is not listed.
 - A single stripped module inside an otherwise debuggable test binary is left
   out without a warning.
 - A capture written to a directory other than zig-cov's or the project's is not

@@ -146,8 +146,8 @@ fn instrument(b: *std.Build, step: *std.Build.Step, walk: *Walk) !void {
     const t = resolved.result;
     const host = b.graph.host.result;
     if (t.cpu.arch != host.cpu.arch or t.os.tag != host.os.tag or t.abi != host.abi) {
-        // The manual setup may have instrumented it after all.
-        if (walk.rt_path == null and compile.root_module.fuzz == true) return;
+        // Fuzz counters alone do not mean a test links the coverage runtime
+        // or can run on this machine.
         const line = try std.fmt.allocPrint(b.allocator, "{s} ({t}-{t}-{t})", .{ compile.name, t.cpu.arch, t.os.tag, t.abi });
         try walk.foreign.append(b.allocator, line);
         return;
