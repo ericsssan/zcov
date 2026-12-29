@@ -333,14 +333,17 @@ pub fn main(init: std.process.Init) !void {
         step += 1;
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked ({s})\n", .{ step, marked, mode });
     }
-    // And for a CPU with the fewest features: on AArch64 `generic` lacks LSE,
-    // so counters are incremented differently. Zig's compiler_rt does not build
-    // for x86-64 `generic`.
+    // Exercise the AArch64 counter retry loop with LSE disabled. Zig 0.18
+    // rejects `generic` on Apple Silicon, so disable LSE on its baseline CPU.
+    // Zig's compiler_rt does not build for x86-64 `generic`.
     {
-        const cpu = if (builtin.cpu.arch == .aarch64) "generic" else "baseline";
+        const cpu = switch (builtin.cpu.arch) {
+            .aarch64 => if (builtin.os.tag == .macos) "baseline-lse" else "generic",
+            else => "baseline",
+        };
         const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir, "Debug", cpu);
         step += 1;
-        std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked (Debug, -Dcpu={s})\n", .{ step, marked, cpu });
+        std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy/src/cpu.zig are reported as marked (Debug, -Dcpu={s})\n", .{ step, marked, cpu });
     }
 
     // An optimised build is noted as approximate, with the wrapper
