@@ -405,9 +405,8 @@ A run can be missing code and still be called complete:
   optional setup that the setup does not instrument, or a test process killed
   before it could write (a timeout the run does not report as a failure)
   leaves no entry.
-- With the optional setup, a test for another target that the setup did
-  instrument is not listed, and nor is one in a step reached only by some other
-  route than `test` and the arguments after `--`.
+- With the optional setup, a test for another target in a step reached only
+  by some other route than `test` and the arguments after `--` is not listed.
 - A single stripped module inside an otherwise debuggable test binary is left
   out without a warning.
 - A capture written to a directory other than zig-cov's or the project's is not
@@ -742,7 +741,14 @@ without it the step still reports a percentage, with a warning.
 The pinned release, v0.4.1, has no status file, so the step relies on its
 messages, and v0.4.1 does not always say when it could not check: for example
 when it runs `build.zig` directly because it cannot write to the project
-directory. With a release that writes one, the step also requires the file
+directory. With the manual `coverage-rt` setup, v0.4.1 can also omit a
+fuzz-enabled test built for another target without warning, so the Action can
+pass `fail-under` based on the tests it measured. The new CLI lists these
+tests, records a `foreign_target` gap in the status file, and exits 1 when
+`--fail-under` is above 0. The Action will pick up this behavior when its
+release pin advances.
+
+With a release that writes a status file, the step also requires the file
 after each run, and fails when it is missing or unreadable or lists lost
 coverage other than tests for another target, and, with `fail-under`, when the
 run is not complete.

@@ -723,9 +723,8 @@ fn readStatus(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !std.json.Pa
     return std.json.parseFromSlice(Status, gpa, text, .{ .allocate = .alloc_always });
 }
 
-/// The three ways a test for another target went unmeasured with nothing said:
-/// no wrapper to list it in a read-only checkout or with b.lazyImport, and a
-/// step named in the build arguments that the listing did not look at.
+/// Known and unchecked foreign targets, including a fuzz-enabled foreign
+/// test in an ordinary manual setup and the same build with only host tests.
 fn checkStatus(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -745,13 +744,21 @@ fn checkStatus(
     try ro.setPermissions(io, .fromMode(0o555));
     defer ro.setPermissions(io, .fromMode(0o755)) catch {};
 
-    const Case = struct { name: []const u8, dir: []const u8, step: ?[]const u8 = null, gap: ?[]const u8 };
+    const Case = struct {
+        name: []const u8,
+        dir: []const u8,
+        build_arg: ?[]const u8 = null,
+        gap: ?[]const u8,
+        foreign_name: ?[]const u8 = null,
+    };
     for ([_]Case{
         .{ .name = "read-only", .dir = read_only, .gap = "targets_unchecked" },
         .{ .name = "lazy-options", .dir = build_options.lazy_options_dir, .gap = "targets_unchecked" },
-        .{ .name = "named-step", .dir = build_options.named_step_dir, .step = "matrix", .gap = "foreign_target" },
+        .{ .name = "named-step", .dir = build_options.named_step_dir, .build_arg = "matrix", .gap = "foreign_target" },
         // The same project with nothing left out.
         .{ .name = "complete", .dir = build_options.named_step_dir, .gap = null },
+        .{ .name = "manual-foreign", .dir = build_options.manual_foreign_dir, .gap = "foreign_target", .foreign_name = "foreign-fuzz (" },
+        .{ .name = "manual-native", .dir = build_options.manual_foreign_dir, .build_arg = "-Dcross=false", .gap = null },
     }) |case| {
         // Root writes to a read-only directory, so the wrapper is written.
         if (std.mem.eql(u8, case.name, "read-only") and std.c.getuid() == 0) continue;
@@ -761,8 +768,9 @@ fn checkStatus(
         defer gpa.free(status_path);
         const status_arg = try std.fmt.allocPrint(gpa, "--status-file={s}", .{status_path});
         defer gpa.free(status_arg);
-        const argv = [_][]const u8{ cli, "test", "--format=lcov", "--fail-under=1", project_arg, status_arg, "--", case.step orelse "-j4" };
-        const result = try std.process.run(gpa, io, .{ .argv = &argv, .environ_map = &env });
+        const args = [_][]const u8{ cli, "test", "--format=lcov", "--fail-under=1", project_arg, status_arg, "--", "-j4", case.build_arg orelse "" };
+        const argv = args[0 .. args.len - @intFromBool(case.build_arg == null)];
+        const result = try std.process.run(gpa, io, .{ .argv = argv, .environ_map = &env });
         defer gpa.free(result.stdout);
         defer gpa.free(result.stderr);
         std.debug.print("[zig-cov stderr, {s}]\n{s}\n", .{ case.name, result.stderr });
@@ -770,6 +778,10 @@ fn checkStatus(
         const status = try readStatus(gpa, io, status_path);
         defer status.deinit();
         check(status.value.version == 1 and status.value.tests_exit_code == 0, "status: the tests passed");
+        if (case.foreign_name) |name| {
+            check(contains(result.stderr, "zig-cov: not measuring 1 test compile(s)") and
+                contains(result.stderr, name), "status: the fuzz-enabled foreign test must be listed");
+        }
         if (case.gap) |gap| {
             check(result.term == .exited and result.term.exited == 1, "status: --fail-under must fail on an incomplete run");
             check(!status.value.complete and status.value.has(gap), "status: the gap is missing from the status file");
@@ -777,9 +789,10 @@ fn checkStatus(
         }
         check(result.term == .exited and result.term.exited == 0, "status: a complete run must meet the threshold");
         check(status.value.complete and status.value.gaps.len == 0, "status: a complete run has no gap");
+        check(!contains(result.stderr, "zig-cov: not measuring "), "status: a complete run must have no foreign target warning");
 
         // A file already there could be an earlier run's.
-        const again = try std.process.run(gpa, io, .{ .argv = &argv, .environ_map = &env });
+        const again = try std.process.run(gpa, io, .{ .argv = argv, .environ_map = &env });
         defer gpa.free(again.stdout);
         defer gpa.free(again.stderr);
         check(again.term == .exited and again.term.exited == 125, "status: an existing status file must be refused");
