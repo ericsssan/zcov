@@ -1,5 +1,5 @@
-// Judged in every build, including one for AArch64 `-Dcpu=generic`, where a
-// counter increment is a retry loop rather than one instruction.
+// Judged in every build, including AArch64 `-Dcpu=baseline-lse`, where a
+// counter increment uses a byte-exclusive retry loop.
 
 /// A line that never runs must stay listed as missed.
 pub fn classify(n: u32) u32 {
@@ -9,7 +9,7 @@ pub fn classify(n: u32) u32 {
     } else {
         r += 2; //@X
     }
-    // Not judged: with `-Dcpu=generic` this body reads as run (#70).
+    // Without LSE this body can read as run, so it has no marker (#70).
     if (n > 1000) {
         r += 100;
     }
