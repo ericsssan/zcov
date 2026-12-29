@@ -333,14 +333,11 @@ pub fn main(init: std.process.Init) !void {
         step += 1;
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy are reported as marked ({s})\n", .{ step, marked, mode });
     }
-    // Exercise the AArch64 counter retry loop with LSE disabled. Zig 0.18
-    // rejects `generic` on Apple Silicon, so disable LSE on its baseline CPU.
+    // Zig 0.18 no longer accepts the AArch64 `generic` CPU. Disable LSE on
+    // the baseline CPU to exercise the counter retry loop on macOS and Linux.
     // Zig's compiler_rt does not build for x86-64 `generic`.
     {
-        const cpu = switch (builtin.cpu.arch) {
-            .aarch64 => if (builtin.os.tag == .macos) "baseline-lse" else "generic",
-            else => "baseline",
-        };
+        const cpu = if (builtin.cpu.arch == .aarch64) "baseline-lse" else "baseline";
         const marked = try checkAccuracy(gpa, io, init.environ_map, zcov_dir, "Debug", cpu);
         step += 1;
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy/src/cpu.zig are reported as marked (Debug, -Dcpu={s})\n", .{ step, marked, cpu });
@@ -1777,7 +1774,8 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
     var judged: usize = 0;
     var failures: usize = 0;
     for ([_][]const u8{ "src/cpu.zig", "src/cases.zig", "src/root.zig", "src/shared.zig" }) |rel| {
-        // The other files have errors of their own on a generic CPU (#70).
+        // The extra CPU build judges only cpu.zig. The other files have
+        // separate accuracy issues with the non-LSE counter sequence (#70).
         if (cpu != null and !std.mem.eql(u8, rel, "src/cpu.zig")) break;
         if (std.mem.eql(u8, rel, "src/shared.zig") and !std.mem.eql(u8, mode, "Debug")) continue;
         const src_path = try std.fs.path.join(gpa, &.{ build_options.accuracy_dir, rel });
