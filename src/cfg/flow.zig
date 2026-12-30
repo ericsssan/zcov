@@ -434,6 +434,9 @@ const Cfg = struct {
             if (i + 1 < n and (ends_block or addrs.items[i] + insn.len != addrs.items[i + 1])) leader[i + 1] = true;
         }
         for (probes) |pr| leader[indexOf(addrs.items, pr.addr) orelse return error.Undecodable] = true;
+        for (f.address_taken) |a| if (indexOf(addrs.items, a)) |i| {
+            leader[i] = true;
+        };
 
         var self: Cfg = .{};
         errdefer self.deinit(gpa);
@@ -491,11 +494,15 @@ const Cfg = struct {
             }
         }
 
-        // Jump tables are not decoded. Any block nothing jumps to could be one
-        // of their targets, so give it every indirect jump as a predecessor.
+        // Jump tables are not decoded. A block whose address the data holds,
+        // or that nothing jumps to, could be one of their targets, so give it
+        // every indirect jump as a predecessor. A branch to a block does not
+        // rule that out: `continue :sw` branches to a prong the switch also
+        // reaches through its table.
         if (has_indirect) {
             for (1..nb) |t| {
-                if (self.preds.items[t].items.len != 0) continue;
+                const taken = indexOf(f.address_taken, self.blocks.items[t].start) != null;
+                if (!taken and self.preds.items[t].items.len != 0) continue;
                 self.blocks.items[t].maybe_indirect = true;
                 for (0..nb) |s| {
                     if (self.blocks.items[s].indirect) try self.edge(gpa, @intCast(s), @intCast(t));
@@ -1045,6 +1052,30 @@ test "without a merged increment the table's addresses are used" {
     defer result.deinit(testing.allocator);
     try testing.expect(!result.followed);
     try testing.expectEqual(@as(?Status, .not_executed), result.statusAt(0x10));
+}
+
+test "a jump table target that is also branched to keeps the table's edge" {
+    // A labeled switch: `continue :sw` branches to the first prong, which the
+    // switch also reaches through its table.
+    const code = comptime a64.bytes(&.{
+        0xD61F_0100, //          0x00 entry (ran): br x8
+        a64.cbz(0x04, 0x0c), //  0x04 first prong
+        a64.b(0x08, 0x04), //    0x08 continue (never ran)
+        a64.b(0x0c, 0x18), //    0x0c leave the switch (ran)
+        a64.nop, //              0x10 second prong
+        a64.b(0x14, 0x18), //    0x14
+        a64.ret, //              0x18
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code, .address_taken = &.{ 0x04, 0x10 } }};
+    const probes = [_]Probe{
+        .{ .addr = 0x00, .executed = true },
+        .{ .addr = 0x08, .executed = false },
+        .{ .addr = 0x0c, .executed = true },
+    };
+    var got: [2]?Status = undefined;
+    try statuses(.aarch64, &fns, &probes, &.{ 0x04, 0x10 }, &got);
+    try testing.expectEqual(@as(?Status, .executed), got[0]);
+    try testing.expectEqual(@as(?Status, .unknown), got[1]);
 }
 
 test "a panic path is presumed not taken, and the merge point ran" {

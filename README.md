@@ -876,7 +876,6 @@ zig build bench
   Known errors that remain:
 
   - Counters are 8 bits and wrap, so a body that ran a multiple of 256 times reads as missed (see Block coverage).
-  - In Debug builds, a prong of a labeled `switch` with `continue` can read as run, all its lines, when it did not run. This has been seen where the `switch` has no `else` prong, or one that is `unreachable` or returns ([#70](https://github.com/ericsssan/zcov/issues/70)).
   - In optimised builds, line figures are approximate. A line the optimiser removed, merged or turned into a branch-free select can read as missed although it ran, or as run although it did not. `zig-cov test` prints a note when a module of a test is built that way, but not when it cannot use its wrapper: a `build.zig` that calls `b.lazyImport`, or a project directory it cannot write to.
   - In `ReleaseSafe`, `ReleaseFast` and `ReleaseSmall`, a line that never ran can read as run when it shares code with a path that did, such as one error return. This has been seen for `break :blk` in a `catch` or `switch` value prong, a plain `try`, and `return e` in a `catch` prong.
   - Zig's debug info for inline calls sometimes files a line under the wrong source file. Rows that point past the end of a file are dropped; the rest cannot be detected.

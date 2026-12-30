@@ -23,6 +23,9 @@ pub const Function = struct {
     file_offset: usize = 0,
     /// Sorted, non-overlapping ranges in file coordinates.
     data: []const DataRange = &.{},
+    /// Sorted addresses inside the function, past its start, that the image's
+    /// data holds. A jump table's targets are among them.
+    address_taken: []const u64 = &.{},
 
     fn lessThan(_: void, a: Function, b: Function) bool {
         return a.addr < b.addr;
@@ -34,6 +37,8 @@ pub const Image = struct {
     /// Sorted by address, non-overlapping. `code` points into the file bytes.
     functions: []Function,
     data_ranges: []const DataRange = &.{},
+    /// Backs every function's `address_taken`.
+    address_taken: []const u64 = &.{},
     /// Where the coverage counters are, one byte each, in the order of the
     /// compiler's table of blocks.
     counters: ?Counters = null,
@@ -43,6 +48,7 @@ pub const Image = struct {
     pub fn deinit(self: *Image, gpa: std.mem.Allocator) void {
         gpa.free(self.functions);
         gpa.free(self.data_ranges);
+        gpa.free(self.address_taken);
         self.* = undefined;
     }
 };
@@ -143,18 +149,113 @@ fn loadElf(gpa: std.mem.Allocator, file: []const u8) !?Image {
         break;
     }
     var image = (try finishImage(gpa, arch, &out)) orelse return null;
+    errdefer image.deinit(gpa);
     image.counters = elfCounters(file, shoff, shentsize, shnum);
+
+    var words: std.ArrayList(u64) = .empty;
+    defer words.deinit(gpa);
+    try appendElfPointers(gpa, &words, image, file, shoff, shentsize, shnum);
+    try setAddressTaken(gpa, &image, &words);
     return image;
 }
 
-fn elfCounters(file: []const u8, shoff: u64, shentsize: u16, shnum: u16) ?Image.Counters {
+fn appendElfPointers(
+    gpa: std.mem.Allocator,
+    words: *std.ArrayList(u64),
+    image: Image,
+    file: []const u8,
+    shoff: u64,
+    shentsize: u16,
+    shnum: u16,
+) !void {
+    const names = elfSectionNames(file, shoff, shentsize, shnum) orelse "";
+    // The coverage tables hold the address of every block, so they are left
+    // out, whether filled in the file or by relocation.
+    var skipped: std.ArrayList([2]u64) = .empty;
+    defer skipped.deinit(gpa);
+    for (0..shnum) |s| {
+        const h = shoff +| s *| shentsize;
+        if (!std.mem.startsWith(u8, symbolName(names, int(u32, file, h) orelse continue), "__sancov")) continue;
+        const addr = int(u64, file, h +| 16) orelse continue;
+        try skipped.append(gpa, .{ addr, addr +| (int(u64, file, h +| 32) orelse continue) });
+    }
+    // R_AARCH64_RELATIVE or R_X86_64_RELATIVE.
+    const relative: u32 = if (image.arch == .aarch64) 1027 else 8;
+    for (0..shnum) |s| {
+        const h = shoff +| s *| shentsize;
+        const name = symbolName(names, int(u32, file, h) orelse continue);
+        const typ = int(u32, file, h +| 4) orelse continue;
+        const flags = int(u64, file, h +| 8) orelse continue;
+        const off = int(u64, file, h +| 24) orelse continue;
+        const size = int(u64, file, h +| 32) orelse continue;
+        if (flags & 0x2 == 0 or off > file.len or size > file.len - off) continue; // SHF_ALLOC
+        if (typ == 1 and flags & 0x4 == 0) { // SHT_PROGBITS, not SHF_EXECINSTR
+            if (std.mem.startsWith(u8, name, "__sancov")) continue;
+            try appendCodePointers(gpa, words, image.functions, file, off, size);
+        } else if (typ == 4) { // SHT_RELA: a position-independent image
+            var at = off;
+            next: while (off + size - at >= 24) : (at += 24) {
+                if ((int(u32, file, at + 8) orelse continue) != relative) continue;
+                const where = int(u64, file, at) orelse continue;
+                for (skipped.items) |range| if (where >= range[0] and where < range[1]) continue :next;
+                const target = int(u64, file, at + 16) orelse continue;
+                if (find(image.functions, target) != null) try words.append(gpa, target);
+            }
+        }
+    }
+}
+
+/// Appends the 8-byte words of a section that point into the code.
+fn appendCodePointers(
+    gpa: std.mem.Allocator,
+    words: *std.ArrayList(u64),
+    functions: []const Function,
+    file: []const u8,
+    off: u64,
+    size: u64,
+) !void {
+    if (off > file.len or size > file.len - off) return;
+    var at: usize = @intCast(off);
+    const end: usize = @intCast(off + size);
+    while (end - at >= 8) : (at += 8) {
+        const word = std.mem.readInt(u64, file[at..][0..8], .little);
+        if (find(functions, word) != null) try words.append(gpa, word);
+    }
+}
+
+/// Gives each function the pointers into it. Takes the list's allocation.
+fn setAddressTaken(gpa: std.mem.Allocator, image: *Image, words: *std.ArrayList(u64)) !void {
+    std.mem.sort(u64, words.items, {}, std.sort.asc(u64));
+    var kept: usize = 0;
+    for (words.items) |w| {
+        if (kept > 0 and words.items[kept - 1] == w) continue;
+        words.items[kept] = w;
+        kept += 1;
+    }
+    words.shrinkRetainingCapacity(kept);
+    const all = try words.toOwnedSlice(gpa);
+    image.address_taken = all;
+    var i: usize = 0;
+    for (image.functions) |*f| {
+        while (i < all.len and all[i] <= f.addr) i += 1;
+        const first = i;
+        while (i < all.len and all[i] - f.addr < f.code.len) i += 1;
+        f.address_taken = all[first..i];
+    }
+}
+
+fn elfSectionNames(file: []const u8, shoff: u64, shentsize: u16, shnum: u16) ?[]const u8 {
     const names_index = int(u16, file, 0x3E) orelse return null;
     if (names_index >= shnum) return null;
     const names_header = shoff +| @as(u64, names_index) *| shentsize;
     const names_off = int(u64, file, names_header +| 24) orelse return null;
     const names_size = int(u64, file, names_header +| 32) orelse return null;
     if (names_off > file.len or names_size > file.len - names_off) return null;
-    const names = file[@intCast(names_off)..][0..@intCast(names_size)];
+    return file[@intCast(names_off)..][0..@intCast(names_size)];
+}
+
+fn elfCounters(file: []const u8, shoff: u64, shentsize: u16, shnum: u16) ?Image.Counters {
+    const names = elfSectionNames(file, shoff, shentsize, shnum) orelse return null;
     for (0..shnum) |s| {
         const h = shoff +| s *| shentsize;
         const name = symbolName(names, int(u32, file, h) orelse return null);
@@ -187,6 +288,9 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     var dice_size: u64 = 0;
 
     var counters: ?Image.Counters = null;
+    // Sections whose contents may point into the code.
+    var data_sections: std.ArrayList(Section) = .empty;
+    defer data_sections.deinit(gpa);
 
     var lc: u64 = 32;
     for (0..ncmds) |_| {
@@ -203,13 +307,23 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
                         .addr = int(u64, file, s +| 32) orelse return null,
                         .len = int(u64, file, s +| 40) orelse return null,
                     };
-                    try sections.append(gpa, .{
+                    const section: Section = .{
                         .addr = int(u64, file, s +| 32) orelse return null,
                         .size = int(u64, file, s +| 40) orelse return null,
                         .off = int(u32, file, s +| 48) orelse return null,
                         // S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS
                         .exec = flags & 0x8000_0400 != 0,
-                    });
+                    };
+                    try sections.append(gpa, section);
+                    // Not zero-filled, and not a coverage table, which holds
+                    // the address of every block.
+                    const zerofill = switch (flags & 0xFF) {
+                        0x1, 0xC, 0x12 => true,
+                        else => false,
+                    };
+                    const name = std.mem.sliceTo(file[@intCast(s)..][0..16], 0);
+                    if (!section.exec and !zerofill and !std.mem.startsWith(u8, name, "__sancov"))
+                        try data_sections.append(gpa, section);
                 }
             },
             0x2 => { // LC_SYMTAB
@@ -324,6 +438,12 @@ fn loadMachO(gpa: std.mem.Allocator, file: []const u8) !?Image {
     image.data_ranges = data.allocatedSlice();
     image.counters = counters;
     data = .empty;
+    errdefer image.deinit(gpa);
+
+    var words: std.ArrayList(u64) = .empty;
+    defer words.deinit(gpa);
+    for (data_sections.items) |sec| try appendCodePointers(gpa, &words, image.functions, file, sec.off, sec.size);
+    try setAddressTaken(gpa, &image, &words);
     return image;
 }
 
@@ -421,6 +541,52 @@ test "only the first symbol table is read" {
     defer image.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), image.functions.len);
     try testing.expectEqual(@as(u64, 0x1000), image.functions[0].addr);
+}
+
+test "the pointers into a function come from data and relative relocations" {
+    var f: [1024]u8 = @splat(0);
+    @memcpy(f[0..6], &[_]u8{ 0x7f, 'E', 'L', 'F', 2, 1 });
+    std.mem.writeInt(u16, f[0x12..][0..2], 183, .little); // EM_AARCH64
+    std.mem.writeInt(u64, f[0x28..][0..8], 64, .little); // e_shoff
+    std.mem.writeInt(u16, f[0x3A..][0..2], 64, .little); // e_shentsize
+    std.mem.writeInt(u16, f[0x3C..][0..2], 7, .little); // e_shnum
+    std.mem.writeInt(u16, f[0x3E..][0..2], 3, .little); // e_shstrndx
+    const names = "\x00.data.rel.ro\x00__sancov_pcs1\x00";
+    @memcpy(f[600..][0..names.len], names);
+    const Header = struct { name: u32 = 0, typ: u32, flags: u64 = 0, addr: u64 = 0, off: u64, size: u64 };
+    const headers = [_]Header{
+        .{ .typ = 1, .flags = 0x6, .addr = 0x1000, .off = 512, .size = 32 }, // code
+        .{ .typ = 2, .off = 640, .size = 24 }, // symbols
+        .{ .typ = 3, .off = 600, .size = names.len },
+        .{ .name = 1, .typ = 1, .flags = 0x3, .addr = 0x2000, .off = 672, .size = 16 },
+        .{ .name = 14, .typ = 1, .flags = 0x3, .addr = 0x3000, .off = 688, .size = 16 },
+        .{ .typ = 4, .flags = 0x2, .off = 704, .size = 48 }, // SHT_RELA
+    };
+    for (headers, 1..) |header, i| {
+        const h = 64 + 64 * i;
+        std.mem.writeInt(u32, f[h..][0..4], header.name, .little);
+        std.mem.writeInt(u32, f[h + 4 ..][0..4], header.typ, .little);
+        std.mem.writeInt(u64, f[h + 8 ..][0..8], header.flags, .little);
+        std.mem.writeInt(u64, f[h + 16 ..][0..8], header.addr, .little);
+        std.mem.writeInt(u64, f[h + 24 ..][0..8], header.off, .little);
+        std.mem.writeInt(u64, f[h + 32 ..][0..8], header.size, .little);
+    }
+    f[640 + 4] = 0x12; // global function
+    std.mem.writeInt(u16, f[640 + 6 ..][0..2], 1, .little);
+    std.mem.writeInt(u64, f[640 + 8 ..][0..8], 0x1000, .little);
+    std.mem.writeInt(u64, f[640 + 16 ..][0..8], 32, .little);
+    std.mem.writeInt(u64, f[672..][0..8], 0x1008, .little); // held in the file
+    std.mem.writeInt(u64, f[688..][0..8], 0x100c, .little); // in the coverage table
+    // Relative relocations: one into data, one into the coverage table.
+    for ([_][2]u64{ .{ 0x2008, 0x1014 }, .{ 0x3008, 0x1018 } }, 0..) |rela, i| {
+        const at = 704 + 24 * i;
+        std.mem.writeInt(u64, f[at..][0..8], rela[0], .little);
+        std.mem.writeInt(u32, f[at + 8 ..][0..4], 1027, .little);
+        std.mem.writeInt(u64, f[at + 16 ..][0..8], rela[1], .little);
+    }
+    var image = (try load(testing.allocator, &f)).?;
+    defer image.deinit(testing.allocator);
+    try testing.expectEqualSlices(u64, &.{ 0x1008, 0x1014 }, image.functions[0].address_taken);
 }
 
 test "a symbol table larger than the file is rejected, not walked" {

@@ -182,3 +182,34 @@ pub fn namedLastValue(e: anyerror) u32 {
     };
     return v; //@H
 }
+
+const Op = enum(u32) { push, add };
+
+// A `continue` branches straight to its prong, which the switch also reaches
+// through its jump table. The prong no path takes must not read as run.
+pub fn continued(op: Op) void {
+    sw: switch (op) { //@H
+        .push => {
+            put(1); //@U
+            if (sink == 0) continue :sw .push;
+        },
+        .add => {
+            put(2); //@M
+            put(3); //@M
+        },
+    }
+}
+
+pub fn continuedInt(n: u32) void {
+    sw: switch (n) { //@H
+        0 => {
+            put(1); //@U
+            if (sink == 0) continue :sw 0;
+        },
+        7 => {
+            put(2); //@M
+            put(3); //@M
+        },
+        else => return,
+    }
+}
