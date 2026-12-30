@@ -3,7 +3,8 @@
 //!
 //! The compiler's table gives a code address for every counter, but the
 //! optimiser can move the increment away from it: it merges two increments
-//! into one that picks its counter at run time, for instance. The counter
+//! into one that picks its counter at run time, or the table names the success
+//! path for the increments of the error exits. The counter
 //! values stay right, so zig-cov reads them twice: by the address the table
 //! names, and by the code that increments them. The second reading only turns
 //! lines the first calls missed into run ones.

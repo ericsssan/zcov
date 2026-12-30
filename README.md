@@ -882,7 +882,7 @@ zig build bench
   - Functions that are never referenced are not compiled, so their files or lines are absent rather than 0%.
   - A function zig-cov cannot decode (an architecture other than AArch64 or x86-64, or an instruction its decoder does not know) falls back to address order, where a line is hit if the last counter before it ran. That method has the old errors: lines after a successful `try` read as missed, and lines after code that left early can read as hit.
 
-  On a hand-labelled fixture of 164 lines (Debug, identical on macOS and Linux, AArch64 and x86-64), zig-cov misreports one line, a loop body that ran exactly 256 times. Most of the lines it leaves out as not settled are in switch prongs. Address order alone misreported 34, 7 of them untested lines reported as covered. The integration test pins these cases (`test/accuracy`).
+  `test/accuracy` has 203 lines labelled by hand as run or never run. The integration test fails if one is reported as the opposite of its label. Some labels also allow the line to be left out as not settled.
 - **Function coverage is supported for Debug test builds.** Optimized function
   coverage has not been validated. A function with neither emitted debug
   information nor a recorded inline site is absent from function reports.

@@ -516,16 +516,12 @@ const Cfg = struct {
         // Allocated from `gpa`, which the caller resets for each function.
         if (probes.len > 0 and probes[0].counter != null) {
             const found = try counters.find(gpa, arch, f, addrs.items, insns.items, block_of, self.preds.items, self.succs.items, unknown_entry);
-            // Only where an increment picks its counter by the path taken to
-            // it does the table name the wrong code. Unoptimised code never
-            // does that.
-            self.followed = for (found) |inc| {
-                if (inc.merged and inc.target != null) break true;
-            } else false;
-            if (self.followed) self.increments = found;
+            self.increments = found;
         }
         self.probe_blocks = try gpa.alloc(u32, probes.len);
         for (probes, self.probe_blocks) |pr, *b| b.* = block_of[indexOf(addrs.items, pr.addr).?];
+        self.followed = try self.tableIsWrong(gpa, probes);
+        if (!self.followed) self.increments = &.{};
 
         var pi: usize = 0;
         while (pi < probes.len) {
@@ -560,6 +556,37 @@ const Cfg = struct {
             }
         }
         return self;
+    }
+
+    /// Whether some counter is added to by code the table's address does not
+    /// account for: an increment that picks its counter by the path taken to
+    /// it, or one outside what the table's block dominates, as when the table
+    /// names the success path for the increments of the error exits.
+    /// Unoptimised code does neither.
+    fn tableIsWrong(self: *const Cfg, gpa: std.mem.Allocator, probes: []const Probe) std.mem.Allocator.Error!bool {
+        if (self.increments.len == 0) return false;
+        var named: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        defer named.deinit(gpa);
+        for (probes, self.probe_blocks) |pr, b| try named.put(gpa, pr.counter.?, b);
+
+        const nb: u32 = @intCast(self.blocks.items.len);
+        const order = try reversePostorder(gpa, nb, &[_]u32{0}, self.succs.items);
+        defer gpa.free(order);
+        const idom = try dominators(gpa, nb, order, self.preds.items);
+        defer gpa.free(idom);
+
+        for (self.increments) |inc| {
+            const target = inc.target orelse continue;
+            if (inc.merged) return true;
+            const b = named.get(target) orelse continue;
+            var d = inc.block;
+            if (idom[d] == none) continue; // not reached from the entry
+            while (d != b) {
+                if (idom[d] == d) return true;
+                d = idom[d];
+            }
+        }
+        return false;
     }
 
     /// Applies one counter to the blocks that add to it, and to block `b`,
@@ -1031,6 +1058,42 @@ test "merged increments count where each path picks its counter" {
         try testing.expectEqual(@as(?Status, second_path), got[1]);
         try testing.expectEqual(@as(?Status, .executed), got[2]);
     }
+}
+
+test "increments away from the table's address are followed" {
+    // Two error exits add to their own counters, and the table names a block
+    // on the success path for both.
+    const code = comptime a64.bytes(&.{
+        counter_at.page, //      0x00 entry
+        counter_at.low(0), //    0x04
+        counter_at.add, //       0x08
+        a64.cbnz(0x0c, 0x24), // 0x0c first error?
+        a64.cbnz(0x10, 0x34), // 0x10 second error?
+        counter_at.page, //      0x14 success
+        counter_at.low(1), //    0x18
+        counter_at.add, //       0x1c
+        a64.ret, //              0x20
+        counter_at.page, //      0x24 first exit
+        counter_at.low(2), //    0x28
+        counter_at.add, //       0x2c
+        a64.ret, //              0x30
+        counter_at.page, //      0x34 second exit
+        counter_at.low(3), //    0x38
+        counter_at.add, //       0x3c
+        a64.ret, //              0x40
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{
+        .{ .addr = 0x00, .executed = true, .counter = 0x1000 },
+        .{ .addr = 0x14, .executed = true, .counter = 0x1001 },
+        .{ .addr = 0x1c, .executed = false, .counter = 0x1002 },
+        .{ .addr = 0x1c, .executed = false, .counter = 0x1003 },
+    };
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.followed);
+    try testing.expectEqual(@as(?Status, .executed), result.statusAt(0x1c));
+    try testing.expectEqual(@as(?Status, .not_executed), result.statusAt(0x24));
 }
 
 test "without a merged increment the table's addresses are used" {

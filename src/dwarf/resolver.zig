@@ -291,9 +291,9 @@ pub fn analyze(
     var hits = by_table.hits;
     errdefer freeLocations(allocator, hits);
 
-    // The optimiser can merge the increments of several paths into one, so
-    // that a counter belongs to code other than what the table names, and
-    // lines that ran come out missed. Read the counters a second time, from
+    // The optimiser can merge the increments of several paths into one, or
+    // leave the table naming other code than the increment's, and then lines
+    // that ran come out missed. Read the counters a second time, from
     // the code that increments them, and take from that only what it finds to
     // have run among the lines missed so far. What it cannot tell, and what it
     // would call missed, stay as they were.
