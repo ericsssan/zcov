@@ -413,12 +413,13 @@ pub const Pos = struct {
 };
 
 /// What a counter at a position says about the braced body around it.
-pub const Place = enum {
+pub const Place = union(enum) {
     /// It is the entry of the body, if it is on its first statement.
     entry,
-    /// In the right side of an `and` or `or`. Its counter proves that the
-    /// statement was reached when it is not zero, and nothing when it is.
-    operand,
+    /// In the right side of an `and` or `or` on this line. Its counter proves
+    /// that the statement was reached when it is not zero, and nothing when it
+    /// is. A body opened inside the operand still has its entry there.
+    operand: u32,
     /// In a branch nested inside the statement.
     nested,
 };
@@ -449,7 +450,10 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []Place) vo
     var await_cond = false; // just saw if/while/for, expecting `(`
     var bdepth: u32 = 0; // { nesting
     var defer_level: ?u32 = null; // brace depth of a `defer`/`errdefer` statement in progress
-    var operand: ?u32 = null; // depth of an `and`/`or` whose right side is in progress
+    // The `and`s and `or`s whose right side is in progress, one per nesting of
+    // braces, with the depths they are at.
+    var operators: [32]struct { line: u32, depth: u32, bdepth: u32 } = undefined;
+    var open: usize = 0;
 
     while (next < positions.len) {
         const t = tok.next();
@@ -463,7 +467,18 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []Place) vo
         // Answer every position this token is at or past.
         while (next < positions.len and !Pos.lessThan({}, here, positions[next])) : (next += 1) {
             const at_token = here.line == positions[next].line and here.column == positions[next].column;
-            out[next] = if (nested or (at_token and t.tag == .keyword_try)) .nested else if (operand != null) .operand else .entry;
+            out[next] = if (nested or (at_token and t.tag == .keyword_try)) .nested else if (open != 0) .{ .operand = operators[open - 1].line } else .entry;
+        }
+        // What ends the right sides in progress. Braces inside one do not.
+        while (open != 0) : (open -= 1) {
+            const o = operators[open - 1];
+            const ends = switch (t.tag) {
+                .semicolon, .equal_angle_bracket_right, .r_brace => bdepth <= o.bdepth,
+                .comma => depth == 0 and bdepth <= o.bdepth,
+                .r_paren, .r_bracket => depth <= o.depth,
+                else => false,
+            };
+            if (!ends) break;
         }
         switch (t.tag) {
             .eof => break,
@@ -471,7 +486,6 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []Place) vo
                 if (t.tag == .l_brace) bdepth += 1;
                 if (t.tag == .r_brace) bdepth -|= 1;
                 cond_depth = null;
-                operand = null;
                 await_cond = false;
                 if (defer_level) |lvl| {
                     // Inside a deferred expression or block: still nested.
@@ -488,10 +502,10 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []Place) vo
             .comma => if (depth == 0) {
                 nested = false;
                 cond_depth = null;
-                operand = null;
             },
-            .keyword_and, .keyword_or => if (operand == null) {
-                operand = depth;
+            .keyword_and, .keyword_or => if (open < operators.len and (open == 0 or operators[open - 1].bdepth < bdepth)) {
+                operators[open] = .{ .line = line, .depth = depth, .bdepth = bdepth };
+                open += 1;
             },
             .keyword_if, .keyword_while, .keyword_for => await_cond = true,
             .keyword_else, .keyword_catch, .keyword_orelse => nested = true,
@@ -502,9 +516,6 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []Place) vo
             },
             .r_paren, .r_bracket => {
                 depth -|= 1;
-                if (operand) |d| if (depth < d) {
-                    operand = null;
-                };
                 if (cond_depth) |d| if (d == depth and t.tag == .r_paren) {
                     nested = true;
                     cond_depth = null;
@@ -755,7 +766,38 @@ test "markNested: the right side of `and` and `or` is an operand up to its end" 
     };
     var got: [ps.len]Place = undefined;
     markNested(src, &ps, &got);
-    try std.testing.expectEqualSlices(Place, &.{ .entry, .operand, .nested, .operand, .entry, .entry }, &got);
+    try std.testing.expectEqualSlices(Place, &.{ .entry, .{ .operand = 2 }, .nested, .{ .operand = 4 }, .entry, .entry }, &got);
+}
+
+test "markNested: braces in the right side of `or` do not end it, a comma after it does" {
+    const src =
+        \\fn f(a: bool, b: bool) void {
+        \\    x = a or (S{ .a = b, .b = a }).get(b);
+        \\    x = a or y: { g(1); break :y h(b); };
+        \\    x = switch (a or z: { g(2); break :z b; }) { true => g(3), false => g(4) };
+        \\    x = a or switch (n) { 1 => h(b), 2 => h(a) };
+        \\    x = .{ .a = a or b, .b = g(5) };
+        \\    g(6);
+        \\}
+    ;
+    const ps = [_]Pos{
+        .{ .line = 2, .column = 31 }, // `a`, past a comma in the literal
+        .{ .line = 2, .column = 40 }, // the argument of `get`
+        .{ .line = 3, .column = 25 }, // past a semicolon in the block
+        .{ .line = 4, .column = 33 }, // the same in a condition
+        .{ .line = 4, .column = 58 }, // a prong after the condition
+        .{ .line = 5, .column = 32 }, // a prong in the operand
+        .{ .line = 5, .column = 43 }, // the one after it
+        .{ .line = 6, .column = 30 }, // the next field
+        .{ .line = 7, .column = 5 }, // the next statement
+    };
+    var got: [ps.len]Place = undefined;
+    markNested(src, &ps, &got);
+    try std.testing.expectEqualSlices(Place, &.{
+        .{ .operand = 2 }, .{ .operand = 2 }, .{ .operand = 3 },
+        .{ .operand = 4 }, .entry,            .{ .operand = 5 },
+        .{ .operand = 5 }, .entry,            .entry,
+    }, &got);
 }
 
 test "a span knows the column of its closing brace" {

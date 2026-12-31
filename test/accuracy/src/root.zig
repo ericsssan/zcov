@@ -83,6 +83,7 @@ test "lines shared with a closing brace, and operands that open a body" {
     shared.lastElseSkipped(zero); //@H
     const s: shared.Triple = .{ .x = 0, .y = 9, .z = 9 };
     try expectEqual(true, shared.operandFirst(&s, zero)); //@H
+    try expectEqual(true, shared.operandBraces(&s, zero)); //@H
 }
 
 test "labeled switches with continue" {

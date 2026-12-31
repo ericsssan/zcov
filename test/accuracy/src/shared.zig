@@ -254,3 +254,36 @@ pub fn operandFirst(s: *const Triple, n: u32) bool {
     }
     return ok; //@H
 }
+
+const Flag = struct {
+    on: bool,
+    noinline fn get(f: Flag) bool {
+        return f.on; //@M
+    }
+};
+
+// Braces in the skipped operand do not end it.
+pub fn operandBraces(s: *const Triple, n: u32) bool {
+    var ok = false; //@H
+    switch (n) { //@H
+        0 => {
+            ok = s.x == 0 or (Flag{ .on = s.y == 0 }).get(); //@H
+            put(1); //@H
+        },
+        else => {
+            put(2); //@M
+        },
+    }
+    switch (n) { //@H
+        0 => {
+            // zig fmt: off
+            ok = s.x == 0 or blk: { put(3); break :blk Flag.get(.{ .on = s.y == 0 }); }; //@H
+            // zig fmt: on
+            put(4); //@H
+        },
+        else => {
+            put(5); //@M
+        },
+    }
+    return ok; //@H
+}

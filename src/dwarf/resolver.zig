@@ -1128,6 +1128,9 @@ fn dropUnprovenBranches(
         executed: bool,
         /// Whether it can be the entry of the body around it.
         opens: bool = true,
+        /// The line of the `and` or `or` it is in the right side of, if zero
+        /// there. It is not the entry of a body that holds the operator.
+        operator: u32 = 0,
     };
     var entry_map: std.StringHashMapUnmanaged(std.ArrayList(Entry)) = .empty;
     defer {
@@ -1168,7 +1171,13 @@ fn dropUnprovenBranches(
             defer allocator.free(places);
             for (list.items, pos) |e, *p| p.* = .{ .line = e.line, .column = e.column };
             branches.markNested(src, pos, places);
-            for (list.items, places) |*e, place| e.opens = place == .entry or (place == .operand and e.executed);
+            for (list.items, places) |*e, place| switch (place) {
+                .entry => {},
+                .operand => |at| if (!e.executed) {
+                    e.operator = at;
+                },
+                .nested => e.opens = false,
+            };
         }
     }
 
@@ -1234,11 +1243,10 @@ fn dropUnprovenBranches(
                 // ran, and the row belongs to the code that follows it.
                 const es = entry_map.get(loc.file) orelse break :inside true;
                 var any = false;
-                // What follows the closing brace on its line, such as the
-                // condition of an `else if`, is not in the body. The code after
-                // the whole statement can carry that line too, so only a
-                // counter of its own shows that it ran, and only if the first
-                // one past the brace, which runs before the rest, ran as well.
+                // When the body before the brace never ran, what is past the
+                // brace is judged by its own counters. The code after the whole
+                // statement can carry that line too, so the first counter past
+                // the brace, which runs before the rest, must have run as well.
                 const after = loc.line == body.end_line and loc.column > body.end_column;
                 var first: u32 = 0;
                 var first_ran = false;
@@ -1256,6 +1264,7 @@ fn dropUnprovenBranches(
                     if (!e.opens) continue;
                     const s = branches.innermost(file_spans, e.line) orelse continue;
                     if (s.start_line != body.start_line or s.end_line != body.end_line) continue;
+                    if (e.operator > s.start_line) continue;
                     // A body's entry counter sits on its first statement. One
                     // further in belongs to code after an early exit, such as
                     // the rest of a prong whose first statement is a guard.
@@ -2043,6 +2052,31 @@ test "the counter of an operand that did not run is not its body's entry" {
     try std.testing.expectEqual(.run, try testRow(src, 5, 13, &.{.{ 4, 20, false }}));
     try std.testing.expectEqual(.run, try testRow(src, 5, 13, &.{ .{ 4, 20, true }, .{ 4, 15, false } }));
     try std.testing.expectEqual(.missed, try testRow(src, 5, 13, &.{.{ 4, 15, false }}));
+}
+
+test "a body in an operand that did not run has its entry there" {
+    const src =
+        \\fn f(n: u32, a: bool, b: bool) void {
+        \\    switch (n) {
+        \\        0 => {
+        \\            g(a or blk: {
+        \\                if (b) {
+        \\                    g(b or h(a));
+        \\                    g(b);
+        \\                }
+        \\                break :blk b;
+        \\            });
+        \\            g(false);
+        \\        },
+        \\        else => {},
+        \\    }
+        \\}
+    ;
+    const skipped = .{ 6, 21, false };
+    try std.testing.expectEqual(.run, try testRow(src, 11, 13, &.{ .{ 4, 20, false }, skipped }));
+    try std.testing.expectEqual(.missed, try testRow(src, 7, 21, &.{ .{ 4, 20, false }, skipped }));
+    // The right side of the `or` inside is not the entry of that body either.
+    try std.testing.expectEqual(.run, try testRow(src, 7, 21, &.{ .{ 4, 20, false }, .{ 6, 28, false } }));
 }
 
 test "countLines counts a final line without a newline" {
