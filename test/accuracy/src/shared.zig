@@ -213,3 +213,44 @@ pub fn continuedInt(n: u32) void {
         else => return,
     }
 }
+
+// The line of a closing brace also holds what follows it, which runs when the
+// body before the brace did not.
+pub fn elseArms(n: u32) void {
+    if (n == 1) { //@H
+        put(1); //@M
+    } else if (n == 2) { //@H
+        put(2); //@M
+    } else put(3); //@H
+}
+
+// And it does not run when an earlier body did, although the code after the
+// whole statement carries the line of the last arm.
+pub fn elseArmsSkipped(n: u32) void {
+    if (n == 0) { //@H
+        put(1); //@H
+    } else if (n == 2) { //@M
+        put(2); //@M
+    } else if (n == 3) put(3); //@M
+}
+
+pub fn lastElseSkipped(n: u32) void {
+    if (n == 0) { //@H
+        put(1); //@H
+    } else if (n == 2) { //@M
+        put(2); //@M
+    } else put(3); //@M
+}
+
+// The counter of a skipped operand says nothing about the prong it is in.
+pub fn operandFirst(s: *const Triple, n: u32) bool {
+    var ok = false; //@H
+    switch (n) { //@H
+        0 => {
+            ok = s.x == 0 or s.y == 0; //@H
+            put(1); //@H
+        },
+        else => put(2), //@M
+    }
+    return ok; //@H
+}

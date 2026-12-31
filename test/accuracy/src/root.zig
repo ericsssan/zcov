@@ -75,6 +75,16 @@ test "code shared between paths" {
     _ = shared.namedLastValue(error.First); //@H
 }
 
+test "lines shared with a closing brace, and operands that open a body" {
+    var zero: u32 = 0; //@H
+    _ = &zero;
+    shared.elseArms(zero); //@H
+    shared.elseArmsSkipped(zero); //@H
+    shared.lastElseSkipped(zero); //@H
+    const s: shared.Triple = .{ .x = 0, .y = 9, .z = 9 };
+    try expectEqual(true, shared.operandFirst(&s, zero)); //@H
+}
+
 test "labeled switches with continue" {
     var zero: u32 = 0; //@H
     _ = &zero;
