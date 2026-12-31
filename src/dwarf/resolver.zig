@@ -949,7 +949,7 @@ fn doubtBodyRows(bodies: *Bodies, states: []RowState, doubted: []bool) !void {
         const arm = try bodies.armAt(row_regions[rows[0]], at.file, at.line) orelse continue;
         var elsewhere = true;
         const unproven = for (rows) |row| {
-            const way = try bodies.wayTo(row_regions[row], at.file, arm);
+            const way = try bodies.wayTo(row_regions[row], arm, at.file);
             if (way == .other) continue;
             elsewhere = false;
             if (states[row] == .hit and way == .body and bodies.agrees(row_regions[row])) break false;
@@ -970,10 +970,16 @@ const Bodies = struct {
     lines: LineRows,
     /// With the rows that say nothing about their line.
     all: LineRows,
-    /// Over the reading from the increments, which has the same regions. Null
-    /// where there is none, and then nothing is proved.
-    paths: ?flow.Paths,
+    /// The reading from the increments, which has the same regions. Null where
+    /// there is none, and then nothing is proved.
+    increments: ?*const flow.Result,
     files: std.StringHashMapUnmanaged(branches.IfBodies) = .empty,
+    /// What `waysOf` found for the arms in function `ways_function`.
+    ways: std.AutoHashMapUnmanaged(*const Arm, []const flow.Way) = .empty,
+    ways_arena: std.heap.ArenaAllocator,
+    ways_function: u32 = no_region,
+
+    const Arm = branches.IfBodies.Arm;
 
     fn init(
         allocator: std.mem.Allocator,
@@ -993,14 +999,15 @@ const Bodies = struct {
             .io = io,
             .lines = lines,
             .all = all,
-            .paths = if (by_increment) |r| try .init(allocator, r) else null,
+            .increments = by_increment,
+            .ways_arena = .init(allocator),
         };
     }
 
     fn deinit(self: *Bodies) void {
         self.lines.deinit(self.arena.child_allocator);
         self.all.deinit(self.arena.child_allocator);
-        if (self.paths) |*p| p.deinit();
+        self.ways_arena.deinit();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -1010,7 +1017,7 @@ const Bodies = struct {
     /// compile time has none, nor has one around the function's declaration.
     /// One that an optimised build reduced to a choice of values can have none
     /// either, so where blocks are not as generated every arm counts.
-    fn armAt(self: *Bodies, r: u32, path: []const u8, line: u32) !?branches.IfBodies.Arm {
+    fn armAt(self: *Bodies, r: u32, path: []const u8, line: u32) !?*const Arm {
         const arena = self.arena.allocator();
         const file = try self.files.getOrPut(arena, path);
         if (!file.found_existing) {
@@ -1022,13 +1029,16 @@ const Bodies = struct {
                 .{};
         }
         const function = self.lines.result.regions[r].function;
-        const as_generated = if (self.paths) |p| !p.result.regions[function].rearranged else false;
+        const as_generated = if (self.increments) |i| !i.regions[function].rearranged else false;
         var next = file.value_ptr.lines.get(line);
         while (next) |i| {
-            const arm = file.value_ptr.arms[i];
+            const arm = &file.value_ptr.arms[i];
             if (!as_generated) return arm;
-            for (arm.first..arm.last + 1) |l| if (self.all.ofLine(function, path, @intCast(l)).len != 0) return arm;
             next = arm.outer;
+            // The code of a line that only closes the body is that of what
+            // follows, such as the next round of a loop.
+            if (arm.brace == line) continue;
+            for (arm.first..arm.last + 1) |l| if (self.all.ofLine(function, path, @intCast(l)).len != 0) return arm;
         }
         return null;
     }
@@ -1037,25 +1047,45 @@ const Bodies = struct {
     /// that the line did.
     fn proves(self: *Bodies, r: u32, path: []const u8, line: u32) !bool {
         const arm = try self.armAt(r, path, line) orelse return true;
-        return try self.wayTo(r, path, arm) == .body and self.agrees(r);
+        return try self.wayTo(r, arm, path) == .body and self.agrees(r);
     }
 
     /// Whether the increments show region `r` to have run too.
     fn agrees(self: Bodies, r: u32) bool {
-        return if (self.paths) |p| p.result.regions[r].status == .executed else false;
+        return if (self.increments) |i| i.regions[r].status == .executed else false;
     }
 
     const Way = enum { unknown, body, other };
 
-    /// Whether only the body of `arm` leads to region `r`, or only the other
-    /// arm: every branch on the condition that only one way of leads there, and
-    /// that has counters on both ways, has to agree. `unknown` when there is
-    /// none, as when the condition's code lost its line.
+    /// Whether control always gets to region `r` from the condition of `arm` by
+    /// the way to the body, or always by the way to the other arm: on every
+    /// path, the last branch of the condition left it that way. The compiler
+    /// can copy the condition, and then the copies have to agree. `unknown`
+    /// where a path has no such branch, as when its code lost its line.
+    fn wayTo(self: *Bodies, r: u32, arm: *const Arm, path: []const u8) !Way {
+        const by_increment = self.increments orelse return .unknown;
+        const function = by_increment.regions[r].function;
+        if (self.ways_function != function) {
+            self.ways = .empty;
+            _ = self.ways_arena.reset(.retain_capacity);
+            self.ways_function = function;
+        }
+        const found = try self.ways.getOrPut(self.ways_arena.allocator(), arm);
+        if (!found.found_existing) found.value_ptr.* = try self.waysOf(by_increment, function, arm, path);
+        return switch (found.value_ptr.*[r - function]) {
+            .then => if (arm.otherwise) .other else .body,
+            .otherwise => if (arm.otherwise) .body else .other,
+            .unreached, .unknown => .unknown,
+        };
+    }
+
+    /// Per region of `function`, the way control last left the condition of
+    /// `arm`.
     ///
     /// Which way is which comes from the order of the counters. This relies on
     /// Zig numbering them as it generates the blocks, and generating the `then`
     /// arm before the `else` arm. Nothing in the binary says so. Counters that
-    /// are not all before or all after those of the other way give `unknown`.
+    /// are not all before or all after those of the other way tell nothing.
     /// If Zig swapped the arms, code of a body would be taken for the other
     /// arm's: the lines that ran in `test/accuracy` would be left out in Debug,
     /// and the integration test fails when that happens.
@@ -1064,52 +1094,28 @@ const Bodies = struct {
     /// long as none is negated: that of the way on which more is true is lower.
     /// It matters only where blocks were rearranged. Elsewhere the operands
     /// meet before the arms part.
-    fn wayTo(self: *Bodies, r: u32, path: []const u8, arm: branches.IfBodies.Arm) !Way {
-        const paths = if (self.paths) |*p| p else return .unknown;
-        const function = self.lines.result.regions[r].function;
-        if (arm.parts != .none and paths.result.regions[function].rearranged) {
-            if (arm.parts == .other or !try self.sourceKnown(r, function, path, arm)) return .unknown;
-        }
-        var found: Way = .unknown;
-        var line = arm.first;
-        while (line <= arm.last) : (line += 1) for (self.lines.ofLine(function, path, line)) |row| {
-            const way = try paths.onlyWay(self.lines.row_regions[row], r) orelse continue;
-            // Without counters, as at a bounds check, it tells no arm.
-            const taken = firstCounters(paths.result, way.taken) orelse continue;
-            const passed = firstCounters(paths.result, way.other) orelse continue;
-            const otherwise = if (taken[1] < passed[0]) false else if (passed[1] < taken[0]) true else return .unknown;
-            const to: Way = if (otherwise == arm.otherwise) .body else .other;
-            if (found != .unknown and found != to) return .unknown;
-            found = to;
+    fn waysOf(self: *Bodies, by_increment: *const flow.Result, function: u32, arm: *const Arm, path: []const u8) ![]const flow.Way {
+        const arena = self.ways_arena.allocator();
+        const left = try arena.alloc(?[2]flow.Way, by_increment.regionCount(function));
+        const operands = arm.parts != .none and by_increment.regions[function].rearranged;
+        // A branch without code of the condition or body may be the rest of the
+        // condition, without its line. One of the condition is looked at below.
+        for (left, function..) |*l, r| l.* = if (operands and by_increment.nextOf(@intCast(r)).len > 1) @splat(.unknown) else null;
+        if (operands and arm.parts == .other) return by_increment.lastWays(arena, function, left);
+        for (arm.body[0]..arm.body[1] + 1) |line| for (self.lines.ofLine(function, path, @intCast(line))) |row| {
+            left[self.lines.row_regions[row] - function] = null;
         };
-        return found;
-    }
-
-    /// Whether every branch after the condition's first that only one way of
-    /// leads to region `r` is in a region with code of the condition or body.
-    /// One that is not may be the rest of the condition, without its line.
-    fn sourceKnown(self: *Bodies, r: u32, function: u32, path: []const u8, arm: branches.IfBodies.Arm) !bool {
-        var known = true;
-        var at = r;
-        while (self.lines.result.regions[at].idom) |up| {
-            at = up;
-            if (try self.paths.?.onlyWay(at, r) == null) continue;
-            if (self.hasCode(at, function, path, .{ arm.first, arm.last })) {
-                if (!known) return false;
-            } else if (!self.hasCode(at, function, path, arm.body)) known = false;
-        }
-        return true;
-    }
-
-    /// Whether region `r` of `function` has a row on one of `lines`, first to
-    /// last, of file `path`.
-    fn hasCode(self: Bodies, r: u32, function: u32, path: []const u8, lines: [2]u32) bool {
-        for (lines[0]..lines[1] + 1) |line| {
-            for (self.lines.ofLine(function, path, @intCast(line))) |row| {
-                if (self.lines.row_regions[row] == r) return true;
-            }
-        }
-        return false;
+        for (arm.first..arm.last + 1) |line| for (self.lines.ofLine(function, path, @intCast(line))) |row| {
+            const r = self.lines.row_regions[row];
+            left[r - function] = null;
+            const next = by_increment.nextOf(r);
+            if (next.len != 2) continue;
+            // Without counters, as at a bounds check, it tells no arm.
+            const a = firstCounters(by_increment, next[0]) orelse continue;
+            const b = firstCounters(by_increment, next[1]) orelse continue;
+            left[r - function] = if (a[1] < b[0]) .{ .then, .otherwise } else if (b[1] < a[0]) .{ .otherwise, .then } else @splat(.unknown);
+        };
+        return by_increment.lastWays(arena, function, left);
     }
 
     /// The counters of region `r`, or of the one it jumps to: unoptimised code
@@ -1123,7 +1129,7 @@ const Bodies = struct {
 
 /// Whether `lines` has rows, in the function and file of `row`, that all did
 /// not run.
-fn neverRan(rows: LineRows, states: []const RowState, row: u32, lines: branches.IfBodies.Arm) bool {
+fn neverRan(rows: LineRows, states: []const RowState, row: u32, lines: *const branches.IfBodies.Arm) bool {
     var any = false;
     var line = lines.first;
     while (line <= lines.last) : (line += 1) {

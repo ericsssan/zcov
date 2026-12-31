@@ -614,3 +614,115 @@ pub noinline fn payload(xs: *const [2]u64, v: *const ?u64, b: u64) u64 {
     }
     return r;
 }
+
+// Another branch on the line of the condition. Only the nearest one says
+// whether the body runs.
+pub noinline fn elseIfNever(a: u32, r: *u64) void {
+    if (a == 0) r.* += 1 else if (a == 1) {
+        r.* += 2; //@M
+    } else {
+        r.* += 3; //@H
+    }
+}
+
+pub noinline fn elseIfRun(a: u32, r: *u64) void {
+    if (a == 0) r.* += 1 else if (a == 1) {
+        r.* += 2; //@H
+    } else {
+        r.* += 3; //@M
+    }
+}
+
+pub noinline fn elseIfValueNever(a: u32, r: *u64) void {
+    const y: u64 = if (a == 0) 1 else if (a == 1) blk: {
+        std.mem.doNotOptimizeAway(r);
+        break :blk r.* *% 3; //@M
+    } else 4;
+    r.* += y;
+}
+
+pub noinline fn elseIfValueRun(a: u32, r: *u64) void {
+    const y: u64 = if (a == 0) 1 else if (a == 1) blk: {
+        std.mem.doNotOptimizeAway(r);
+        break :blk r.* *% 3; //@H
+    } else 4;
+    r.* += y;
+}
+
+// zig fmt: off
+pub noinline fn returnThenIfNever(a: u32, r: *u64) void {
+    if (a == 0) return; if (a == 1) {
+        r.* += 2; //@M
+    } else {
+        r.* += 3; //@H
+    }
+}
+
+pub noinline fn returnThenIfRun(a: u32, r: *u64) void {
+    if (a == 0) return; if (a == 1) {
+        r.* += 2; //@H
+    } else {
+        r.* += 3; //@M
+    }
+}
+// zig fmt: on
+
+pub noinline fn elseIfLoopNever(xs: *const [2]u32, r: *u64) void {
+    for (xs) |x| {
+        if (x == 1) r.* += 1 else if (x == 0) {
+            r.* += 2; //@M
+        } else {
+            r.* += 3; //@H
+        }
+    }
+}
+
+pub noinline fn elseIfLoopRun(xs: *const [2]u32, r: *u64) void {
+    for (xs) |x| {
+        if (x == 1) r.* += 1 else if (x == 0) {
+            r.* += 2; //@H
+        } else {
+            r.* += 3; //@M
+        }
+    }
+}
+
+// The loop's own branch is on the line of the condition, and its next step on
+// the line that closes the body.
+pub noinline fn forIfNever(xs: *const [2]u32, r: *u64) void {
+    for (xs) |x| if (x == 7) {
+        r.* += 2; //@M
+    };
+}
+
+pub noinline fn forIfRun(xs: *const [2]u32, r: *u64) void {
+    for (xs) |x| if (x == 1) {
+        r.* += 2; //@H
+    }; //@H
+}
+
+// An optimised build can copy the first condition, on each side of the check
+// of the stack's depth.
+pub noinline fn guardsNever(on: *const bool, r: *u64) void {
+    if (on.*) {
+        std.mem.doNotOptimizeAway(r); //@M
+    }
+    if (r.* == 77) {
+        r.* = 1; //@M
+    }
+    if (on.*) {
+        r.* += 2; //@M
+    }
+}
+
+pub noinline fn guardsRun(on: *const bool, r: *u64) void {
+    if (on.*) {
+        std.mem.doNotOptimizeAway(r); //@H
+    }
+    if (r.* == 77) {
+        r.* = 1; //@M
+    }
+    if (on.*) {
+        r.* += 2; //@H
+    }
+}

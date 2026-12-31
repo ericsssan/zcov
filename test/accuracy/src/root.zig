@@ -99,6 +99,33 @@ test "bodies whose code moved, and bodies left early" {
     try std.testing.expect(cases.payload(&xs, &none, 8) == 10); //@H
 }
 
+test "conditions that share a line, and conditions in two places" {
+    var on = true; //@H
+    std.mem.doNotOptimizeAway(&on);
+    var off = false; //@H
+    std.mem.doNotOptimizeAway(&off);
+    var n = [4]u32{ 0, 1, 2, 2 };
+    std.mem.doNotOptimizeAway(&n);
+    var r: u64 = 0; //@H
+    for ([_]u32{ n[0], n[2] }) |a| { //@H
+        cases.elseIfNever(a, &r); //@H
+        cases.elseIfValueNever(a, &r); //@H
+        cases.returnThenIfNever(a, &r); //@H
+    }
+    try std.testing.expect(r == 12); //@H
+    for ([_]u32{ n[0], n[1] }) |a| { //@H
+        cases.elseIfRun(a, &r); //@H
+        cases.elseIfValueRun(a, &r); //@H
+        cases.returnThenIfRun(a, &r); //@H
+    }
+    cases.elseIfLoopNever(n[1..3], &r); //@H
+    cases.elseIfLoopRun(n[0..2], &r); //@H
+    cases.forIfNever(n[0..2], &r); //@H
+    cases.forIfRun(n[0..2], &r); //@H
+    cases.guardsNever(&off, &r); //@H
+    cases.guardsRun(&on, &r); //@H
+}
+
 test "a plain branch" {
     var twenty: u32 = 20;
     std.mem.doNotOptimizeAway(&twenty);

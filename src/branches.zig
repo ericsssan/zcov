@@ -405,6 +405,8 @@ pub const IfBodies = struct {
         parts: Parts,
         /// First and last line of the body itself.
         body: [2]u32,
+        /// The line that has only the closing brace, if there is one.
+        brace: ?u32 = null,
         /// The arm around this one.
         outer: ?u32 = null,
     };
@@ -414,20 +416,26 @@ pub const IfBodies = struct {
     /// (`plain`), or anything else, such as `!(a or b)` or a `catch`.
     pub const Parts = enum { none, plain, other };
 
-    fn partsOf(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) Parts {
-        switch (tree.nodeTag(node)) {
-            .grouped_expression => return partsOf(tree, tree.nodeData(node).node_and_token[0]),
+    fn partsOf(tree: *const std.zig.Ast, condition: std.zig.Ast.Node.Index) Parts {
+        // Down the left of `a and b and c`, which nests as deep as it is long.
+        // The right nests only in parentheses.
+        var parts: Parts = .none;
+        var node = condition;
+        while (true) switch (tree.nodeTag(node)) {
+            .grouped_expression => node = tree.nodeData(node).node_and_token[0],
             .bool_and, .bool_or => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
-                return if (partsOf(tree, lhs) == .other or partsOf(tree, rhs) == .other) .other else .plain;
+                if (partsOf(tree, rhs) == .other) return .other;
+                parts = .plain;
+                node = lhs;
             },
-            else => {},
-        }
+            else => break,
+        };
         for (tree.firstToken(node)..tree.lastToken(node) + 1) |t| switch (tree.tokenTag(@intCast(t))) {
             .keyword_and, .keyword_or, .keyword_orelse, .keyword_catch, .keyword_try, .keyword_if, .keyword_switch, .keyword_while, .keyword_for => return .other,
             else => {},
         };
-        return .none;
+        return parts;
     }
 
     /// Allocates the result and the parse tree with `arena`.
@@ -455,6 +463,10 @@ pub const IfBodies = struct {
                     .otherwise = otherwise,
                     .parts = partsOf(&tree, full.ast.cond_expr),
                     .body = .{ first, last },
+                    .brace = switch (tree.nodeTag(body)) {
+                        .block, .block_semicolon, .block_two, .block_two_semicolon => if (lineOf(newlines.items, tree.tokenStart(end - 1)) < last) last else null,
+                        else => null,
+                    },
                 });
             }
         }
@@ -1192,6 +1204,10 @@ test "IfBodies: the lines of each arm, with the innermost condition" {
         try std.testing.expectEqual(outer, if (arm.outer) |o| bodies.arms[o].first else null);
     }
     try std.testing.expectEqual(want.len, bodies.lines.count());
+    for (want) |w| {
+        const arm = bodies.arms[bodies.lines.get(w[0]).?];
+        try std.testing.expectEqual(w[0] == 10 or w[0] == 18, arm.brace == w[0]);
+    }
 }
 
 test "IfBodies: which conditions have parts with counters" {
@@ -1212,6 +1228,13 @@ test "IfBodies: which conditions have parts with counters" {
         const bodies = try IfBodies.parse(arena.allocator(), src);
         try std.testing.expectEqual(want, bodies.arms[0].parts);
     }
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(arena.allocator(), "fn f() void {\n if (a");
+    for (0..60_000) |_| try source.appendSlice(arena.allocator(), " and a");
+    try source.appendSlice(arena.allocator(), ")\n g();\n}");
+    const long = try arena.allocator().dupeSentinel(u8, source.items, 0);
+    const bodies = try IfBodies.parse(arena.allocator(), long);
+    try std.testing.expectEqual(.plain, bodies.arms[0].parts);
 }
 
 fn expectSharedLines(want: []const u32, source: [:0]const u8) !void {

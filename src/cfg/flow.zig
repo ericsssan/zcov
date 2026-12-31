@@ -76,6 +76,22 @@ pub const Region = struct {
     rearranged: bool = false,
 };
 
+/// By which way control last left a branch, such as that of an `if`, on every
+/// path to a region. `unknown` when that differs between paths, when one has
+/// no such branch, or when the branch does not tell.
+pub const Way = enum {
+    unreached,
+    then,
+    otherwise,
+    unknown,
+
+    /// For a region that paths of both `a` and `b` lead to.
+    fn join(a: Way, b: Way) Way {
+        if (a == b or b == .unreached) return a;
+        return if (a == .unreached) b else .unknown;
+    }
+};
+
 const Slice = struct { first: u32 = 0, len: u32 = 0 };
 
 /// A set of regions, all `unknown`, at least one of which ran: the live
@@ -106,6 +122,35 @@ pub const Result = struct {
     pub fn nextOf(self: Result, r: u32) []const u32 {
         const n = self.regions[r].next;
         return self.next_regions[n.first..][0..n.len];
+    }
+
+    /// For each region of `function`, the way control last left one of the
+    /// branches in `left` before it got there. `left` has, for each region,
+    /// what each of its two ways stands for, or null for one that is no such
+    /// branch.
+    pub fn lastWays(self: Result, arena: std.mem.Allocator, function: u32, left: []const ?[2]Way) std.mem.Allocator.Error![]Way {
+        const ways = try arena.alloc(Way, left.len);
+        @memset(ways, .unreached);
+        ways[0] = .unknown;
+        var todo: std.ArrayList(u32) = .empty;
+        defer todo.deinit(arena);
+        try todo.append(arena, 0);
+        // A region is looked at again only when its way changes, at most twice.
+        while (todo.pop()) |r| for (self.nextOf(function + r), 0..) |next, i| {
+            const to = &ways[next - function];
+            const way = to.join(if (left[r]) |l| l[@min(i, 1)] else ways[r]);
+            if (way == to.*) continue;
+            to.* = way;
+            try todo.append(arena, next - function);
+        };
+        return ways;
+    }
+
+    /// The number of regions of the function whose first region is `function`.
+    pub fn regionCount(self: Result, function: u32) usize {
+        var end = function + 1;
+        while (end < self.regions.len and self.regions[end].function == function) end += 1;
+        return end - function;
     }
 
     /// Whether every path from its function's entry to region `b` passes
@@ -149,58 +194,6 @@ pub const Result = struct {
 fn orderU64(a: u64, b: u64) std.math.Order {
     return std.math.order(a, b);
 }
-
-/// Answers which way of a branch leads to a region.
-pub const Paths = struct {
-    gpa: std.mem.Allocator,
-    result: *const Result,
-    /// Per region, the last search that got to it.
-    seen: []u32,
-    search: u32 = 0,
-    todo: std.ArrayList(u32) = .empty,
-
-    pub fn init(gpa: std.mem.Allocator, result: *const Result) std.mem.Allocator.Error!Paths {
-        const seen = try gpa.alloc(u32, result.regions.len);
-        @memset(seen, 0);
-        return .{ .gpa = gpa, .result = result, .seen = seen };
-    }
-
-    pub fn deinit(self: *Paths) void {
-        self.gpa.free(self.seen);
-        self.todo.deinit(self.gpa);
-        self.* = undefined;
-    }
-
-    pub const Way = struct { taken: u32, other: u32 };
-
-    /// The regions a two-way branch at the end of `branch` leads to, if control
-    /// always passes `branch` on the way to `to` and only one of them then gets
-    /// there without passing `branch` again.
-    pub fn onlyWay(self: *Paths, branch: u32, to: u32) std.mem.Allocator.Error!?Way {
-        const next = self.result.nextOf(branch);
-        if (next.len != 2 or branch == to or !self.result.dominates(branch, to)) return null;
-        const first = try self.leads(next[0], to, branch);
-        if (first == try self.leads(next[1], to, branch)) return null;
-        return if (first) .{ .taken = next[0], .other = next[1] } else .{ .taken = next[1], .other = next[0] };
-    }
-
-    fn leads(self: *Paths, from: u32, to: u32, without: u32) std.mem.Allocator.Error!bool {
-        if (from == without) return false;
-        self.search += 1;
-        self.todo.clearRetainingCapacity();
-        try self.todo.append(self.gpa, from);
-        self.seen[from] = self.search;
-        while (self.todo.pop()) |x| {
-            if (x == to) return true;
-            for (self.result.nextOf(x)) |n| {
-                if (n == without or self.seen[n] == self.search) continue;
-                self.seen[n] = self.search;
-                try self.todo.append(self.gpa, n);
-            }
-        }
-        return false;
-    }
-};
 
 /// Analyse every function in `image` that contains at least one probe.
 /// `probes` must be sorted by address.
@@ -1321,31 +1314,40 @@ test "code a zero counter dominates never ran, and a merge after both arms did" 
     try testing.expectEqual(@as(?Status, .executed), got[2]); // the only arm left
 }
 
-test "the way of a branch that leads to a block" {
+test "the way control last left a condition" {
+    // A condition that is in the code twice, in 0x04 and in 0x10.
     const code = comptime a64.bytes(&.{
-        a64.nop, //            0x00
-        a64.cbz(0x04, 0x10), // 0x04
-        a64.nop, //            0x08 one way
-        a64.b(0x0c, 0x18), //  0x0c
-        a64.cbz(0x10, 0x00), // 0x10 the other, which can go round again
-        a64.nop, //            0x14
-        a64.ret, //            0x18 both
+        a64.cbz(0x00, 0x10), // 0x00 neither copy yet
+        a64.cbz(0x04, 0x18), // 0x04
+        a64.nop, //             0x08 passed
+        a64.b(0x0c, 0x20), //   0x0c
+        a64.cbz(0x10, 0x18), // 0x10
+        a64.b(0x14, 0x20), //   0x14 passed
+        a64.cbz(0x18, 0x00), // 0x18 taken from both, and can go round again
+        a64.nop, //             0x1c
+        a64.ret, //             0x20 every way
     });
     var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
     const image: binary.Image = .{ .arch = .aarch64, .functions = &fns };
     var result = try analyze(testing.allocator, image, &.{.{ .addr = 0x0, .executed = true }});
     defer result.deinit(testing.allocator);
-    var paths: Paths = try .init(testing.allocator, &result);
-    defer paths.deinit();
-    const branch: u32 = @intCast(result.regionAt(0x04).?);
-    const one: u32 = @intCast(result.regionAt(0x08).?);
-    const other: u32 = @intCast(result.regionAt(0x10).?);
-    const after: u32 = @intCast(result.regionAt(0x14).?);
-    const both: u32 = @intCast(result.regionAt(0x18).?);
-    try testing.expectEqual(Paths.Way{ .taken = one, .other = other }, (try paths.onlyWay(branch, one)).?);
-    try testing.expectEqual(Paths.Way{ .taken = other, .other = one }, (try paths.onlyWay(branch, after)).?);
-    try testing.expectEqual(null, try paths.onlyWay(branch, both));
-    try testing.expectEqual(null, try paths.onlyWay(one, both));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const left = try arena.allocator().alloc(?[2]Way, result.regionCount(0));
+    @memset(left, null);
+    for ([_]u64{ 0x04, 0x10 }) |addr| {
+        const r = result.regionAt(addr).?;
+        const first_taken = result.regions[result.nextOf(@intCast(r))[0]].start == 0x18;
+        left[r] = if (first_taken) .{ .then, .otherwise } else .{ .otherwise, .then };
+    }
+    const ways = try result.lastWays(arena.allocator(), 0, left);
+    try testing.expectEqual(.then, ways[result.regionAt(0x18).?]);
+    try testing.expectEqual(.then, ways[result.regionAt(0x1c).?]);
+    try testing.expectEqual(.otherwise, ways[result.regionAt(0x08).?]);
+    try testing.expectEqual(.otherwise, ways[result.regionAt(0x14).?]);
+    try testing.expectEqual(.unknown, ways[result.regionAt(0x20).?]);
+    // Round again from 0x18, or from the entry.
+    try testing.expectEqual(.unknown, ways[result.regionAt(0x04).?]);
 }
 
 test "arms without counters stay unknown" {
