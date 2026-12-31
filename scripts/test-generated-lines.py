@@ -6,21 +6,25 @@ Usage: test-generated-lines.py <zig-cov> [<seed>...]
 Each seed gives a random program. A copy with a mark in front of every
 statement is run first, which tells the lines that ran. The program itself, in
 which those lines are labelled `//@T` and the others `//@M`, is then measured in
-Debug with `zig-cov test`. No line that ran may be reported missed, and no more
-lines that never ran may be reported run than FALSE_RUNS allows.
+Debug with `zig-cov test`. No line that ran may be reported missed. For the
+seeds in RECORDED, no fewer of them may be reported run than it says, and as
+many of the lines that never ran.
 """
 import os
+import platform
 import random
 import re
 import subprocess
 import sys
 import tempfile
 
-SEEDS = [1, 2, 3]
 FUNCTIONS = 150
-# Lines of the default seeds that never ran and are reported run. Lower it when
-# that improves.
-FALSE_RUNS = 46
+# Per platform and seed: the lines that ran and are reported run, the others
+# being not settled, and the lines that never ran and are reported run.
+RECORDED = {
+    'Darwin arm64': {1: (1461, 22), 2: (1603, 14), 3: (1654, 18)},
+    'Linux x86_64': {1: (1461, 22), 2: (1606, 14), 3: (1653, 18)},
+}
 
 HEAD = '''const std = @import("std");
 noinline fn act(v: u64) void { std.mem.doNotOptimizeAway(v); }
@@ -30,6 +34,10 @@ noinline fn may(d: bool) error{X}!void { std.mem.doNotOptimizeAway(d); if (d) re
 noinline fn get(d: bool, v: u64) error{X}!u64 { std.mem.doNotOptimizeAway(d); return if (d) error.X else v; }
 noinline fn opt(d: bool, v: u64) ?u64 { std.mem.doNotOptimizeAway(d); return if (d) null else v; }
 var glob: u64 = 0;
+const Box = struct {
+    b: bool,
+    noinline fn open(x: Box) bool { std.mem.doNotOptimizeAway(x); return x.b; }
+};
 const In = struct { c: [4]bool, n: u64, xs: []const u64 };
 '''
 MARKS = '''var hits: [{}]bool = @splat(false);
@@ -147,7 +155,7 @@ class Program:
     def statement(self, i, scope, depth):
         r = self.rng
         c = self.cond()
-        k = r.randrange(26) if depth > 0 else r.randrange(6)
+        k = r.randrange(31) if depth > 0 else r.randrange(6)
         if k == 0 and scope.errors:
             self.mark(i, f'try may({c});')
         elif k == 1:
@@ -256,8 +264,52 @@ class Program:
             self.line(i, '} else {')
             self.body(i + 1, scope, depth)
             self.line(i, '}')
-        else:
-            self.mark(i, self.simple())
+        elif k <= 26:  # a loop with an else
+            x = self.name('x')
+            if self.chance(.5):
+                self.mark(i, f'for (in.xs) |{x}| {{')
+                self.line(i + 1, f'n +%= {x};')
+            else:
+                self.line(i, f'var {x}: u64 = 0;')
+                self.mark(i, f'while ({x} < in.xs.len) : ({x} += 1) {{')
+            self.body(i + 1, Scope(True, scope.errors), depth)
+            if self.chance(.5):
+                self.line(i, '} else {')
+                self.body(i + 1, scope, depth)
+                self.line(i, '}')
+            else:
+                self.mark(i, r.choice([self.simple()] + scope.leave()), 'body', '} else ')
+        elif k == 27:  # two braces on a line
+            self.mark(i, f'if ({c}) {{')
+            self.mark(i + 1, f'if ({self.cond()}) {{')
+            self.body(i + 2, scope, depth)
+            end = r.randrange(3)
+            if end == 0:
+                self.line(i + 1, '} }')
+            elif end == 1:
+                self.mark(i + 1, self.simple(), 'body', '} } else ')
+            else:
+                self.mark(i + 1, self.cond(), 'condition', '} } else if (', ') {')
+                self.body(i + 1, scope, depth)
+                self.line(i, '}')
+        elif k == 28:  # the next statement shares the line of the brace
+            self.mark(i, f'if ({c}) {{')
+            self.body(i + 1, scope, depth)
+            self.mark(i, self.simple(), 'statement', '} ')
+        else:  # braces in the right side of an `and` or `or`
+            left, right, b = f'({c}) {r.choice(("and", "or"))}', self.cond(True), self.name('b')
+            form = r.randrange(4)
+            if form == 0:
+                self.mark(i, f'glob +%= @intFromBool({left} (Box{{ .b = {right} }}).open());')
+            elif form == 1:
+                self.mark(i, f'if ({left} Box.open(.{{ .b = {right} }})) {self.simple()}')
+            elif form == 2:
+                self.mark(i, f'n +%= @intFromBool({left} {b}: {{ act(4); break :{b} {right}; }});')
+            else:
+                self.mark(i, f'glob +%= @intFromBool({left} {b}: {{')
+                self.statement(i + 1, Scope(False, scope.errors), depth - 1)
+                self.mark(i + 1, f'break :{b} {right};')
+                self.line(i, '});')
 
     def function(self, kind, k):
         main = kind == 'noinline fn'
@@ -314,11 +366,12 @@ def write(path, text):
 
 
 def check(cov, seed):
-    """Returns the lines reported missed that ran, and those reported run that never did."""
+    """Returns how many lines that ran are reported run, those reported missed,
+    and the lines reported run that never ran."""
     program = Program(seed, FUNCTIONS)
     with tempfile.TemporaryDirectory() as tmp:
         write(f'{tmp}/marked.zig', program.source())
-        ran = {int(m) for m in re.findall(r'^RAN (\d+)$', run(['zig', 'test', 'marked.zig', '--cache-dir', 'marked-cache'], tmp), re.M)}
+        ran = {int(m) for m in re.findall(r'RAN (\d+)$', run(['zig', 'test', 'marked.zig', '--cache-dir', 'marked-cache'], tmp), re.M)}
         os.remove(f'{tmp}/marked.zig')
         source = program.source(ran)
         write(f'{tmp}/root.zig', source)
@@ -333,35 +386,41 @@ def check(cov, seed):
         elif here and l.startswith('DA:'):
             n, c = l[3:].split(',')[:2]
             count[int(n)] = int(c)
-    missed, false_runs, labels = [], [], 0
+    right, missed, false_runs, labels = 0, [], [], 0
     for n, text in enumerate(source.splitlines(), 1):
         label = text[-4:]
         labels += label in ('//@T', '//@M')
+        right += label == '//@T' and count.get(n, 0) > 0
         if label == '//@T' and count.get(n) == 0:
             missed.append(f'{seed}:{n}: {text.strip()}')
         if label == '//@M' and count.get(n, 0) > 0:
             false_runs.append(f'{seed}:{n}: {text.strip()}')
-    if not ran or not any(count.values()):
-        sys.exit(f'seed {seed}: nothing was measured')
-    print(f'seed {seed}: {len(ran)} of {labels} lines ran, {len(missed)} of them reported missed, {len(false_runs)} others reported run')
-    return missed, false_runs
+    print(f'seed {seed}: {len(ran)} of {labels} lines ran, {right} of them reported run and {len(missed)} missed, {len(false_runs)} others reported run')
+    return right, missed, false_runs
 
 
 def main():
     cov = os.path.abspath(sys.argv[1])
-    seeds = [int(s) for s in sys.argv[2:]] or SEEDS
-    missed, false_runs = [], []
+    here = f'{platform.system()} {platform.machine()}'
+    recorded = RECORDED.get(here, {})
+    seeds = [int(s) for s in sys.argv[2:]] or list(recorded)
+    if not seeds:
+        sys.exit(f'nothing is recorded for {here}: name the seeds to check')
+    failed = False
     for seed in seeds:
-        m, f = check(cov, seed)
-        missed += m
-        false_runs += f
-    for l in missed:
-        print('ran, reported missed:', l)
-    if len(false_runs) > FALSE_RUNS:
-        for l in false_runs:
-            print('never ran, reported run:', l)
-    if missed or (len(false_runs) > FALSE_RUNS and seeds == SEEDS):
-        sys.exit(1)
+        right, missed, false_runs = check(cov, seed)
+        for l in missed:
+            print('ran, reported missed:', l)
+        least, false = recorded.get(seed, (1, None))
+        if right < least:
+            print(f'seed {seed}: only {right} lines that ran are reported run, not {least}')
+        if false is not None and len(false_runs) != false:
+            for l in false_runs:
+                print('never ran, reported run:', l)
+            print(f'seed {seed}: {len(false_runs)} lines that never ran are reported run, not {false}.'
+                  + (' Lower the number in RECORDED.' if len(false_runs) < false else ''))
+        failed |= bool(missed) or right < least or false not in (None, len(false_runs))
+    sys.exit(failed)
 
 
 main()
