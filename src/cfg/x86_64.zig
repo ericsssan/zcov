@@ -311,6 +311,8 @@ pub fn effect(code: []const u8, pc: u64) Effect {
         0x1F, 0x80...0x8F, 0x0B, 0x18...0x1E, 0xA3 => .{}, // nop, jumps, ud2, bt
         0xB0, 0xB1, 0xC7 => .{ .kill = both | rax | rdx }, // cmpxchg
         0xC8...0xCF => .{ .kill = bit(low) }, // bswap
+        // cmovcc
+        0x40...0x4F => .{ .kill = both, .choose = if (wide and register) .{ .reg = reg, .from = .{ reg, rm } } else null },
         else => .{ .kill = both },
     };
     switch (p.op) {
@@ -505,6 +507,10 @@ test "registers that lead to a counter" {
     try testing.expectEqual(@as(u64, 0x1234), effect(&.{ 0xB9, 0x34, 0x12, 0, 0 }, 0).set.?.value);
     // cmovne rcx, rax writes rcx; cmp and a store through rcx do not.
     try testing.expect(effect(&.{ 0x48, 0x0F, 0x45, 0xC8 }, 0).kill & rcx != 0);
+    try testing.expectEqual([2]u5{ 1, 0 }, effect(&.{ 0x48, 0x0F, 0x45, 0xC8 }, 0).choose.?.from);
+    // cmovne ecx, eax and cmovne rcx, [rax]
+    try testing.expectEqual(null, effect(&.{ 0x0F, 0x45, 0xC8 }, 0).choose);
+    try testing.expectEqual(null, effect(&.{ 0x48, 0x0F, 0x45, 0x08 }, 0).choose);
     try testing.expectEqual(@as(u32, 0), effect(&.{ 0x48, 0x39, 0xC1 }, 0).kill);
     try testing.expectEqual(@as(u32, 0), effect(&.{ 0x48, 0x89, 0x01 }, 0).kill);
 }

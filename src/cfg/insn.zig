@@ -39,6 +39,8 @@ pub const Effect = struct {
     kill: u32 = 0,
     /// A register given `value`, plus what `from` held.
     set: ?struct { reg: u5, from: ?u5 = null, value: u64 } = null,
+    /// A register, also in `kill`, given what one of two registers held.
+    choose: ?struct { reg: u5, from: [2]u5 } = null,
 
     /// A memory operand: `offset` past what `base` holds.
     pub const Address = struct { base: ?u5, offset: u64 = 0 };
