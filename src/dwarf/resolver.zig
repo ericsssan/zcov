@@ -289,35 +289,19 @@ pub fn analyze(
         .blocks = blocks,
         .slide = slide,
     };
-    const by_table = try attribute(allocator, io, &info, input, flow_result);
-    const states = by_table.states;
-    defer allocator.free(states);
-    var hits = by_table.hits;
-    errdefer freeLocations(allocator, hits);
-
-    // The optimiser can merge the increments of several paths into one, so
-    // that a counter belongs to code other than what the table names, and
-    // lines that ran come out missed. Read the counters a second time, from
-    // the code that increments them, and take from that only what it finds to
-    // have run among the lines missed so far. What it cannot tell, and what it
-    // would call missed, stay as they were.
-    const followed_hits = if (image) |im|
-        try hitsByIncrement(allocator, io, &info, im, input)
-    else
-        try allocator.alloc(ResolvedLocation, 0);
-    defer freeLocations(allocator, followed_hits);
-
     var unsettled: std.ArrayList(ResolvedLocation) = .empty;
     errdefer {
         for (unsettled.items) |loc| allocator.free(loc.file);
         unsettled.deinit(allocator);
     }
-    coverable = try dropUnsettledRows(allocator, coverable, states, hits, &unsettled);
+    const lines = try judgeLines(allocator, io, &info, input, flow_result, &unsettled);
+    coverable = lines.coverable;
+    var hits = lines.hits;
+    errdefer freeLocations(allocator, hits);
     var left_out = try unsettled.toOwnedSlice(allocator);
     errdefer freeLocations(allocator, left_out);
-    hits = try addMissedHits(allocator, hits, coverable, followed_hits);
-    // Only now: `coverable` must stay parallel to `coverable_keys` and
-    // `states` until the attribution above is done.
+    // Only now: `coverable` must stay parallel to `coverable_keys` until the
+    // attribution above is done.
     hits = try dropPastEof(allocator, io, hits);
     coverable = try dropPastEof(allocator, io, coverable);
     left_out = try dropPastEof(allocator, io, left_out);
@@ -347,7 +331,7 @@ const AttributionInput = struct {
     spans: []const Span,
     exec_keys: []const AddrKey,
     block_keys: []const AddrKey,
-    coverable: []const ResolvedLocation,
+    coverable: []ResolvedLocation,
     coverable_keys: []const AddrKey,
     /// Where each row's code ends, in the address space of its key.
     row_ends: []const u64,
@@ -356,6 +340,38 @@ const AttributionInput = struct {
     blocks: []const ResolvedLocation,
     slide: i64,
 };
+
+/// The lines that ran, and the rows of every line that has a verdict. Each line
+/// left without one is appended to `unsettled`. Takes ownership of
+/// `in.coverable` on success.
+fn judgeLines(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    info: *debug.Info,
+    in: AttributionInput,
+    flow_result: ?flow.Result,
+    unsettled: *std.ArrayList(ResolvedLocation),
+) ResolveError!struct { coverable: []ResolvedLocation, hits: []ResolvedLocation } {
+    const by_table = try attribute(allocator, io, info, in, flow_result);
+    defer allocator.free(by_table.states);
+    errdefer freeLocations(allocator, by_table.hits);
+
+    // The optimiser can merge the increments of several paths into one, or
+    // leave the table naming other code than the increment's, and then lines
+    // that ran come out missed. Read the counters a second time, from the code
+    // that increments them, and leave out the missed lines which that finds to
+    // have run. It is no proof that they ran: where a jump table's edge is not
+    // known, an increment can be taken for another counter's.
+    const followed_hits = if (in.image) |im|
+        try hitsByIncrement(allocator, io, info, im, in)
+    else
+        try allocator.alloc(ResolvedLocation, 0);
+    defer freeLocations(allocator, followed_hits);
+    try doubtMissed(allocator, in.coverable, by_table.states, followed_hits);
+
+    const coverable = try dropUnsettledRows(allocator, in.coverable, by_table.states, by_table.hits, unsettled);
+    return .{ .coverable = coverable, .hits = by_table.hits };
+}
 
 /// The lines that ran, and each line-table row's state, under one reading of
 /// the counters. The caller owns both.
@@ -453,40 +469,20 @@ fn hitsByIncrement(
     return attributed.hits;
 }
 
-/// Adds to `hits` the locations in `found` whose line is in `coverable` and not
-/// yet hit. Takes ownership of `hits`.
-fn addMissedHits(
+/// Marks as unknown the rows of the lines in `found`, so that such a line is
+/// left out unless the first reading shows that it ran.
+fn doubtMissed(
     allocator: std.mem.Allocator,
-    hits: []ResolvedLocation,
     coverable: []const ResolvedLocation,
+    states: []RowState,
     found: []const ResolvedLocation,
-) error{OutOfMemory}![]ResolvedLocation {
-    const Line = struct { file: []const u8, line: u32 };
-    const Context = struct {
-        pub fn hash(_: @This(), k: Line) u64 {
-            return std.hash.Wyhash.hash(k.line, k.file);
-        }
-        pub fn eql(_: @This(), a: Line, b: Line) bool {
-            return a.line == b.line and std.mem.eql(u8, a.file, b.file);
-        }
-    };
-    var missed: std.HashMapUnmanaged(Line, void, Context, std.hash_map.default_max_load_percentage) = .empty;
-    defer missed.deinit(allocator);
-    for (coverable) |loc| try missed.put(allocator, .{ .file = loc.file, .line = loc.line }, {});
-    for (hits) |loc| _ = missed.remove(.{ .file = loc.file, .line = loc.line });
-
-    var extra: std.ArrayList(ResolvedLocation) = .empty;
-    defer extra.deinit(allocator);
-    errdefer for (extra.items) |loc| allocator.free(loc.file);
-    for (found) |loc| {
-        if (!missed.contains(.{ .file = loc.file, .line = loc.line })) continue;
-        const file = try allocator.dupe(u8, loc.file);
-        errdefer allocator.free(file);
-        try extra.append(allocator, .{ .file = file, .line = loc.line, .column = loc.column });
+) error{OutOfMemory}!void {
+    var lines: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
+    defer lines.deinit(allocator);
+    for (found) |loc| try lines.put(allocator, .{ .file = loc.file, .line = loc.line }, {});
+    for (coverable, states) |row, *state| {
+        if (state.* != .inherited and lines.contains(.{ .file = row.file, .line = row.line })) state.* = .unknown;
     }
-    const all = try allocator.realloc(hits, hits.len + extra.items.len);
-    @memcpy(all[hits.len..], extra.items);
-    return all;
 }
 
 fn countersLen(image: ?cfg_binary.Image) ?u64 {
@@ -1977,6 +1973,129 @@ test "repairRows changes nothing when there are no rows" {
 test "repairRows leaves a function that starts with code alone" {
     // A naked function: its first row is its first instruction's.
     try expectRepaired(28, &.{ .{ 29, 5 }, .{ 30, 5 } }, &.{ 29, 30 });
+}
+
+const Verdict = enum { run, missed, not_settled };
+
+/// Runs `judgeLines` over one AArch64 function at address 0 whose counters
+/// start at 0x1000, and returns the verdict on each row's line. Row `i` is
+/// line `i + 1`.
+fn testVerdicts(
+    comptime rows: usize,
+    words: []const u32,
+    /// Per counter: the address the compiler's table gives it, and its value.
+    table: []const struct { pc: u64, count: u8 },
+    row_addrs: [rows]u64,
+) ![rows]Verdict {
+    const a = std.testing.allocator;
+    const code = try a.alloc(u8, words.len * 4);
+    defer a.free(code);
+    for (words, 0..) |w, i| std.mem.writeInt(u32, code[i * 4 ..][0..4], w, .little);
+    var functions = [_]cfg_binary.Function{.{ .addr = 0, .code = code }};
+    const image: cfg_binary.Image = .{ .arch = .aarch64, .functions = &functions, .counters = .{ .addr = 0x1000, .len = table.len } };
+
+    const pcs = try a.alloc(u64, table.len);
+    defer a.free(pcs);
+    const counts = try a.alloc(u8, table.len);
+    defer a.free(counts);
+    const probes = try a.alloc(flow.Probe, table.len);
+    defer a.free(probes);
+    for (table, pcs, counts, probes) |t, *pc, *count, *pr| {
+        pc.* = t.pc;
+        count.* = t.count;
+        pr.* = .{ .addr = t.pc, .executed = t.count != 0 };
+    }
+    std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
+    var by_table = try flow.analyze(a, image, probes);
+    defer by_table.deinit(a);
+
+    var keys: [rows]AddrKey = undefined;
+    for (row_addrs, &keys) |addr, *k| k.* = .{ .obj = 0, .addr = addr };
+    var coverable = try a.alloc(ResolvedLocation, rows);
+    for (coverable, 1..) |*row, line| row.* = .{ .file = "", .line = @intCast(line), .column = 1 };
+    defer freeLocations(a, coverable);
+    var unsettled: std.ArrayList(ResolvedLocation) = .empty;
+    defer unsettled.deinit(a);
+
+    // No debug info: only inlined calls are looked up in it.
+    var elf: debug.ElfFile = undefined;
+    elf.dwarf = null;
+    var info: debug.Info = .{ .impl = .{ .elf = elf }, .coverage = undefined };
+    const lines = try judgeLines(a, std.testing.io, &info, .{
+        .image = image,
+        .flow_fns = &.{0},
+        .spans = &.{.{ .obj = 0, .addr = 0, .len = code.len, .vaddr = 0 }},
+        .exec_keys = &.{},
+        .block_keys = &.{},
+        .coverable = coverable,
+        .coverable_keys = &keys,
+        .block_pcs = pcs,
+        .counts = counts,
+        .blocks = &.{},
+        .slide = 0,
+    }, by_table, &unsettled);
+    coverable = lines.coverable;
+    defer freeLocations(a, lines.hits);
+
+    var verdicts: [rows]Verdict = undefined;
+    for (&verdicts, 1..) |*v, line| {
+        v.* = for (lines.hits) |loc| {
+            if (loc.line == line) break .run;
+        } else for (unsettled.items) |loc| {
+            if (loc.line == line) break .not_settled;
+        } else .missed;
+    }
+    return verdicts;
+}
+
+test "a missed line that an increment shows was reached is not settled" {
+    // The success path ran and no exit did. The table puts the first exit's
+    // counter in the success path, so the code after it looks missed.
+    const got = try testVerdicts(3, &.{
+        0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
+        0x3500_00C8, //                           0x0c cbnz w8, 0x24
+        0x3500_0128, //                           0x10 cbnz w8, 0x34
+        0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x14 success: counter 1
+        0xD65F_03C0, //                           0x20 ret
+        0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x24 first exit: counter 2
+        0xD65F_03C0, //                           0x30 ret
+        0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x34 second exit: counter 3
+        0xD65F_03C0, //                           0x40 ret
+    }, &.{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x14, .count = 1 },
+        .{ .pc = 0x1c, .count = 0 },
+        .{ .pc = 0x34, .count = 0 },
+    }, .{ 0x0c, 0x20, 0x40 });
+    try std.testing.expectEqual(Verdict.run, got[0]);
+    try std.testing.expectEqual(Verdict.not_settled, got[1]);
+    try std.testing.expectEqual(Verdict.missed, got[2]);
+}
+
+test "a line that never ran is not run where a jump table's edge is unknown" {
+    // The indirect jump goes to the shared increment at 0x2c with counter 2 in
+    // x8. Without that edge the increment looks like counter 1's alone, and
+    // counter 2's only one is at 0x34, which never ran.
+    const got = try testVerdicts(2, &.{
+        0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
+        0x3400_00A8, //                           0x0c cbz w8, 0x20
+        0x3400_0128, //                           0x10 cbz w8, 0x34
+        0xB000_0008, 0x9100_0908, //              0x14 x8 = counter 2
+        0xD61F_0160, //                           0x1c br x11
+        0xB000_0008, 0x9100_0508, //              0x20 x8 = counter 1
+        0x1400_0001, //                           0x28 b 0x2c
+        0x3829_0109, 0xD65F_03C0, //              0x2c shared increment, ret
+        0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x34 never ran: counter 2
+        0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x40 never ran: counter 3
+        0xD65F_03C0, //                           0x4c ret
+    }, &.{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x20, .count = 0 },
+        .{ .pc = 0x2c, .count = 1 },
+        .{ .pc = 0x40, .count = 0 },
+    }, .{ 0x0c, 0x34 });
+    try std.testing.expectEqual(Verdict.run, got[0]);
+    try std.testing.expect(got[1] != .run);
 }
 
 test "countLines counts a final line without a newline" {

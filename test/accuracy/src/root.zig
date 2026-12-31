@@ -102,3 +102,10 @@ test "code shared between paths" {
     shared.namedLast(error.First); //@H
     _ = shared.namedLastValue(error.First); //@H
 }
+
+test "labeled switches with continue" {
+    var zero: u32 = 0; //@H
+    _ = &zero;
+    shared.continued(.push); //@H
+    shared.continuedInt(zero); //@H
+}

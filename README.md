@@ -863,10 +863,11 @@ zig build bench
 
   When a function is inlined, the calling line can be left without any code of its own that runs, as `defer list.deinit(gpa);` is in a `ReleaseSafe` build. zig-cov also counts a line as run when the debug info says it made an inlined call and a call inside the inlined code ran. Only a call counts, because the optimiser readily moves a comparison or a load out of a branch that was not taken, and does so far less with a call. Inlined code that makes no call, or reaches none, leaves the line as it was. This can add lines that reports used to leave out, which raises the percentage.
 
-  The compiler's table also names the block each counter belongs to, but in an optimised build the increment need not be there: the optimiser can merge the increments of several paths into one that picks its counter at run time. zig-cov therefore reads the counters a second time, from each increment, and reports a line it would have called missed as run when that reading shows it ran. It changes nothing else.
+  The compiler's table also names the block each counter belongs to, but in an optimised build the increment need not be there: the optimiser can merge the increments of several paths into one that picks its counter at run time, or the table can name other code than the code that increments the counter, such as the success path for the error exits. zig-cov therefore reads the counters a second time, from each increment. A line it would have called missed is left out as not settled when that reading finds that it ran. It is not reported as run, because the second reading is not proof: the code does not always tell which counter an increment adds to. So some lines that ran are not settled in an optimised build. The second reading changes nothing else.
 
   Where the counters cannot settle a line, zig-cov leaves it out of the report rather than guess:
 
+  - In optimised builds, lines that only the second reading finds to have run.
   - Switch prongs. Zig gives them no counters, so with several prongs nothing says which ran.
   - Code after a `try` whose error path ran: the counters show the error path was taken, not whether the success path also was on some other call.
   - Lines of a `switch` prong, of the right side of `and`, `or`, `orelse` or `catch`, and of an `if`, `while` or `for` body without braces, when some of the code carrying the line's number is not shown to have run. The compiler can give the code after the `switch`, operand or branch those numbers too. A line that did run can be left out this way. A line that also holds the condition or the left side is not affected.
@@ -877,14 +878,13 @@ zig build bench
   Known errors that remain:
 
   - Counters are 8 bits and wrap, so a body that ran a multiple of 256 times reads as missed (see Block coverage).
-  - In Debug builds, a prong of a labeled `switch` with `continue` can read as run, all its lines, when it did not run. This has been seen where the `switch` has no `else` prong, or one that is `unreachable` or returns ([#70](https://github.com/ericsssan/zcov/issues/70)).
   - In optimised builds, line figures are approximate. A line the optimiser removed or merged can read as missed although it ran, or as run although it did not. One such line is a value broken out of a labelled block (`break :blk x;`) in an `if` whose arms the build reduced to a choice between two values. `zig-cov test` prints a note when a module of a test is built that way, but not when it cannot use its wrapper: a `build.zig` that calls `b.lazyImport`, or a project directory it cannot write to.
   - In `ReleaseSafe`, `ReleaseFast` and `ReleaseSmall`, a line that never ran can read as run when it shares code with a path that did, such as one error return. This has been seen for `break :blk` in a `catch` or `switch` value prong, a plain `try`, and `return e` in a `catch` prong.
   - Zig's debug info for inline calls sometimes files a line under the wrong source file. Rows that point past the end of a file are dropped; the rest cannot be detected.
   - Functions that are never referenced are not compiled, so their files or lines are absent rather than 0%.
   - A function zig-cov cannot decode (an architecture other than AArch64 or x86-64, or an instruction its decoder does not know) falls back to address order, where a line is hit if the last counter before it ran. That method has the old errors: lines after a successful `try` read as missed, and lines after code that left early can read as hit.
 
-  The integration test pins these cases on a fixture of 224 hand-labelled lines (`test/accuracy`). In Debug, on AArch64 macOS and x86-64 Linux, zig-cov misreports none of them. Most of the lines it leaves out as not settled are in switch prongs. On an earlier fixture of 164 lines it misreported one, a loop body that ran exactly 256 times, and address order alone misreported 34, 7 of them untested lines reported as covered.
+  `test/accuracy` has 203 lines labelled by hand as run or never run. The integration test fails if one is reported as the opposite of its label. Some labels also allow the line to be left out as not settled.
 - **Function coverage is supported for Debug test builds.** Optimized function
   coverage has not been validated. A function with neither emitted debug
   information nor a recorded inline site is absent from function reports.
