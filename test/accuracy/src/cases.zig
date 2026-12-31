@@ -239,3 +239,76 @@ pub fn oneArmInline(take: bool, x: u64) u64 {
     // Not judged: an x86-64 ReleaseSafe build reports it missed (#70).
     return r;
 }
+
+// Optimised builds can leave the bodies below no code of their own, only a
+// value that differs by the path taken, and give their lines to the path
+// around them. Each is written twice: once for a body that runs and once for
+// one that never does. Not inlined, so that each keeps its shape.
+pub noinline fn selectNever(take: bool, a: u64, b: u64) u64 {
+    var r = a;
+    if (take)
+        r = b; //@M
+    return r;
+}
+
+pub noinline fn selectRun(take: bool, a: u64, b: u64) u64 {
+    var r = a;
+    if (take)
+        r = b; //@U
+    return r;
+}
+
+pub noinline fn selectLoopNever(xs: *const [2]u64, bits: u32, a: u64, b: u64) u64 {
+    var r = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1)
+            r = b; //@M
+    }
+    return r;
+}
+
+pub noinline fn selectLoopRun(xs: *const [2]u64, bits: u32, a: u64, b: u64) u64 {
+    var r = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1)
+            r = b; //@U
+    }
+    return r;
+}
+
+pub noinline fn selectBracedNever(xs: *const [2]?u32, bits: u32, a: ?u32) ?u32 {
+    var r = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1) {
+            r = x; //@M
+        }
+    }
+    return r;
+}
+
+pub noinline fn selectBracedRun(xs: *const [2]?u32, bits: u32, a: ?u32) ?u32 {
+    var r = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1) {
+            r = x; //@U
+        }
+    }
+    return r;
+}
+
+// The second condition is merged into the first, so the code that carries the
+// second body's line is on the path where that body does not run.
+pub noinline fn selectOpposite(take: bool, a: ?u32, b: ?u32, out: *?u32) ?u32 {
+    var r = a;
+    var s = b;
+    if (take)
+        r = b; //@M
+    if (!take)
+        s = a; //@U
+    out.* = s;
+    return r;
+}

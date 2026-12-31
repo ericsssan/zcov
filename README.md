@@ -870,6 +870,7 @@ zig build bench
   - Switch prongs. Zig gives them no counters, so with several prongs nothing says which ran.
   - Code after a `try` whose error path ran: the counters show the error path was taken, not whether the success path also was on some other call.
   - Lines of a `switch` prong, of the right side of `and`, `or`, `orelse` or `catch`, and of an `if`, `while` or `for` body without braces, when some of the code carrying the line's number is not shown to have run. The compiler can give the code after the `switch`, operand or branch those numbers too. A line that did run can be left out this way. A line that also holds the condition or the left side is not affected.
+  - In an optimised build, an assignment on its own line that is the body of an `if`, or the last statement of one in braces, when the build left it no code of its own that ran. The path around the body then carries the line, whether or not the body ran.
 
   Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output. Only the summary and JSON output report that count. `--fail-under` judges only the other lines, so a high percentage can pass while many lines are not settled. With several test binaries, a line that one of them cannot settle is left out unless another shows that it ran, even if the others report no hit. This can raise the percentage.
 
@@ -877,7 +878,7 @@ zig build bench
 
   - Counters are 8 bits and wrap, so a body that ran a multiple of 256 times reads as missed (see Block coverage).
   - In Debug builds, a prong of a labeled `switch` with `continue` can read as run, all its lines, when it did not run. This has been seen where the `switch` has no `else` prong, or one that is `unreachable` or returns ([#70](https://github.com/ericsssan/zcov/issues/70)).
-  - In optimised builds, line figures are approximate. A line the optimiser removed, merged or turned into a branch-free select can read as missed although it ran, or as run although it did not. `zig-cov test` prints a note when a module of a test is built that way, but not when it cannot use its wrapper: a `build.zig` that calls `b.lazyImport`, or a project directory it cannot write to.
+  - In optimised builds, line figures are approximate. A line the optimiser removed or merged can read as missed although it ran, or as run although it did not. One such line is a value broken out of a labelled block (`break :blk x;`) in an `if` whose arms the build reduced to a choice between two values. `zig-cov test` prints a note when a module of a test is built that way, but not when it cannot use its wrapper: a `build.zig` that calls `b.lazyImport`, or a project directory it cannot write to.
   - In `ReleaseSafe`, `ReleaseFast` and `ReleaseSmall`, a line that never ran can read as run when it shares code with a path that did, such as one error return. This has been seen for `break :blk` in a `catch` or `switch` value prong, a plain `try`, and `return e` in a `catch` prong.
   - Zig's debug info for inline calls sometimes files a line under the wrong source file. Rows that point past the end of a file are dropped; the rest cannot be detected.
   - Functions that are never referenced are not compiled, so their files or lines are absent rather than 0%.

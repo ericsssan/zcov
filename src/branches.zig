@@ -388,6 +388,68 @@ pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Auto
     return l.out;
 }
 
+/// The lines of each assignment that is the body of an `if`, or the last
+/// statement of a body in braces, without a line it shares with what comes
+/// before it, each with the lines of its condition. An assignment to `_` is
+/// left out: it may need no code.
+/// Allocates the result and the parse tree with `arena`.
+pub fn assignedBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, LineRange) {
+    var out: std.AutoHashMapUnmanaged(u32, LineRange) = .empty;
+    var newlines: std.ArrayList(usize) = .empty;
+    for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
+    const tree = try std.zig.Ast.parse(arena, source, .{});
+    for (0..tree.nodes.len) |i| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
+        const full = tree.fullIf(node) orelse continue;
+        const condition: LineRange = .{
+            .first = lineOf(newlines.items, tree.tokenStart(full.ast.if_token)),
+            .last = lineOf(newlines.items, tree.tokenStart(tree.firstToken(full.ast.then_expr) - 1)),
+        };
+        for ([_]?std.zig.Ast.Node.Index{ full.ast.then_expr, full.ast.else_expr.unwrap() }) |arm| {
+            var body = arm orelse continue;
+            var buf: [2]std.zig.Ast.Node.Index = undefined;
+            if (tree.blockStatements(&buf, body)) |statements| {
+                if (statements.len == 0) continue;
+                body = statements[statements.len - 1];
+            }
+            switch (tree.nodeTag(body)) {
+                .assign => {
+                    const target, _ = tree.nodeData(body).node_and_node;
+                    if (std.mem.eql(u8, tree.getNodeSource(target), "_")) continue;
+                },
+                .assign_mul,
+                .assign_div,
+                .assign_mod,
+                .assign_add,
+                .assign_sub,
+                .assign_shl,
+                .assign_shl_sat,
+                .assign_shr,
+                .assign_bit_and,
+                .assign_bit_xor,
+                .assign_bit_or,
+                .assign_mul_wrap,
+                .assign_add_wrap,
+                .assign_sub_wrap,
+                .assign_mul_sat,
+                .assign_add_sat,
+                .assign_sub_sat,
+                => {},
+                else => continue,
+            }
+            const start = tree.firstToken(body);
+            var line = lineOf(newlines.items, tree.tokenStart(start));
+            if (line == lineOf(newlines.items, tree.tokenStart(start - 1))) line += 1;
+            const last = lineOf(newlines.items, tree.tokenStart(tree.lastToken(body)));
+            while (line <= last) : (line += 1) try out.put(arena, line, condition);
+        }
+    }
+    return out;
+}
+
+/// An inclusive range of 1-based lines.
+pub const LineRange = struct { first: u32, last: u32 };
+
 /// The 1-based line of `offset`, given the offsets of the newlines.
 fn lineOf(newlines: []const usize, offset: usize) u32 {
     return @intCast(std.sort.lowerBound(usize, newlines, offset, struct {
@@ -1052,6 +1114,45 @@ test "sharedCodeLines: bodies without braces, not else if or labelled blocks" {
         \\    if (a) g();
         \\}
     );
+}
+
+test "assignedBodyLines: assignments that end the body of an if" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const lines = try assignedBodyLines(arena.allocator(),
+        \\fn f(a: bool, b: bool, x: *u8) void {
+        \\    if (a)
+        \\        x.* = 1;
+        \\    if (a and
+        \\        b)
+        \\    {
+        \\        g();
+        \\        x.* +=
+        \\            2;
+        \\    } else x.* = if (b)
+        \\        3
+        \\    else
+        \\        4;
+        \\    if (a) x.* = 5;
+        \\    if (a) {
+        \\        x.* = 6;
+        \\        g();
+        \\    }
+        \\    if (a)
+        \\        _ = x;
+        \\    while (a)
+        \\        x.* = 7;
+        \\    if (a) {}
+        \\    x.* = 8;
+        \\}
+    );
+    const Want = struct { u32, u32, u32 }; // line, its condition's first and last
+    const want = [_]Want{ .{ 3, 2, 2 }, .{ 8, 4, 5 }, .{ 9, 4, 5 }, .{ 11, 4, 5 }, .{ 12, 4, 5 }, .{ 13, 4, 5 } };
+    for (want) |w| {
+        const line, const first, const last = w;
+        try std.testing.expectEqual(LineRange{ .first = first, .last = last }, lines.get(line));
+    }
+    try std.testing.expectEqual(want.len, lines.count());
 }
 
 fn expectSharedLines(want: []const u32, source: [:0]const u8) !void {

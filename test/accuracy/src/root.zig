@@ -39,6 +39,28 @@ test "inlined calls" {
     try expectEqual(@as(u64, 10), cases.oneArmInline(no, seven)); //@H
 }
 
+test "bodies without code of their own" {
+    var no = false; //@H
+    std.mem.doNotOptimizeAway(&no);
+    var yes = true; //@H
+    std.mem.doNotOptimizeAway(&yes);
+    var even: u32 = 2; //@H
+    std.mem.doNotOptimizeAway(&even);
+    var odd: u32 = 3; //@H
+    std.mem.doNotOptimizeAway(&odd);
+    const xs = [2]u64{ 5, 6 };
+    const ys = [2]?u32{ 5, 6 };
+    try expectEqual(@as(u64, 7), cases.selectNever(no, 7, 8)); //@H
+    try expectEqual(@as(u64, 8), cases.selectRun(yes, 7, 8)); //@H
+    try expectEqual(@as(u64, 7), cases.selectLoopNever(&xs, even, 7, 8)); //@H
+    try expectEqual(@as(u64, 8), cases.selectLoopRun(&xs, odd, 7, 8)); //@H
+    try expectEqual(@as(?u32, 7), cases.selectBracedNever(&ys, even, 7)); //@H
+    try expectEqual(@as(?u32, 6), cases.selectBracedRun(&ys, odd, 7)); //@H
+    var out: ?u32 = null;
+    try expectEqual(@as(?u32, 7), cases.selectOpposite(no, 7, 8, &out)); //@H
+    try expectEqual(@as(?u32, 7), out); //@H
+}
+
 test "a plain branch" {
     var twenty: u32 = 20;
     std.mem.doNotOptimizeAway(&twenty);

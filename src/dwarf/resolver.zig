@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const branches = @import("../branches.zig");
 const cfg_binary = @import("../cfg/binary.zig");
+const cfg_counters = @import("../cfg/counters.zig");
 const flow = @import("../cfg/flow.zig");
 const FunctionCoverage = @import("../coverage.zig").FunctionCoverage;
 /// Whether this is 0.17. Development builds of 0.18 sort below 0.18.0, so
@@ -206,8 +207,10 @@ pub fn analyze(
     // leaves out is counted.
     var coverable_keys: std.ArrayList(AddrKey) = .empty;
     defer coverable_keys.deinit(allocator);
+    var row_ends: std.ArrayList(u64) = .empty;
+    defer row_ends.deinit(allocator);
     var unreadable: usize = 0;
-    var coverable = try enumerateCoverable(allocator, &info, &coverable_keys, &unreadable);
+    var coverable = try enumerateCoverable(allocator, &info, &coverable_keys, &row_ends, &unreadable);
     errdefer freeLocations(allocator, coverable);
 
     // Location of every block, in the order they were passed in.
@@ -280,6 +283,7 @@ pub fn analyze(
         .block_keys = block_keys.items,
         .coverable = coverable,
         .coverable_keys = coverable_keys.items,
+        .row_ends = row_ends.items,
         .block_pcs = block_pcs,
         .counts = counts,
         .blocks = blocks,
@@ -345,6 +349,8 @@ const AttributionInput = struct {
     block_keys: []const AddrKey,
     coverable: []const ResolvedLocation,
     coverable_keys: []const AddrKey,
+    /// Where each row's code ends, in the address space of its key.
+    row_ends: []const u64,
     block_pcs: []const u64,
     counts: []const u8,
     blocks: []const ResolvedLocation,
@@ -370,7 +376,10 @@ fn attribute(
     const doubted = try allocator.alloc(bool, in.coverable.len);
     defer allocator.free(doubted);
     @memset(doubted, false);
-    if (flow_input) |fl| try doubtSharedRows(allocator, io, fl.result, in.coverable, states, row_regions, doubted);
+    if (flow_input) |fl| {
+        try doubtSharedRows(allocator, io, fl.result, in.coverable, states, row_regions, doubted);
+        try doubtLeftoverRows(allocator, io, in, fl.result, states, row_regions, doubted);
+    }
     if (flow_input) |fl| try settleChoices(allocator, fl.result, in.coverable, states, row_regions);
 
     // The first line each counter block really executes, which tells which
@@ -788,39 +797,9 @@ fn doubtSharedRows(
     const arena = arena_state.allocator();
     var files: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, void)) = .empty;
 
-    // Rows of one line in one function, next to each other.
-    var order: std.ArrayList(u32) = .empty;
-    defer order.deinit(allocator);
-    for (row_regions, coverable, 0..) |region, row, i| {
-        if (region != no_region and row.line != 0 and states[i] != .inherited) try order.append(allocator, @intCast(i));
-    }
-    const Ctx = struct {
-        result: flow.Result,
-        coverable: []const ResolvedLocation,
-        row_regions: []const u32,
-
-        fn compare(c: @This(), a: u32, b: u32) std.math.Order {
-            const fa = c.result.regions[c.row_regions[a]].function;
-            const fb = c.result.regions[c.row_regions[b]].function;
-            if (fa != fb) return std.math.order(fa, fb);
-            if (c.coverable[a].line != c.coverable[b].line) return std.math.order(c.coverable[a].line, c.coverable[b].line);
-            return std.mem.order(u8, c.coverable[a].file, c.coverable[b].file);
-        }
-
-        fn lessThan(c: @This(), a: u32, b: u32) bool {
-            return c.compare(a, b) == .lt;
-        }
-    };
-    const ctx: Ctx = .{ .result = result, .coverable = coverable, .row_regions = row_regions };
-    std.mem.sort(u32, order.items, ctx, Ctx.lessThan);
-
-    var start: usize = 0;
-    while (start < order.items.len) {
-        var end = start + 1;
-        while (end < order.items.len and ctx.compare(order.items[start], order.items[end]) == .eq) end += 1;
-        const rows = order.items[start..end];
-        start = end;
-
+    var lines: LineRows = try .init(allocator, result, coverable, states, row_regions);
+    defer lines.deinit(allocator);
+    while (lines.next()) |rows| {
         const led_to = for (rows) |row| {
             const region = row_regions[row];
             if (states[row] == .hit or !result.reachable(region)) continue;
@@ -847,6 +826,156 @@ fn doubtSharedRows(
             if (states[row] == .hit) doubted[row] = true;
         }
     }
+}
+
+/// The rows of each line in each function that say anything about it.
+const LineRows = struct {
+    result: flow.Result,
+    coverable: []const ResolvedLocation,
+    row_regions: []const u32,
+    order: []u32,
+    at: usize = 0,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        result: flow.Result,
+        coverable: []const ResolvedLocation,
+        states: []const RowState,
+        row_regions: []const u32,
+    ) !LineRows {
+        var order: std.ArrayList(u32) = .empty;
+        errdefer order.deinit(allocator);
+        for (row_regions, coverable, 0..) |region, row, i| {
+            if (region != no_region and row.line != 0 and states[i] != .inherited) try order.append(allocator, @intCast(i));
+        }
+        const self: LineRows = .{
+            .result = result,
+            .coverable = coverable,
+            .row_regions = row_regions,
+            .order = try order.toOwnedSlice(allocator),
+        };
+        std.mem.sort(u32, self.order, self, lessThan);
+        return self;
+    }
+
+    fn deinit(self: *LineRows, allocator: std.mem.Allocator) void {
+        allocator.free(self.order);
+        self.* = undefined;
+    }
+
+    fn next(self: *LineRows) ?[]const u32 {
+        const start = self.at;
+        if (start == self.order.len) return null;
+        self.at += 1;
+        while (self.at < self.order.len and self.compare(self.order[start], self.order[self.at]) == .eq) self.at += 1;
+        return self.order[start..self.at];
+    }
+
+    /// The rows of line `line` in the same function and file as `row`.
+    fn ofLine(self: LineRows, row: u32, line: u32) []const u32 {
+        const Key = struct {
+            rows: LineRows,
+            row: u32,
+            line: u32,
+
+            fn order(k: @This(), other: u32) std.math.Order {
+                const function = k.rows.result.regions[k.rows.row_regions[k.row]].function;
+                const theirs = k.rows.result.regions[k.rows.row_regions[other]].function;
+                if (function != theirs) return std.math.order(function, theirs);
+                if (k.line != k.rows.coverable[other].line) return std.math.order(k.line, k.rows.coverable[other].line);
+                return std.mem.order(u8, k.rows.coverable[k.row].file, k.rows.coverable[other].file);
+            }
+        };
+        const first, const end = std.sort.equalRange(u32, self.order, Key{ .rows = self, .row = row, .line = line }, Key.order);
+        return self.order[first..end];
+    }
+
+    fn compare(self: LineRows, a: u32, b: u32) std.math.Order {
+        const fa = self.result.regions[self.row_regions[a]].function;
+        const fb = self.result.regions[self.row_regions[b]].function;
+        if (fa != fb) return std.math.order(fa, fb);
+        if (self.coverable[a].line != self.coverable[b].line) return std.math.order(self.coverable[a].line, self.coverable[b].line);
+        return std.mem.order(u8, self.coverable[a].file, self.coverable[b].file);
+    }
+
+    fn lessThan(self: LineRows, a: u32, b: u32) bool {
+        return self.compare(a, b) == .lt;
+    }
+};
+
+/// An optimised build can leave an assignment in an `if` body no code of its
+/// own, only a register that differs by the path taken. The path around the
+/// body keeps the body's line, on its counter increment or on its jump to the
+/// code after the `if`, and runs when the body did not. So such code
+/// (`counters.onlyCounts`) does not show that a line of an assignment there
+/// (`branches.assignedBodyLines`) ran: where nothing else of the line did in a
+/// function, its rows are marked in `doubted`. Where the line has nothing else
+/// at all, rows that did not run say as little, and become `unknown` unless
+/// the condition did not run either.
+fn doubtLeftoverRows(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    in: AttributionInput,
+    result: flow.Result,
+    states: []RowState,
+    row_regions: []const u32,
+    doubted: []bool,
+) !void {
+    const image = in.image orelse return;
+    // Parsed once per file, and only for files with a line in question.
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var files: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, branches.LineRange)) = .empty;
+
+    var lines: LineRows = try .init(allocator, result, in.coverable, states, row_regions);
+    defer lines.deinit(allocator);
+    while (lines.next()) |rows| {
+        // Whether the line has no other code, and no other code that ran.
+        var bare = true;
+        const unproven = for (rows) |row| {
+            if (onlyCounts(image, in, row)) continue;
+            if (states[row] == .hit) break false;
+            bare = false;
+        } else true;
+        if (!unproven) continue;
+        const first = in.coverable[rows[0]];
+        const file = try files.getOrPut(arena, first.file);
+        if (!file.found_existing) {
+            // A source that cannot be read or parsed leaves its rows as they are.
+            file.value_ptr.* = if (std.Io.Dir.cwd().readFileAllocOptions(io, first.file, arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src|
+                try branches.assignedBodyLines(arena, src)
+            else |_|
+                .empty;
+        }
+        const condition = file.value_ptr.get(first.line) orelse continue;
+        for (rows) |row| {
+            doubted[row] = true;
+            if (bare and states[row] == .missed and !neverRan(lines, states, row, condition)) states[row] = .unknown;
+        }
+    }
+}
+
+/// Whether the code of row `row` is `counters.onlyCounts`.
+fn onlyCounts(image: cfg_binary.Image, in: AttributionInput, row: u32) bool {
+    const key = in.coverable_keys[row];
+    const start = Span.vaddrOf(in.spans, key) orelse return false;
+    const f = image.functions[cfg_binary.find(image.functions, start) orelse return false];
+    return cfg_counters.onlyCounts(image.arch, f, start, start + (in.row_ends[row] - key.addr));
+}
+
+/// Whether `lines` has rows, in the function and file of `row`, that all did
+/// not run.
+fn neverRan(rows: LineRows, states: []const RowState, row: u32, lines: branches.LineRange) bool {
+    var any = false;
+    var line = lines.first;
+    while (line <= lines.last) : (line += 1) {
+        for (rows.ofLine(row, line)) |other| {
+            if (states[other] != .missed) return false;
+            any = true;
+        }
+    }
+    return any;
 }
 
 /// Marks as hit the lines that certainly ran although no single block of
@@ -1307,6 +1436,7 @@ fn enumerateCoverable(
     allocator: std.mem.Allocator,
     info: *debug.Info,
     keys: *std.ArrayList(AddrKey),
+    ends: *std.ArrayList(u64),
     unreadable: *usize,
 ) ![]ResolvedLocation {
     var out: std.ArrayList(ResolvedLocation) = .empty;
@@ -1316,7 +1446,7 @@ fn enumerateCoverable(
     }
 
     switch (info.impl) {
-        .elf => |*ef| try enumerateDwarf(allocator, &ef.dwarf.?, &out, keys, unreadable),
+        .elf => |*ef| try enumerateDwarf(allocator, &ef.dwarf.?, &out, keys, ends, unreadable),
         .macho => |*mf| {
             // Mach-O debug info is split per object file, loaded lazily during
             // address resolution.
@@ -1325,7 +1455,7 @@ fn enumerateCoverable(
                     unreadable.* += 1;
                     continue;
                 });
-                try enumerateDwarf(allocator, &of.dwarf, &out, keys, unreadable);
+                try enumerateDwarf(allocator, &of.dwarf, &out, keys, ends, unreadable);
             }
         },
     }
@@ -1338,6 +1468,7 @@ fn enumerateDwarf(
     d: *debug.Dwarf,
     out: *std.ArrayList(ResolvedLocation),
     keys: *std.ArrayList(AddrKey),
+    ends: *std.ArrayList(u64),
     unreadable: *usize,
 ) !void {
     const obj = @intFromPtr(d);
@@ -1351,12 +1482,15 @@ fn enumerateDwarf(
             continue;
         };
         const slc = &cu.src_loc_cache.?;
-        for (slc.line_table.keys(), slc.line_table.values()) |addr, entry| {
+        const addrs = slc.line_table.keys();
+        for (addrs, slc.line_table.values(), 1..) |addr, entry, next| {
             if (entry.isInvalid()) continue; // end_sequence marker
             if (entry.line == 0) continue;
             const path = try sourcePath(allocator, cu, slc, entry.file) orelse continue;
             try out.append(allocator, .{ .file = path, .line = entry.line, .column = entry.column });
             try keys.append(allocator, .{ .obj = obj, .addr = addr });
+            // The next row's start, also when that row has no line.
+            try ends.append(allocator, if (next < addrs.len) addrs[next] else addr);
         }
     }
 }
