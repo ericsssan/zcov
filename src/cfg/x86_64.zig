@@ -193,6 +193,31 @@ pub fn isByteAtomicAdd(code: []const u8) bool {
     };
 }
 
+/// A copy of one register to another, of any width: MOV, or MOVAPS, MOVAPD,
+/// MOVDQA or MOVDQU, also in their VEX and unmasked EVEX forms.
+pub fn isCopy(code: []const u8) bool {
+    const p = Parts.of(code) orelse return false;
+    if (p.map != 2) {
+        if (p.at >= code.len or code[p.at] < 0xC0) return false;
+        return if (p.map == 0) p.op >= 0x88 and p.op <= 0x8B else isVectorMove(p.op);
+    }
+    // The opcode and the ModRM after the prefix, whose map must be `0F`.
+    const at: usize = switch (p.op) {
+        0xC5 => p.at + 1,
+        0xC4 => if (p.at < code.len and code[p.at] & 0x1F == 1) p.at + 2 else return false,
+        0x62 => if (p.at + 2 < code.len and code[p.at] & 7 == 1 and code[p.at + 2] & 7 == 0) p.at + 3 else return false,
+        else => return false,
+    };
+    return at + 1 < code.len and code[at + 1] >= 0xC0 and isVectorMove(code[at]);
+}
+
+fn isVectorMove(op: u8) bool {
+    return switch (op) {
+        0x28, 0x29, 0x6F, 0x7F => true,
+        else => false,
+    };
+}
+
 /// The parts of an instruction that say which registers it touches.
 const Parts = struct {
     lock: bool = false,

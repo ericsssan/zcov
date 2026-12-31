@@ -300,6 +300,85 @@ pub noinline fn selectBracedRun(xs: *const [2]?u32, bits: u32, a: ?u32) ?u32 {
     return r;
 }
 
+pub noinline fn selectBothNever(xs: *const [2]?u32, bits: u32, a: ?u32) ?u32 {
+    var r = a;
+    var s = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1) {
+            r, s = .{ x, x }; //@M
+        }
+    }
+    std.mem.doNotOptimizeAway(s);
+    return r;
+}
+
+pub noinline fn selectBothRun(xs: *const [2]?u32, bits: u32, a: ?u32) ?u32 {
+    var r = a;
+    var s = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1) {
+            r, s = .{ x, x }; //@U
+        }
+    }
+    std.mem.doNotOptimizeAway(s);
+    return r;
+}
+
+pub noinline fn selectNestedNever(xs: *const [2]?u32, bits: u32, a: ?u32) ?u32 {
+    var r = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1) {
+            {
+                r = x; //@M
+            }
+        }
+    }
+    return r;
+}
+
+pub noinline fn selectNestedRun(xs: *const [2]?u32, bits: u32, a: ?u32) ?u32 {
+    var r = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1) {
+            {
+                r = x; //@U
+            }
+        }
+    }
+    return r;
+}
+
+// The constant of the call after the body has no line of its own.
+pub noinline fn selectCallNever(xs: *const [2]?u32, bits: u32, a: ?u32, b: ?u32) ?u32 {
+    var r = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1) {
+            std.mem.doNotOptimizeAway(@as(u64, 1));
+            r = b; //@M
+        }
+        std.mem.doNotOptimizeAway(@as(u64, 2));
+    }
+    return r;
+}
+
+pub noinline fn selectCallRun(xs: *const [2]?u32, bits: u32, a: ?u32, b: ?u32) ?u32 {
+    var r = a;
+    for (xs) |x| {
+        std.mem.doNotOptimizeAway(x);
+        if (bits & 1 == 1) {
+            std.mem.doNotOptimizeAway(@as(u64, 1));
+            r = b; //@U
+        }
+        std.mem.doNotOptimizeAway(@as(u64, 2));
+    }
+    return r;
+}
+
 // The second condition is merged into the first, so the code that carries the
 // second body's line is on the path where that body does not run.
 pub noinline fn selectOpposite(take: bool, a: ?u32, b: ?u32, out: *?u32) ?u32 {

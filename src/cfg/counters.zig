@@ -30,14 +30,14 @@ pub const Increment = struct {
 
 /// Whether the instructions of `f` from `start` to `end` only count, or jump
 /// within `f`: a counter increment, with what sets up the registers it uses, a
-/// copy of one register to another, and an unconditional jump, which also ends
-/// the range. Paths that join need such code whatever the statements on them
-/// do, so the source line it carries can be any that was compiled just before
-/// it.
+/// constant put in a register, a copy of one register to another, and an
+/// unconditional jump, which also ends the range. Paths that join need such
+/// code whatever the statements on them do, so the source line it carries can
+/// be any that was compiled just before it.
 pub fn onlyCounts(arch: binary.Arch, f: binary.Function, start: u64, end: u64) bool {
     var at: usize = @intCast(start - f.addr);
     const stop: usize = @intCast(@min(end - f.addr, f.code.len));
-    // Registers set here that no increment has used yet.
+    // Registers given a sum here that no increment has used yet.
     var unused: u32 = 0;
     while (at < stop) {
         const pc = f.addr + at;
@@ -61,16 +61,11 @@ pub fn onlyCounts(arch: binary.Arch, f: binary.Function, start: u64, end: u64) b
             .aarch64 => {
                 const w = std.mem.readInt(u32, code[0..4], .little);
                 if (aarch64.isByteAtomicAdd(w)) {
-                    // The address and the amount added.
-                    unused &= ~(bit(@truncate(w >> 5)) | bit(@truncate(w >> 16)));
+                    unused &= ~bit(@truncate(w >> 5));
                     continue;
                 }
-                if (aarch64.isVectorCopy(w)) continue;
-                // MOV Wd, #1: the amount.
-                if (w & 0xFFFF_FFE0 == 0x5280_0020) {
-                    unused |= bit(@truncate(w));
-                    continue;
-                }
+                // MOVN, MOVZ and MOVK.
+                if (w & 0x1F80_0000 == 0x1280_0000) continue;
             },
             .x86_64 => if (x86_64.increment(code, pc)) |a| {
                 if (a.base) |r| unused &= ~bit(r);
@@ -81,12 +76,17 @@ pub fn onlyCounts(arch: binary.Arch, f: binary.Function, start: u64, end: u64) b
             .aarch64 => aarch64.effect(std.mem.readInt(u32, code[0..4], .little), pc),
             .x86_64 => x86_64.effect(code, pc),
         };
-        const set = effect.set orelse return false;
-        if (set.from) |r| {
-            if (set.value == 0 and unused & bit(r) == 0) continue;
-            unused &= ~bit(r);
-        }
-        unused |= bit(set.reg);
+        const set = effect.set orelse {
+            const copy = switch (arch) {
+                .aarch64 => aarch64.isCopy(std.mem.readInt(u32, code[0..4], .little)),
+                .x86_64 => x86_64.isCopy(code),
+            };
+            if (copy) continue;
+            return false;
+        };
+        const from = set.from orelse continue;
+        if (set.value == 0 and unused & bit(from) == 0) continue;
+        unused = (unused & ~bit(from)) | bit(set.reg);
     }
     return unused == 0;
 }
@@ -296,11 +296,14 @@ test "onlyCounts: AArch64" {
         // mov v2.16b, v1.16b and fmov d2, d1, not orr v2.16b, v1.16b, v0.16b
         .{ true, &.{ 0x4EA1_1C22, 0x1E60_4022 } },
         .{ false, &.{0x4EA0_1C22} },
+        // mov w9, w10 and mov v2.8b, v1.8b
+        .{ true, &.{ 0x2A0A_03E9, 0x0EA1_1C22, ldaddb } },
         // Nothing after a jump belongs to it.
         .{ true, &.{ copy, back, load } },
-        // An address or a number that no increment uses is a value.
+        .{ true, &.{ one, back } },
+        // A sum that no increment uses is a value.
         .{ false, &.{add} },
-        .{ false, &.{ one, back } },
+        .{ false, &.{ add, one, back } },
         .{ false, &.{ ldaddb, load } },
         .{ false, &.{away} },
         // The increment without LSE atomics: a loop until the store succeeds.
@@ -325,7 +328,25 @@ test "onlyCounts: x86-64" {
     try expectOnlyCounts(true, .x86_64, count);
     try expectOnlyCounts(true, .x86_64, lea ++ count ++ copy ++ back);
     try expectOnlyCounts(true, .x86_64, back ++ load);
-    try expectOnlyCounts(false, .x86_64, lea);
+    for ([_][]const u8{
+        "\x89\xC8", // mov eax, ecx
+        "\x44\x8B\xC1", // mov r8d, ecx
+        "\x0F\x28\xC1", // movaps xmm0, xmm1
+        "\x66\x0F\x6F\xC1", // movdqa xmm0, xmm1
+        "\xC5\xF8\x28\xC1", // vmovaps xmm0, xmm1
+        "\xC4\xC1\x78\x28\xC0", // vmovaps xmm0, xmm8
+        "\x62\xF1\x7C\x48\x28\xC1", // vmovaps zmm0, zmm1
+    }) |code| try expectOnlyCounts(true, .x86_64, code);
+    for ([_][]const u8{
+        "\x8B\x01", // mov eax, [rcx]
+        "\x31\xC0", // xor eax, eax
+        "\x0F\x28\x01", // movaps xmm0, [rcx]
+        "\xC5\xF8\x28\x01", // vmovaps xmm0, [rcx]
+        "\xC5\xF0\x58\xC2", // vaddps xmm0, xmm1, xmm2
+        "\x62\xF1\x7C\x49\x28\xC1", // vmovaps zmm0 {k1}, zmm1
+    }) |code| try expectOnlyCounts(false, .x86_64, code);
+    try expectOnlyCounts(true, .x86_64, "\xB9\x05\x00\x00\x00"); // mov ecx, 5
+    try expectOnlyCounts(false, .x86_64, "\x48\x8D\x41\x05"); // lea rax, [rcx + 5]
     try expectOnlyCounts(false, .x86_64, count ++ load);
     try expectOnlyCounts(false, .x86_64, away);
 }

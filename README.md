@@ -870,7 +870,7 @@ zig build bench
   - Switch prongs. Zig gives them no counters, so with several prongs nothing says which ran.
   - Code after a `try` whose error path ran: the counters show the error path was taken, not whether the success path also was on some other call.
   - Lines of a `switch` prong, of the right side of `and`, `or`, `orelse` or `catch`, and of an `if`, `while` or `for` body without braces, when some of the code carrying the line's number is not shown to have run. The compiler can give the code after the `switch`, operand or branch those numbers too. A line that did run can be left out this way. A line that also holds the condition or the left side is not affected.
-  - In an optimised build, an assignment on its own line that is the body of an `if`, or the last statement of one in braces, when the build left it no code of its own that ran. The path around the body then carries the line, whether or not the body ran.
+  - In an optimised build, an assignment on its own line that ends an `if` body (the whole body, or the last statement in braces, also in a nested block), when the build left it no code of its own that ran. This includes a destructuring assignment such as `a, b = .{ x, y };`. The path around the body then carries the line, whether or not the body ran. If the condition did not run either, the line stays missed.
 
   Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output. Only the summary and JSON output report that count. `--fail-under` judges only the other lines, so a high percentage can pass while many lines are not settled. With several test binaries, a line that one of them cannot settle is left out unless another shows that it ran, even if the others report no hit. This can raise the percentage.
 
@@ -884,7 +884,7 @@ zig build bench
   - Functions that are never referenced are not compiled, so their files or lines are absent rather than 0%.
   - A function zig-cov cannot decode (an architecture other than AArch64 or x86-64, or an instruction its decoder does not know) falls back to address order, where a line is hit if the last counter before it ran. That method has the old errors: lines after a successful `try` read as missed, and lines after code that left early can read as hit.
 
-  On a hand-labelled fixture of 164 lines (Debug, identical on macOS and Linux, AArch64 and x86-64), zig-cov misreports one line, a loop body that ran exactly 256 times. Most of the lines it leaves out as not settled are in switch prongs. Address order alone misreported 34, 7 of them untested lines reported as covered. The integration test pins these cases (`test/accuracy`).
+  The integration test pins these cases on a fixture of 224 hand-labelled lines (`test/accuracy`). In Debug, on AArch64 macOS and x86-64 Linux, zig-cov misreports none of them. Most of the lines it leaves out as not settled are in switch prongs. On an earlier fixture of 164 lines it misreported one, a loop body that ran exactly 256 times, and address order alone misreported 34, 7 of them untested lines reported as covered.
 - **Function coverage is supported for Debug test builds.** Optimized function
   coverage has not been validated. A function with neither emitted debug
   information nor a recorded inline site is absent from function reports.

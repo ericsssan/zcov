@@ -148,10 +148,14 @@ pub fn incrementLoop(code: []const u8) ?u5 {
     return if (@as(u5, @truncate(retry)) == @as(u5, @truncate(store >> 16))) base else null;
 }
 
-/// A copy of one floating-point or vector register to another.
-pub fn isVectorCopy(w: u32) bool {
-    // MOV Vd.16B, Vn.16B is an ORR of a register with itself.
-    if (w & 0xFFE0_FC00 == 0x4EA0_1C00) return @as(u5, @truncate(w >> 5)) == @as(u5, @truncate(w >> 16));
+/// A copy of one register to another that `effect` does not follow: the low
+/// half of a general register, or a floating-point or vector register.
+pub fn isCopy(w: u32) bool {
+    // MOV Wd, Wm.
+    if (w & 0xFFE0_FFE0 == 0x2A00_03E0) return true;
+    // MOV Vd.8B, Vn.8B and MOV Vd.16B, Vn.16B are an ORR of a register with
+    // itself.
+    if (w & 0xBFE0_FC00 == 0x0EA0_1C00) return @as(u5, @truncate(w >> 5)) == @as(u5, @truncate(w >> 16));
     // FMOV Sd, Sn and FMOV Dd, Dn.
     return w & 0xFFBF_FC00 == 0x1E20_4000;
 }

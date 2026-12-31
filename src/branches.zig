@@ -390,8 +390,9 @@ pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Auto
 
 /// The lines of each assignment that is the body of an `if`, or the last
 /// statement of a body in braces, without a line it shares with what comes
-/// before it, each with the lines of its condition. An assignment to `_` is
-/// left out: it may need no code.
+/// before it, each with the lines of its condition. A destructuring assignment
+/// and a block that ends the body count too. An assignment to `_` is left out:
+/// it may need no code.
 /// Allocates the result and the parse tree with `arena`.
 pub fn assignedBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, LineRange) {
     var out: std.AutoHashMapUnmanaged(u32, LineRange) = .empty;
@@ -408,14 +409,19 @@ pub fn assignedBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Au
         for ([_]?std.zig.Ast.Node.Index{ full.ast.then_expr, full.ast.else_expr.unwrap() }) |arm| {
             var body = arm orelse continue;
             var buf: [2]std.zig.Ast.Node.Index = undefined;
-            if (tree.blockStatements(&buf, body)) |statements| {
-                if (statements.len == 0) continue;
+            while (tree.blockStatements(&buf, body)) |statements| {
+                if (statements.len == 0) break;
                 body = statements[statements.len - 1];
             }
             switch (tree.nodeTag(body)) {
                 .assign => {
                     const target, _ = tree.nodeData(body).node_and_node;
                     if (std.mem.eql(u8, tree.getNodeSource(target), "_")) continue;
+                },
+                .assign_destructure => {
+                    for (tree.assignDestructure(body).ast.variables) |target| {
+                        if (tree.fullVarDecl(target) == null and !std.mem.eql(u8, tree.getNodeSource(target), "_")) break;
+                    } else continue;
                 },
                 .assign_mul,
                 .assign_div,
@@ -1144,10 +1150,24 @@ test "assignedBodyLines: assignments that end the body of an if" {
         \\        x.* = 7;
         \\    if (a) {}
         \\    x.* = 8;
+        \\    if (a) {
+        \\        x.*, y.* = .{ 9, 9 };
+        \\    }
+        \\    if (a)
+        \\        _, x.* = .{ 9, 9 };
+        \\    if (a) {
+        \\        const z, _ = .{ 9, 9 };
+        \\    }
+        \\    if (a) {
+        \\        g();
+        \\        {
+        \\            x.* = 10;
+        \\        }
+        \\    }
         \\}
     );
     const Want = struct { u32, u32, u32 }; // line, its condition's first and last
-    const want = [_]Want{ .{ 3, 2, 2 }, .{ 8, 4, 5 }, .{ 9, 4, 5 }, .{ 11, 4, 5 }, .{ 12, 4, 5 }, .{ 13, 4, 5 } };
+    const want = [_]Want{ .{ 3, 2, 2 }, .{ 8, 4, 5 }, .{ 9, 4, 5 }, .{ 11, 4, 5 }, .{ 12, 4, 5 }, .{ 13, 4, 5 }, .{ 26, 25, 25 }, .{ 29, 28, 28 }, .{ 36, 33, 33 } };
     for (want) |w| {
         const line, const first, const last = w;
         try std.testing.expectEqual(LineRange{ .first = first, .last = last }, lines.get(line));

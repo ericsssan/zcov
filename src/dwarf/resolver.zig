@@ -961,7 +961,8 @@ fn onlyCounts(image: cfg_binary.Image, in: AttributionInput, row: u32) bool {
     const key = in.coverable_keys[row];
     const start = Span.vaddrOf(in.spans, key) orelse return false;
     const f = image.functions[cfg_binary.find(image.functions, start) orelse return false];
-    return cfg_counters.onlyCounts(image.arch, f, start, start + (in.row_ends[row] - key.addr));
+    const end = std.math.add(u64, start, in.row_ends[row] -| key.addr) catch return false;
+    return cfg_counters.onlyCounts(image.arch, f, start, end);
 }
 
 /// Whether `lines` has rows, in the function and file of `row`, that all did

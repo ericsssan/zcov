@@ -56,6 +56,12 @@ test "bodies without code of their own" {
     try expectEqual(@as(u64, 8), cases.selectLoopRun(&xs, odd, 7, 8)); //@H
     try expectEqual(@as(?u32, 7), cases.selectBracedNever(&ys, even, 7)); //@H
     try expectEqual(@as(?u32, 6), cases.selectBracedRun(&ys, odd, 7)); //@H
+    try expectEqual(@as(?u32, 7), cases.selectBothNever(&ys, even, 7)); //@H
+    try expectEqual(@as(?u32, 6), cases.selectBothRun(&ys, odd, 7)); //@H
+    try expectEqual(@as(?u32, 7), cases.selectNestedNever(&ys, even, 7)); //@H
+    try expectEqual(@as(?u32, 6), cases.selectNestedRun(&ys, odd, 7)); //@H
+    try expectEqual(@as(?u32, 7), cases.selectCallNever(&ys, even, 7, 8)); //@H
+    try expectEqual(@as(?u32, 8), cases.selectCallRun(&ys, odd, 7, 8)); //@H
     var out: ?u32 = null;
     try expectEqual(@as(?u32, 7), cases.selectOpposite(no, 7, 8, &out)); //@H
     try expectEqual(@as(?u32, 7), out); //@H
