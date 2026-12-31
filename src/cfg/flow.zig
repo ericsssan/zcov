@@ -596,6 +596,8 @@ const Cfg = struct {
     ///    and `b` did not if every way on from `b` passes through one;
     ///  - one that is not means `b` ran if every block adding to it lies
     ///    beyond `b`, and otherwise says only that a lone such block ran.
+    ///    Neither follows in a function with an increment whose counter cannot
+    ///    be told, which may be what added to this one.
     fn seed(
         self: *Cfg,
         scratch: Scratch,
@@ -604,6 +606,9 @@ const Cfg = struct {
         counter: u64,
         executed: bool,
     ) void {
+        if (executed) for (self.increments) |inc| {
+            if (inc.target == null) return;
+        };
         const adds = scratch.adds;
         @memset(adds, false);
         var found: ?u32 = null;
@@ -1094,6 +1099,37 @@ test "increments away from the table's address are followed" {
     try testing.expect(result.followed);
     try testing.expectEqual(@as(?Status, .executed), result.statusAt(0x1c));
     try testing.expectEqual(@as(?Status, .not_executed), result.statusAt(0x24));
+}
+
+test "a counter with an unresolved increment does not settle its resolved copy" {
+    // Counter 1 is added to in two places: at 0x1c, and by an increment whose
+    // address cannot be told. The table names the block at 0x14 for it, so the
+    // increments are followed. Only the second one ran.
+    const code = comptime a64.bytes(&.{
+        counter_at.page, //      0x00 entry
+        counter_at.low(0), //    0x04
+        counter_at.add, //       0x08
+        a64.cbz(0x0c, 0x18), //  0x0c
+        a64.cbz(0x10, 0x2c), //  0x10
+        a64.ret, //              0x14 where the table puts counter 1
+        counter_at.page, //      0x18 resolved copy (never ran)
+        counter_at.low(1), //    0x1c
+        counter_at.add, //       0x20
+        a64.ret, //              0x24
+        a64.ret, //              0x28
+        0x9A8A_0108, //          0x2c csel x8, x8, x10, eq
+        counter_at.add, //       0x30 unresolved copy (ran)
+        a64.ret, //              0x34
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{
+        .{ .addr = 0x00, .executed = true, .counter = 0x1000 },
+        .{ .addr = 0x14, .executed = true, .counter = 0x1001 },
+    };
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.followed);
+    try testing.expectEqual(@as(?Status, .unknown), result.statusAt(0x18));
 }
 
 test "without a merged increment the table's addresses are used" {

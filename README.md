@@ -863,7 +863,7 @@ zig build bench
 
   When a function is inlined, the calling line can be left without any code of its own that runs, as `defer list.deinit(gpa);` is in a `ReleaseSafe` build. zig-cov also counts a line as run when the debug info says it made an inlined call and a call inside the inlined code ran. Only a call counts, because the optimiser readily moves a comparison or a load out of a branch that was not taken, and does so far less with a call. Inlined code that makes no call, or reaches none, leaves the line as it was. This can add lines that reports used to leave out, which raises the percentage.
 
-  The compiler's table also names the block each counter belongs to, but in an optimised build the increment need not be there: the optimiser can merge the increments of several paths into one that picks its counter at run time. zig-cov therefore reads the counters a second time, from each increment, and reports a line it would have called missed as run when that reading shows it ran. It changes nothing else.
+  The compiler's table also names the block each counter belongs to, but in an optimised build the increment need not be there: the optimiser can merge the increments of several paths into one that picks its counter at run time, or the table can name other code than the code that increments the counter, such as the success path for the error exits. zig-cov therefore reads the counters a second time, from each increment, and reports a line it would have called missed as run when that reading shows it ran. It changes nothing else.
 
   Where the counters cannot settle a line, zig-cov leaves it out of the report rather than guess:
 
