@@ -515,8 +515,7 @@ const Cfg = struct {
         for (self.blocks.items, unknown_entry) |b, *u| u.* = b.maybe_indirect;
         // Allocated from `gpa`, which the caller resets for each function.
         if (probes.len > 0 and probes[0].counter != null) {
-            const found = try counters.find(gpa, arch, f, addrs.items, insns.items, block_of, self.preds.items, self.succs.items, unknown_entry);
-            self.increments = found;
+            self.increments = try counters.find(gpa, arch, f, addrs.items, insns.items, block_of, self.preds.items, self.succs.items, unknown_entry);
         }
         self.probe_blocks = try gpa.alloc(u32, probes.len);
         for (probes, self.probe_blocks) |pr, *b| b.* = block_of[indexOf(addrs.items, pr.addr).?];
@@ -596,8 +595,6 @@ const Cfg = struct {
     ///    and `b` did not if every way on from `b` passes through one;
     ///  - one that is not means `b` ran if every block adding to it lies
     ///    beyond `b`, and otherwise says only that a lone such block ran.
-    ///    Neither follows when an increment whose counter cannot be told may
-    ///    be what added to this one.
     fn seed(
         self: *Cfg,
         scratch: Scratch,
@@ -606,9 +603,6 @@ const Cfg = struct {
         counter: u64,
         executed: bool,
     ) void {
-        if (executed) for (self.increments) |inc| {
-            if (inc.mayHide(counter)) return;
-        };
         const adds = scratch.adds;
         @memset(adds, false);
         var found: ?u32 = null;
@@ -1099,77 +1093,6 @@ test "increments away from the table's address are followed" {
     try testing.expect(result.followed);
     try testing.expectEqual(@as(?Status, .executed), result.statusAt(0x1c));
     try testing.expectEqual(@as(?Status, .not_executed), result.statusAt(0x24));
-}
-
-test "a counter with an unresolved increment does not settle its resolved copy" {
-    // Counter 1 is added to in two places: at 0x1c, and by an increment whose
-    // address cannot be told. The table names the block at 0x14 for it, so the
-    // increments are followed. Only the second one ran.
-    const code = comptime a64.bytes(&.{
-        counter_at.page, //      0x00 entry
-        counter_at.low(0), //    0x04
-        counter_at.add, //       0x08
-        a64.cbz(0x0c, 0x18), //  0x0c
-        a64.cbz(0x10, 0x2c), //  0x10
-        a64.ret, //              0x14 where the table puts counter 1
-        counter_at.page, //      0x18 resolved copy (never ran)
-        counter_at.low(1), //    0x1c
-        counter_at.add, //       0x20
-        a64.ret, //              0x24
-        a64.ret, //              0x28
-        0x9A8A_0108, //          0x2c csel x8, x8, x10, eq
-        counter_at.add, //       0x30 unresolved copy (ran)
-        a64.ret, //              0x34
-    });
-    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
-    const probes = [_]Probe{
-        .{ .addr = 0x00, .executed = true, .counter = 0x1000 },
-        .{ .addr = 0x14, .executed = true, .counter = 0x1001 },
-    };
-    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
-    defer result.deinit(testing.allocator);
-    try testing.expect(result.followed);
-    try testing.expectEqual(@as(?Status, .unknown), result.statusAt(0x18));
-}
-
-test "an increment that picks between known counters leaves the others alone" {
-    // The increment at 0x40 adds to counter 1 or 2. Counter 1 is also added to
-    // at 0x24, which never ran, and counter 3 only at 0x50, which did.
-    const code = comptime a64.bytes(&.{
-        counter_at.page, //      0x00 entry
-        counter_at.low(0), //    0x04
-        counter_at.add, //       0x08
-        a64.cbz(0x0c, 0x1c), //  0x0c
-        a64.cbz(0x10, 0x2c), //  0x10
-        a64.cbz(0x14, 0x48), //  0x14
-        a64.ret, //              0x18 where the table puts counters 1 to 3
-        counter_at.page, //      0x1c resolved copy (never ran)
-        counter_at.low(1), //    0x20
-        counter_at.add, //       0x24
-        a64.ret, //              0x28
-        counter_at.page, //      0x2c
-        counter_at.low(1), //    0x30
-        0xB000_000A, //          0x34 adrp x10, the next page
-        0x9100_094A, //          0x38 add x10, x10, #2
-        0x9A8A_0108, //          0x3c csel x8, x8, x10, eq
-        counter_at.add, //       0x40 counter 1 or 2 (ran)
-        a64.ret, //              0x44
-        counter_at.page, //      0x48 counter 3 (ran)
-        counter_at.low(3), //    0x4c
-        counter_at.add, //       0x50
-        a64.ret, //              0x54
-    });
-    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
-    const probes = [_]Probe{
-        .{ .addr = 0x00, .executed = true, .counter = 0x1000 },
-        .{ .addr = 0x18, .executed = true, .counter = 0x1001 },
-        .{ .addr = 0x18, .executed = false, .counter = 0x1002 },
-        .{ .addr = 0x18, .executed = true, .counter = 0x1003 },
-    };
-    var got: [2]?Status = undefined;
-    try statuses(.aarch64, &fns, &probes, &.{ 0x1c, 0x48 }, &got);
-    try testing.expectEqual(@as(?Status, .unknown), got[0]);
-    try testing.expectEqual(@as(?Status, .executed), got[1]);
 }
 
 test "without a merged increment the table's addresses are used" {

@@ -84,11 +84,6 @@ pub fn effect(w: u32, pc: u64) Effect {
         const rm: u5 = @truncate(w >> 16);
         if (rm != 31) return .{ .kill = kill, .set = .{ .reg = rd, .from = rm, .value = 0 } };
     }
-    // CSEL Xd, Xn, Xm
-    if (w & 0xFFE0_0C00 == 0x9A80_0000) {
-        const rm: u5 = @truncate(w >> 16);
-        if (rn != 31 and rm != 31) return .{ .kill = kill, .choose = .{ .reg = rd, .from = .{ rn, rm } } };
-    }
     // Loads and stores.
     if (w & 0x0A00_0000 == 0x0800_0000) {
         // Pairs: a second register, and writeback to the base.
@@ -195,11 +190,6 @@ test "registers that lead to a counter" {
     try testing.expectEqual(call_clobbered, effect(0x9400_0001, 0).kill);
     // csel x9, x8, x10, eq
     try testing.expectEqual(@as(u32, 1 << 9), effect(0x9A8A_0109, 0).kill);
-    try testing.expectEqual([2]u5{ 8, 10 }, effect(0x9A8A_0109, 0).choose.?.from);
-    // csinc x9, x8, x10, eq picks the second plus one; csel w9, w8, w10, eq
-    // holds no address.
-    try testing.expectEqual(null, effect(0x9A8A_0509, 0).choose);
-    try testing.expectEqual(null, effect(0x1A8A_0109, 0).choose);
     // ldxrb w13, [x11]; add w14, w13, #1
     var pair: [8]u8 = undefined;
     std.mem.writeInt(u32, pair[0..4], 0x085F_7D6D, .little);
