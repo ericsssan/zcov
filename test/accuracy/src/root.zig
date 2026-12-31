@@ -67,6 +67,38 @@ test "bodies without code of their own" {
     try expectEqual(@as(?u32, 7), out); //@H
 }
 
+test "bodies whose code moved, and bodies left early" {
+    var no = false; //@H
+    std.mem.doNotOptimizeAway(&no);
+    var yes = true; //@H
+    std.mem.doNotOptimizeAway(&yes);
+    var even: u32 = 2; //@H
+    std.mem.doNotOptimizeAway(&even);
+    var odd: u32 = 201; //@H
+    std.mem.doNotOptimizeAway(&odd);
+    var none: ?u64 = null; //@H
+    std.mem.doNotOptimizeAway(&none);
+    var out: u64 = 0;
+    const xs = [2]u64{ 5, 6 };
+    try std.testing.expect(cases.storesNever(&xs, even, 7, 8) == 7); //@H
+    try std.testing.expect(cases.storesRun(&xs, odd, 7, 8) == 0); //@H
+    try std.testing.expect(cases.deferNever(&xs, even, 7, 8) == 7); //@H
+    try std.testing.expect(cases.deferRun(&xs, odd, 7, 8) == 8); //@H
+    try std.testing.expect(cases.loopBodyNever(&xs, even, 7, 8) == 7); //@H
+    try std.testing.expect(cases.loopBodyRun(&xs, odd, 7, 8) == 8); //@H
+    try std.testing.expect(cases.breakValueNever(&xs, even, 7, 8) == 7); //@H
+    try std.testing.expect(cases.breakValueRun(&xs, odd, 7, 8) == 8); //@H
+    try std.testing.expect(cases.returnBefore(&xs, &odd, yes, 8, &out) == 8); //@H
+    try std.testing.expect(cases.returnBeforeNot(&xs, &odd, no, 8, &out) == 0); //@H
+    try std.testing.expect(cases.switchBefore(&xs, &odd, yes, 9, &out) == 9); //@H
+    try std.testing.expect(cases.orelseBefore(&xs, &none, odd, 8) == 8); //@H
+    try std.testing.expect(cases.elseRuns(&xs, no, 7, 8) == 24); //@H
+    try std.testing.expect(cases.negatedOr(&xs, &odd, even) == 2); //@H
+    try std.testing.expect(cases.comptimeCondition(u64, no, 7) == 8); //@H
+    try std.testing.expect(cases.inlineCallAfter(&xs, &odd, yes, 7) == 8); //@H
+    try std.testing.expect(cases.payload(&xs, &none, 8) == 10); //@H
+}
+
 test "a plain branch" {
     var twenty: u32 = 20;
     std.mem.doNotOptimizeAway(&twenty);

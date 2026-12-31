@@ -130,36 +130,6 @@ pub fn increment(code: []const u8) ?Effect.Address {
     return if (add_one or compare) .{ .base = base } else null;
 }
 
-/// The register with the address, when `code` starts with a whole increment as
-/// an optimised build without LSE makes it, four instructions long: load
-/// exclusive, add one, store exclusive, and back to the load if that failed.
-pub fn incrementLoop(code: []const u8) ?u5 {
-    if (code.len < 16) return null;
-    const load = std.mem.readInt(u32, code[0..4], .little);
-    const add = std.mem.readInt(u32, code[4..8], .little);
-    const store = std.mem.readInt(u32, code[8..12], .little);
-    const retry = std.mem.readInt(u32, code[12..16], .little);
-    // LDXRB and LDAXRB, ADD Wd, Wn, #1, STXRB and STLXRB, CBNZ Ws, #-12.
-    if (load & 0xFFFF_7C00 != 0x085F_7C00 or add & 0xFFFF_FC00 != 0x1100_0400) return null;
-    if (store & 0xFFE0_7C00 != 0x0800_7C00 or retry & 0xFFFF_FFE0 != 0x35FF_FFA0) return null;
-    const base: u5 = @truncate(load >> 5);
-    if (@as(u5, @truncate(add >> 5)) != @as(u5, @truncate(load))) return null;
-    if (@as(u5, @truncate(store)) != @as(u5, @truncate(add)) or @as(u5, @truncate(store >> 5)) != base) return null;
-    return if (@as(u5, @truncate(retry)) == @as(u5, @truncate(store >> 16))) base else null;
-}
-
-/// A copy of one register to another that `effect` does not follow: the low
-/// half of a general register, or a floating-point or vector register.
-pub fn isCopy(w: u32) bool {
-    // MOV Wd, Wm.
-    if (w & 0xFFE0_FFE0 == 0x2A00_03E0) return true;
-    // MOV Vd.8B, Vn.8B and MOV Vd.16B, Vn.16B are an ORR of a register with
-    // itself.
-    if (w & 0xBFE0_FC00 == 0x0EA0_1C00) return @as(u5, @truncate(w >> 5)) == @as(u5, @truncate(w >> 16));
-    // FMOV Sd, Sn and FMOV Dd, Dn.
-    return w & 0xFFBF_FC00 == 0x1E20_4000;
-}
-
 /// BLR, and its pointer-authenticated forms: a call through a register.
 pub fn isIndirectCall(w: u32) bool {
     return w & 0xFE00_0000 == 0xD600_0000 and ((w >> 21) & 0xF == 1 or (w >> 21) & 0xF == 9);
