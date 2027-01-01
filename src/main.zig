@@ -524,8 +524,11 @@ fn generateReport(
 
     const check: ?SourceCheck = if (captures == .given) .{ .project = project_abs } else null;
 
+    var unparsed: std.BufSet = .init(gpa);
+    defer unparsed.deinit();
+
     for (zcov_files) |zcov_path| {
-        processZcovFile(gpa, io, zcov_path, &builder, filter, tests, missing, check) catch |err| {
+        processZcovFile(gpa, io, zcov_path, &builder, filter, tests, missing, check, &unparsed) catch |err| {
             // A partly filtered report would be wrong, not just incomplete.
             if (err == error.TestSourceUnreadable) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
@@ -772,6 +775,8 @@ fn processZcovFile(
     missing: *gaps.List,
     /// Set to check that the capture is from the build on disk.
     check: ?SourceCheck,
+    /// The sources already said not to parse.
+    unparsed: *std.BufSet,
 ) !void {
     var data = try zcov_format.read(gpa, io, zcov_path);
     defer data.deinit();
@@ -785,6 +790,8 @@ fn processZcovFile(
         return leaveOut(missing, zcov_path, "its test binary was rebuilt after it was written", .{});
     }
 
+    var unparsed_here: std.BufSet = .init(gpa);
+    defer unparsed_here.deinit();
     var analysis = try resolver.analyze(
         gpa,
         io,
@@ -792,6 +799,7 @@ fn processZcovFile(
         data.slide,
         data.pcs,
         data.counts,
+        &unparsed_here,
     );
     defer analysis.deinit();
 
@@ -804,6 +812,16 @@ fn processZcovFile(
             .unreadable => "is gone or cannot be read, and its test binary was built from it",
         } });
     };
+
+    var it = unparsed_here.iterator();
+    while (it.next()) |path| {
+        if (!filter.accept(path.*) or unparsed.contains(path.*)) continue;
+        try unparsed.insert(path.*);
+        std.debug.print(
+            "zig-cov: warning: could not parse '{s}' with Zig {s}, which zig-cov was built with; lines it cannot show to have run without the source are left out as not settled\n",
+            .{ path.*, builtin.zig_version_string },
+        );
+    }
 
     if (analysis.unreadable_line_tables != 0) {
         std.debug.print(

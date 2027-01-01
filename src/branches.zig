@@ -311,11 +311,11 @@ fn refersTo(
 
 /// For every function with a body in `source`: the line its declaration starts
 /// on, with `pub` or another modifier (DWARF's `DW_AT_decl_line`), to the line
-/// of the body's opening brace. Empty when `source` does not parse.
+/// of the body's opening brace. Null when `source` does not parse.
 /// Allocates the result and the parse tree with `arena`.
-pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, u32) {
+pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.AutoHashMapUnmanaged(u32, u32) {
     var out: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    const tree = try parseSource(arena, source) orelse return out;
+    const tree = try parseSource(arena, source) orelse return null;
     // Offsets of the newlines, to turn a token's offset into its line.
     var newlines: std.ArrayList(usize) = .empty;
     for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
@@ -339,11 +339,11 @@ pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Au
 /// counts, not only `else` and `_`: which one is written last depends on the
 /// switch.
 /// Braced bodies of `if`, loops and the like are `conditionalBodies`' concern.
-/// Empty when `source` does not parse.
+/// Null when `source` does not parse.
 /// Allocates the result and the parse tree with `arena`.
-pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, void) {
+pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.AutoHashMapUnmanaged(u32, void) {
     const Ast = std.zig.Ast;
-    const tree = try parseSource(arena, source) orelse return .empty;
+    const tree = try parseSource(arena, source) orelse return null;
     var newlines: std.ArrayList(usize) = .empty;
     for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
     const Lines = struct {
@@ -453,13 +453,13 @@ pub const IfBodies = struct {
         return parts;
     }
 
-    /// No bodies when `source` does not parse.
+    /// Null when `source` does not parse.
     /// Allocates the result and the parse tree with `arena`.
-    pub fn parse(arena: std.mem.Allocator, source: [:0]const u8) !IfBodies {
+    pub fn parse(arena: std.mem.Allocator, source: [:0]const u8) !?IfBodies {
         var arms: std.ArrayList(Arm) = .empty;
         var newlines: std.ArrayList(usize) = .empty;
         for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
-        const tree = try parseSource(arena, source) orelse return .{};
+        const tree = try parseSource(arena, source) orelse return null;
         for (0..tree.nodes.len) |i| {
             const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
             const full = tree.fullIf(node) orelse continue;
@@ -956,7 +956,7 @@ test "a span knows the column of its closing brace" {
 test "functionBodyLines keys on the line the declaration starts on" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const lines = try functionBodyLines(arena.allocator(),
+    const lines = (try functionBodyLines(arena.allocator(),
         \\/// Doc comment.
         \\pub
         \\fn f(comptime T: type) T {
@@ -968,7 +968,7 @@ test "functionBodyLines keys on the line the declaration starts on" {
         \\        return x;
         \\    }
         \\};
-    );
+    )).?;
     try std.testing.expectEqual(2, lines.count());
     try std.testing.expectEqual(3, lines.get(2).?);
     try std.testing.expectEqual(8, lines.get(6).?);
@@ -1291,7 +1291,7 @@ test "sharedCodeLines: bodies without braces, not else if or labelled blocks" {
 test "IfBodies: the lines of each arm, with the innermost condition" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const bodies = try IfBodies.parse(arena.allocator(),
+    const bodies = (try IfBodies.parse(arena.allocator(),
         \\fn f(a: bool, b: bool, x: *u8) void {
         \\    if (a)
         \\        x.* = 1;
@@ -1316,7 +1316,7 @@ test "IfBodies: the lines of each arm, with the innermost condition" {
         \\    if (a) {}
         \\    x.* = 7;
         \\}
-    );
+    )).?;
     // Per line: the condition's first and last, whether it is the `else`, and
     // the line of the condition around it.
     const Want = struct { u32, u32, u32, bool, ?u32 };
@@ -1354,9 +1354,9 @@ test "a source that does not parse" {
     // Each after a function that parses and has something for every reader.
     const good = "fn g(a: bool) void {\n if (a)\n  g(a);\n}\n";
     try std.testing.expect((try copiedFunctionLines(arena, good)) != null);
-    try std.testing.expectEqual(1, (try functionBodyLines(arena, good)).count());
-    try std.testing.expectEqual(1, (try sharedCodeLines(arena, good)).count());
-    try std.testing.expectEqual(1, (try IfBodies.parse(arena, good)).arms.len);
+    try std.testing.expectEqual(1, (try functionBodyLines(arena, good)).?.count());
+    try std.testing.expectEqual(1, (try sharedCodeLines(arena, good)).?.count());
+    try std.testing.expectEqual(1, (try IfBodies.parse(arena, good)).?.arms.len);
     for ([_][:0]const u8{
         good ++ "fn f() void { if (a) fn() }",
         good ++ "fn f() void { if (a) fn",
@@ -1368,15 +1368,15 @@ test "a source that does not parse" {
         "fn f() void {\n if (a)\n g();",
     }) |source| {
         try std.testing.expectEqual(null, try copiedFunctionLines(arena, source));
-        try std.testing.expectEqual(0, (try functionBodyLines(arena, source)).count());
-        try std.testing.expectEqual(0, (try sharedCodeLines(arena, source)).count());
-        try std.testing.expectEqual(0, (try IfBodies.parse(arena, source)).arms.len);
+        try std.testing.expectEqual(null, try functionBodyLines(arena, source));
+        try std.testing.expectEqual(null, try sharedCodeLines(arena, source));
+        try std.testing.expectEqual(null, try IfBodies.parse(arena, source));
     }
     // An empty file parses.
     try std.testing.expectEqual(0, (try copiedFunctionLines(arena, "")).?.count());
-    try std.testing.expectEqual(0, (try functionBodyLines(arena, "")).count());
-    try std.testing.expectEqual(0, (try sharedCodeLines(arena, "")).count());
-    try std.testing.expectEqual(0, (try IfBodies.parse(arena, "")).arms.len);
+    try std.testing.expectEqual(0, (try functionBodyLines(arena, "")).?.count());
+    try std.testing.expectEqual(0, (try sharedCodeLines(arena, "")).?.count());
+    try std.testing.expectEqual(0, (try IfBodies.parse(arena, "")).?.arms.len);
 }
 
 test "only parseSource calls the parser" {
@@ -1424,7 +1424,7 @@ test "IfBodies: which conditions have parts with counters" {
     }) |case| {
         const cond, const want = case;
         const src = try std.fmt.allocPrintSentinel(arena.allocator(), "fn f() void {{\n if ({s})\n g();\n}}", .{cond}, 0);
-        const bodies = try IfBodies.parse(arena.allocator(), src);
+        const bodies = (try IfBodies.parse(arena.allocator(), src)).?;
         try std.testing.expectEqual(want, bodies.arms[0].parts);
     }
     var source: std.ArrayList(u8) = .empty;
@@ -1432,14 +1432,14 @@ test "IfBodies: which conditions have parts with counters" {
     for (0..60_000) |_| try source.appendSlice(arena.allocator(), " and a");
     try source.appendSlice(arena.allocator(), ")\n g();\n}");
     const long = try arena.allocator().dupeSentinel(u8, source.items, 0);
-    const bodies = try IfBodies.parse(arena.allocator(), long);
+    const bodies = (try IfBodies.parse(arena.allocator(), long)).?;
     try std.testing.expectEqual(.plain, bodies.arms[0].parts);
 }
 
 fn expectSharedLines(want: []const u32, source: [:0]const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const lines = try sharedCodeLines(arena.allocator(), source);
+    const lines = (try sharedCodeLines(arena.allocator(), source)).?;
     var got: std.ArrayList(u32) = .empty;
     var it = lines.keyIterator();
     while (it.next()) |line| try got.append(arena.allocator(), line.*);

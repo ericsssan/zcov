@@ -139,6 +139,9 @@ pub fn analyze(
     slide: i64,
     block_pcs: []const u64,
     counts: []const u8,
+    /// Gets the path of each source that does not parse. What depends on
+    /// reading it is left unsettled.
+    unparsed: *std.BufSet,
 ) ResolveError!Analysis {
     // Executed subset, in the same address space as `block_pcs`.
     var hit_list: std.ArrayList(u64) = .empty;
@@ -160,7 +163,7 @@ pub fn analyze(
     if (is_0_17) {
         // Loads every Mach-O object file that the blocks lie in.
         for (block_pcs) |pc| _ = translate(&info, allocator, io, try vaddrOf(pc, slide));
-        try repairFunctionStarts(allocator, io, &info);
+        try repairFunctionStarts(allocator, io, &info, unparsed);
     }
 
     // Locations of the blocks that actually executed.
@@ -237,7 +240,7 @@ pub fn analyze(
             entry.value_ptr.count = null;
         }
     };
-    const functions = try enumerateFunctions(allocator, io, &info, &function_entries);
+    const functions = try enumerateFunctions(allocator, io, &info, &function_entries, unparsed);
     errdefer freeFunctions(allocator, functions);
 
     if (block_pcs.len == 0 or coverable.len != coverable_keys.items.len) {
@@ -286,6 +289,7 @@ pub fn analyze(
         .counts = counts,
         .blocks = blocks,
         .slide = slide,
+        .unparsed = unparsed,
     };
     var unsettled: std.ArrayList(ResolvedLocation) = .empty;
     errdefer {
@@ -335,6 +339,7 @@ const AttributionInput = struct {
     counts: []const u8,
     blocks: []const ResolvedLocation,
     slide: i64,
+    unparsed: *std.BufSet,
 };
 
 /// The lines that ran, and the rows of every line that has a verdict. Each line
@@ -408,10 +413,10 @@ fn attribute(
     var bodies: ?Bodies = null;
     defer if (bodies) |*b| b.deinit();
     if (flow_input) |fl| {
-        try doubtSharedRows(allocator, io, fl.result, in.coverable, states, row_regions, doubted);
+        try doubtSharedRows(allocator, io, fl.result, in, states, row_regions, doubted, reading);
         switch (reading) {
             .table => |by_increment| {
-                bodies = try .init(allocator, io, fl.result, by_increment, in.coverable, states, row_regions);
+                bodies = try .init(allocator, io, fl.result, by_increment, in.coverable, states, row_regions, in.unparsed);
                 try doubtBodyRows(&bodies.?, states, doubted);
             },
             .increments => {},
@@ -806,22 +811,28 @@ fn inlinedCalls(
 /// of the latter. A call leads to its error path; a join does not lead back to
 /// the prong before it. The rows that fail this are marked in `doubted`.
 ///
+/// A source that does not parse does not say which lines those are, so every
+/// line has to pass. The reading from the increments only unsettles misses, and
+/// keeps its rows then.
+///
 /// Not applied to other lines: a `defer`'s copies sit on paths that do not
 /// dominate one another, and would all be left unsettled.
 fn doubtSharedRows(
     allocator: std.mem.Allocator,
     io: std.Io,
     result: flow.Result,
-    coverable: []const ResolvedLocation,
+    in: AttributionInput,
     states: []const RowState,
     row_regions: []const u32,
     doubted: []bool,
+    reading: Reading,
 ) !void {
+    const coverable = in.coverable;
     // Parsed once per file, and only for files with a line in question.
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var files: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, void)) = .empty;
+    var files: std.StringHashMapUnmanaged(?std.AutoHashMapUnmanaged(u32, void)) = .empty;
 
     var lines: LineRows = try .init(allocator, result, coverable, states, row_regions);
     defer lines.deinit(allocator);
@@ -837,7 +848,7 @@ fn doubtSharedRows(
         const first = coverable[rows[0]];
         const file = try files.getOrPut(arena, first.file);
         if (!file.found_existing) {
-            // A source that cannot be read or parsed leaves its rows as they are.
+            // A source that cannot be read leaves its rows as they are.
             file.value_ptr.* = if (std.Io.Dir.cwd().readFileAllocOptions(
                 io,
                 first.file,
@@ -845,9 +856,12 @@ fn doubtSharedRows(
                 std.Io.Limit.limited(8 * 1024 * 1024),
                 .of(u8),
                 0,
-            )) |src| try branches.sharedCodeLines(arena, src) else |_| .empty;
+            )) |src| try branches.sharedCodeLines(arena, src) else |_| @as(std.AutoHashMapUnmanaged(u32, void), .empty);
+            if (file.value_ptr.* == null) try in.unparsed.insert(first.file);
         }
-        if (!file.value_ptr.contains(first.line)) continue;
+        if (file.value_ptr.*) |shared| {
+            if (!shared.contains(first.line)) continue;
+        } else if (reading == .increments) continue;
         for (rows) |row| {
             if (states[row] == .hit) doubted[row] = true;
         }
@@ -945,12 +959,19 @@ const LineRows = struct {
 /// Where no code of a line proves it, its rows are marked in `doubted`. Where
 /// all of them are on the other arm's path, those that did not run say as
 /// little, and become `unknown` unless the condition did not run either.
+///
+/// In a source that does not parse, any line can be one of a body, and nothing
+/// proves it.
 fn doubtBodyRows(bodies: *Bodies, states: []RowState, doubted: []bool) !void {
     while (bodies.lines.next()) |rows| {
         const row_regions = bodies.lines.row_regions;
         if (!bodies.judged(row_regions[rows[0]])) continue;
         const at = bodies.lines.coverable[rows[0]];
-        const arm = try bodies.armAt(row_regions[rows[0]], at.file, at.line) orelse continue;
+        const file = try bodies.ofFile(at.file) orelse {
+            for (rows) |row| doubted[row] = true;
+            continue;
+        };
+        const arm = bodies.armAt(file, row_regions[rows[0]], at.file, at.line) orelse continue;
         var elsewhere = true;
         const unproven = for (rows) |row| {
             const way = try bodies.wayTo(row_regions[row], arm, at.file);
@@ -977,7 +998,8 @@ const Bodies = struct {
     /// The reading from the increments, which has the same regions. Null where
     /// there is none, and then nothing is proved.
     increments: ?*const flow.Result,
-    files: std.StringHashMapUnmanaged(branches.IfBodies) = .empty,
+    files: std.StringHashMapUnmanaged(?branches.IfBodies) = .empty,
+    unparsed: *std.BufSet,
     /// What `waysOf` found last. Lines come in order, so an arm is seldom asked
     /// for again after another, and to keep them all takes too much memory.
     ways: struct { function: u32 = no_region, arm: *const Arm = undefined, found: []const flow.Way = &.{} } = .{},
@@ -993,6 +1015,7 @@ const Bodies = struct {
         coverable: []const ResolvedLocation,
         states: []const RowState,
         row_regions: []const u32,
+        unparsed: *std.BufSet,
     ) !Bodies {
         var lines: LineRows = try .init(allocator, result, coverable, states, row_regions);
         errdefer lines.deinit(allocator);
@@ -1004,6 +1027,7 @@ const Bodies = struct {
             .lines = lines,
             .all = all,
             .increments = by_increment,
+            .unparsed = unparsed,
             .ways_arena = .init(allocator),
         };
     }
@@ -1026,27 +1050,33 @@ const Bodies = struct {
         return by_increment.optimised or entry.rearranged or entry.unread;
     }
 
+    /// The bodies in the source at `path`, null when it does not parse.
+    fn ofFile(self: *Bodies, path: []const u8) !?*const branches.IfBodies {
+        const arena = self.arena.allocator();
+        const file = try self.files.getOrPut(arena, path);
+        if (!file.found_existing) {
+            file.key_ptr.* = try arena.dupe(u8, path);
+            // A source that cannot be read has no bodies.
+            file.value_ptr.* = if (std.Io.Dir.cwd().readFileAllocOptions(self.io, path, arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src|
+                try branches.IfBodies.parse(arena, src)
+            else |_|
+                @as(branches.IfBodies, .{});
+            if (file.value_ptr.* == null) try self.unparsed.insert(path);
+        }
+        return if (file.value_ptr.*) |*bodies| bodies else null;
+    }
+
     /// The innermost arm that `line` is in the body of, among those whose
     /// condition has code in the function of region `r`. A condition known at
     /// compile time has none, nor has one around the function's declaration.
     /// One that an optimised build reduced to a choice of values can have none
     /// either, so where blocks are not as generated every arm counts.
-    fn armAt(self: *Bodies, r: u32, path: []const u8, line: u32) !?*const Arm {
-        const arena = self.arena.allocator();
-        const file = try self.files.getOrPut(arena, path);
-        if (!file.found_existing) {
-            file.key_ptr.* = try arena.dupe(u8, path);
-            // A source that cannot be read or parsed has no bodies.
-            file.value_ptr.* = if (std.Io.Dir.cwd().readFileAllocOptions(self.io, path, arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src|
-                try branches.IfBodies.parse(arena, src)
-            else |_|
-                .{};
-        }
+    fn armAt(self: *Bodies, file: *const branches.IfBodies, r: u32, path: []const u8, line: u32) ?*const Arm {
         const function = self.lines.result.regions[r].function;
         const as_generated = if (self.increments) |i| !i.regions[function].rearranged else false;
-        var next = file.value_ptr.lines.get(line);
+        var next = file.lines.get(line);
         while (next) |i| {
-            const arm = &file.value_ptr.arms[i];
+            const arm = &file.arms[i];
             if (!as_generated) return arm;
             next = arm.outer;
             // The code of a line that only closes the body is that of what
@@ -1063,7 +1093,8 @@ const Bodies = struct {
     /// that the line did.
     fn proves(self: *Bodies, r: u32, path: []const u8, line: u32) !bool {
         if (!self.judged(r)) return true;
-        const arm = try self.armAt(r, path, line) orelse return true;
+        const file = try self.ofFile(path) orelse return false;
+        const arm = self.armAt(file, r, path, line) orelse return true;
         return try self.wayTo(r, arm, path) == .body and self.agrees(r);
     }
 
@@ -1724,21 +1755,22 @@ fn repairFunctionStarts(
     allocator: std.mem.Allocator,
     io: std.Io,
     info: *debug.Info,
+    unparsed: *std.BufSet,
 ) error{OutOfMemory}!void {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     var files: BodyLines = .empty;
     switch (info.impl) {
-        .elf => |*ef| if (ef.dwarf) |*d| try repairDwarf(arena.allocator(), allocator, io, d, &files),
+        .elf => |*ef| if (ef.dwarf) |*d| try repairDwarf(arena.allocator(), allocator, io, d, &files, unparsed),
         .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
             const of = &(maybe_of.* catch continue);
-            try repairDwarf(arena.allocator(), allocator, io, &of.dwarf, &files);
+            try repairDwarf(arena.allocator(), allocator, io, &of.dwarf, &files, unparsed);
         },
     }
 }
 
 /// Source path -> `branches.functionBodyLines` of that file.
-const BodyLines = std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, u32));
+const BodyLines = std.StringHashMapUnmanaged(?std.AutoHashMapUnmanaged(u32, u32));
 
 fn repairDwarf(
     arena: std.mem.Allocator,
@@ -1746,6 +1778,7 @@ fn repairDwarf(
     io: std.Io,
     d: *debug.Dwarf,
     files: *BodyLines,
+    unparsed: *std.BufSet,
 ) error{OutOfMemory}!void {
     for (d.compile_units.items(.compile_unit), 0..) |*cu, i| {
         if (cu.funcs_by_pc.len == 0) continue;
@@ -1765,17 +1798,25 @@ fn repairDwarf(
             if (!std.mem.endsWith(u8, path, ".zig")) continue;
             const file = try files.getOrPut(arena, path);
             if (!file.found_existing) {
-                file.value_ptr.* = .empty;
+                file.value_ptr.* = @as(std.AutoHashMapUnmanaged(u32, u32), .empty);
                 if (std.Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src| {
                     file.value_ptr.* = try branches.functionBodyLines(arena, src);
+                    if (file.value_ptr.* == null) try unparsed.insert(path);
                 } else |_| {} // unreadable: keep the rows as they are
             }
-            const line = file.value_ptr.get(decl_line) orelse continue;
+            const line = startLine(file.value_ptr.*, decl_line) orelse continue;
             var end = n;
             while (end < addrs.len and addrs[end] < high) end += 1;
             repairRows(rows[n..end], line);
         }
     }
+}
+
+/// The line for the start of the function declared on `decl_line`, or null to
+/// leave its rows alone. Without `lines`, as the source does not parse, it is
+/// that of the declaration: the line of its rows may be another function's.
+fn startLine(lines: ?std.AutoHashMapUnmanaged(u32, u32), decl_line: u32) ?u32 {
+    return if (lines) |l| l.get(decl_line) else decl_line;
 }
 
 /// Move the wrong rows among `rows`, one function's in address order, to
@@ -1821,6 +1862,7 @@ fn freeFunctions(allocator: std.mem.Allocator, functions: []ResolvedFunction) vo
 const CopiedLines = struct {
     io: std.Io,
     arena: std.mem.Allocator,
+    unparsed: *std.BufSet,
     files: std.StringHashMapUnmanaged(?std.AutoHashMapUnmanaged(u32, void)) = .empty,
 
     /// Whether the function with code of `line` of `path` may have copies. True
@@ -1833,6 +1875,7 @@ const CopiedLines = struct {
             file.value_ptr.* = null;
             if (std.Io.Dir.cwd().readFileAllocOptions(self.io, path, self.arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src| {
                 file.value_ptr.* = try branches.copiedFunctionLines(self.arena, src);
+                if (file.value_ptr.* == null) try self.unparsed.insert(path);
             } else |_| {}
         }
         const lines = file.value_ptr.* orelse return true;
@@ -1845,6 +1888,7 @@ fn enumerateFunctions(
     io: std.Io,
     info: *debug.Info,
     entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
+    unparsed: *std.BufSet,
 ) error{OutOfMemory}![]ResolvedFunction {
     var out: std.ArrayList(ResolvedFunction) = .empty;
     errdefer {
@@ -1857,7 +1901,7 @@ fn enumerateFunctions(
     }
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    var copied: CopiedLines = .{ .io = io, .arena = arena.allocator() };
+    var copied: CopiedLines = .{ .io = io, .arena = arena.allocator(), .unparsed = unparsed };
     switch (info.impl) {
         .elf => |*ef| if (ef.dwarf) |*d| try enumerateDwarfFunctions(allocator, d, entries, &copied, &out),
         .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
@@ -2224,6 +2268,10 @@ fn testVerdicts(
         /// An inlined range of one call instruction, and the line of `file`
         /// that the inlined function was called from.
         inlined: ?struct { addr: u64, line: u32 } = null,
+        /// The line of each row, by default the first, second and so on.
+        lines: ?[rows]u32 = null,
+        /// Whether the source at `file` parses, if there is one.
+        parses: bool = true,
     },
 ) ![rows]Verdict {
     const a = std.testing.allocator;
@@ -2266,13 +2314,19 @@ fn testVerdicts(
     var keys: [rows]AddrKey = undefined;
     for (row_addrs, &keys) |addr, *k| k.* = .{ .obj = 0, .addr = addr };
     var coverable = try a.alloc(ResolvedLocation, rows);
-    for (coverable, columns, 1..) |*row, column, line| row.* = .{ .file = try a.dupe(u8, file), .line = @intCast(line), .column = column };
+    var row_lines: [rows]u32 = undefined;
+    for (&row_lines, 1..) |*line, n| line.* = @intCast(n);
+    if (more.lines) |l| row_lines = l;
+    for (coverable, columns, row_lines) |*row, column, line| row.* = .{ .file = try a.dupe(u8, file), .line = line, .column = column };
     defer freeLocations(a, coverable);
     var unsettled: std.ArrayList(ResolvedLocation) = .empty;
     defer {
         for (unsettled.items) |loc| a.free(loc.file);
         unsettled.deinit(a);
     }
+
+    var unparsed: std.BufSet = .init(a);
+    defer unparsed.deinit();
 
     // Only inlined calls are looked up in the debug info.
     var elf: debug.ElfFile = undefined;
@@ -2310,12 +2364,14 @@ fn testVerdicts(
         .counts = counts,
         .blocks = blocks,
         .slide = 0,
+        .unparsed = &unparsed,
     }, by_table, &unsettled);
     coverable = lines.coverable;
     defer freeLocations(a, lines.hits);
+    try std.testing.expectEqual(!more.parses, unparsed.contains(file));
 
     var verdicts: [rows]Verdict = undefined;
-    for (&verdicts, 1..) |*v, line| {
+    for (&verdicts, row_lines) |*v, line| {
         v.* = for (lines.hits) |loc| {
             if (loc.line == line) break .run;
         } else for (unsettled.items) |loc| {
@@ -2399,6 +2455,19 @@ test "a line that never ran is not run where a jump table's edge is unknown" {
     try std.testing.expectEqual(Verdict.not_settled, got[1]);
 }
 
+/// An `if` with an `else`, and what follows both.
+const two_arms = [_]u32{
+    0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
+    0x3400_00A8, //                           0x0c cbz w8, 0x20
+    0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x10 `then`: counter 1
+    0x1400_0005, //                           0x1c b 0x30
+    0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x20 `else`: counter 2
+    0x9400_4000, //                           0x2c a call
+    0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x30 both: counter 3
+    0x9400_4000, //                           0x3c a call
+    0xD65F_03C0, //                           0x40 ret
+};
+
 test "a line of an if body is run only for code that the body's way alone leads to" {
     const source =
         \\fn f(c: bool, r: *u8) void { if (c)
@@ -2412,17 +2481,6 @@ test "a line of an if body is run only for code that the body's way alone leads 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = source });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
     defer a.free(path);
-    const words = [_]u32{
-        0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
-        0x3400_00A8, //                           0x0c cbz w8, 0x20
-        0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x10 `then`: counter 1
-        0x1400_0005, //                           0x1c b 0x30
-        0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x20 `else`: counter 2
-        0x9400_4000, //                           0x2c a call
-        0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x30 both: counter 3
-        0x9400_4000, //                           0x3c a call
-        0xD65F_03C0, //                           0x40 ret
-    };
     const Case = struct {
         counts: [4]u8 = .{ 1, 1, 0, 1 },
         pcs: [4]u64 = .{ 0x00, 0x10, 0x20, 0x30 },
@@ -2471,13 +2529,61 @@ test "a line of an if body is run only for code that the body's way alone leads 
             .{ .pc = case.pcs[3], .count = case.counts[3] },
             .{ .pc = case.pcs[0], .count = case.counts[0] },
         };
-        const got = try testVerdicts(3, &words, table[0..if (case.optimised) 5 else 4], .{ 0x0c, case.then_row, case.else_row }, path, .{ 34, 9, 9 }, .{
+        const got = try testVerdicts(3, &two_arms, table[0..if (case.optimised) 5 else 4], .{ 0x0c, case.then_row, case.else_row }, path, .{ 34, 9, 9 }, .{
             .plain = case.plain,
             .inlined = if (case.call) |c| .{ .addr = c.addr, .line = c.line } else null,
         });
         try std.testing.expectEqual(case.condition, got[0]);
         try std.testing.expectEqual(case.want, got[1..3].*);
     }
+}
+
+test "a source that does not parse unsettles the lines that only it can show to have run" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const good = "fn f(c: bool) void {\n g(c);\n g(c);\n}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "good.zig", .data = good });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "broken.zig", .data = good ++ "fn z() void { if (a) fn() }\n" });
+    for ([_][]const u8{ "good.zig", "broken.zig" }, [_]bool{ true, false }) |name, parses| {
+        errdefer std.debug.print("{s}\n", .{name});
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, name, a);
+        defer a.free(path);
+        const table = [_]TestCounter{
+            .{ .pc = 0x00, .count = 1 },
+            .{ .pc = 0x10, .count = 0 },
+            .{ .pc = 0x20, .count = 1 },
+            .{ .pc = 0x30, .count = 1 },
+            .{ .pc = 0x00, .count = 1 },
+        };
+        const needs_source: Verdict = if (parses) .run else .not_settled;
+        // Unoptimised code, where line 2 has a row in the arm that did not run
+        // and one after both: the last can be that of shared code.
+        try std.testing.expectEqual(
+            [_]Verdict{ .run, needs_source, needs_source },
+            try testVerdicts(3, &two_arms, table[0..4], .{ 0x0c, 0x1c, 0x3c }, path, .{ 1, 2, 2 }, .{ .lines = .{ 1, 2, 2 }, .parses = parses }),
+        );
+        // In optimised code any line can be one of an `if` body. A line that
+        // did not run stays missed.
+        try std.testing.expectEqual(
+            [_]Verdict{ needs_source, .missed, needs_source },
+            try testVerdicts(3, &two_arms, &table, .{ 0x0c, 0x1c, 0x3c }, path, .{ 1, 2, 2 }, .{ .parses = parses }),
+        );
+        // So can the line of an inlined call.
+        try std.testing.expectEqual(
+            [_]Verdict{ needs_source, needs_source, needs_source },
+            try testVerdicts(3, &two_arms, &table, .{ 0x0c, 0x2c, 0x3c }, path, .{ 1, 2, 2 }, .{ .parses = parses, .inlined = .{ .addr = 0x3c, .line = 2 } }),
+        );
+    }
+}
+
+test "a function starts on its declaration when its source does not parse" {
+    var lines: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer lines.deinit(std.testing.allocator);
+    try lines.put(std.testing.allocator, 3, 5);
+    try std.testing.expectEqual(5, startLine(lines, 3));
+    try std.testing.expectEqual(null, startLine(lines, 4));
+    try std.testing.expectEqual(4, startLine(null, 4));
 }
 
 test "a condition's branch whose counters are out of order hides the one before it" {
