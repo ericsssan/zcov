@@ -1059,14 +1059,24 @@ fn checkGeneratedSources(
             check(!contains(result.stderr, "leaving out"), "generated: nothing of a fresh run may be left out");
 
             if (!std.mem.eql(u8, tag, "writing")) {
-                // The debug info puts gen.zig in a cache in src/ and in lib/.
-                for ([_][]const u8{ "--exclude-tests", "--include=/src/", "--exclude=/src/", "--exclude=/lib/" }) |option| {
+                // The debug info puts gen.zig in a cache in src/ and in lib/. Either
+                // path decides for the whole file, whichever capture is first.
+                const options = [_][]const u8{ "--exclude-tests", "--include=/src/", "--include=/lib/", "--exclude=/src/", "--exclude=/lib/" };
+                for (0..2 * options.len) |run| {
+                    const option = options[run % options.len];
+                    const kept = !std.mem.endsWith(u8, option, "/") or contains(option, "--include");
+                    if (run == options.len) std.mem.reverse([]u8, captures);
                     const report = try std.fmt.allocPrint(arena, "{s}.lcov", .{project});
                     const lcov_argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", project_arg, "--format=lcov", option, try std.fmt.allocPrint(arena, "--output={s}", .{report}) }, captures });
                     const made = try std.process.run(arena, io, .{ .argv = lcov_argv });
                     check(made.term == .exited and made.term.exited == 0, "generated: a report with filters must be made");
                     const text = try cwd.readFileAlloc(io, report, arena, .limited(1 << 20));
-                    check(std.mem.count(u8, text, "/gen.zig\n") == 1, "generated: a file of two modules must be listed once");
+                    check(std.mem.count(u8, text, "/gen.zig\n") == @intFromBool(kept), "generated: a file of two modules must be listed once, or left out");
+                    if (!kept) continue;
+                    // Only the test in lib/ runs line 5.
+                    const of_file = text[std.mem.indexOf(u8, text, "/gen.zig\n").?..];
+                    const lines = of_file[0..std.mem.indexOf(u8, of_file, "end_of_record").?];
+                    check(contains(lines, "\nDA:5,") and !contains(lines, "\nDA:5,0\n"), "generated: the lines that either module ran must be run");
                     check(contains(text, try std.fmt.allocPrint(arena, "SF:{s}/o/", .{cache})), "generated: the file must have its own path");
                 }
                 continue;

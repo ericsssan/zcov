@@ -66,6 +66,8 @@ pub const Lines = struct {
     files: std.StringHashMapUnmanaged(File) = .empty,
     /// When the test binary being reported was built, if known.
     built: ?std.Io.Timestamp = null,
+    /// Whether the lines of some file could not be told.
+    failed: bool = false,
 
     const File = struct {
         spans: []Span,
@@ -117,8 +119,8 @@ pub const Lines = struct {
     }
 
     fn load(self: *Lines, path: []const u8) !*File {
-        const file = self.sources.read(path) catch |err| Sources.File{ .unreadable = err };
-        const source = switch (file) {
+        errdefer self.failed = true;
+        const source = switch (try self.sources.read(path)) {
             .text => |text| text,
             .unreadable => |err| {
                 std.debug.print("zig-cov: --exclude-tests: cannot read '{s}': {t}\n", .{ path, err });
@@ -313,10 +315,24 @@ test "Lines fails on a missing Zig source" {
     var lines: Lines = .{ .gpa = std.testing.allocator, .sources = &sources };
     defer lines.deinit();
     try std.testing.expectError(error.TestSourceUnreadable, lines.contains(path, 1));
-    // No lines are kept for want of memory either.
+    try std.testing.expect(lines.failed);
+
+    // These do not say that the file is unreadable, but stop the report too.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "" });
+    const readable = try std.fs.path.join(std.testing.allocator, &.{ dir, "a.zig" });
+    defer std.testing.allocator.free(readable);
+    lines.failed = false;
+    const old = try std.posix.getrlimit(.NOFILE);
+    try std.posix.setrlimit(.NOFILE, .{ .cur = 0, .max = old.max });
+    const got = lines.contains(readable, 1);
+    try std.posix.setrlimit(.NOFILE, old);
+    try std.testing.expectError(error.ProcessFdQuotaExceeded, got);
+    try std.testing.expect(lines.failed);
     sources.deinit();
     sources = .init(std.testing.failing_allocator, std.testing.io);
-    try std.testing.expectError(error.TestSourceUnreadable, lines.contains(path, 1));
+    lines.failed = false;
+    try std.testing.expectError(error.OutOfMemory, lines.contains(readable, 1));
+    try std.testing.expect(lines.failed);
 }
 
 test "Lines leaves out nothing from a file that is not Zig source" {

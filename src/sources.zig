@@ -10,15 +10,14 @@ pub const Sources = struct {
     arena: std.heap.ArenaAllocator,
     files: std.StringHashMapUnmanaged(File) = .empty,
     /// Path by the debug info -> where the file is, for sources in a cache.
-    cached: std.StringHashMapUnmanaged(Cached) = .empty,
-    /// Counts the captures, to tell which of them gave a path.
-    capture: usize = 0,
+    cached: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// The other way round: where a file is -> its paths by the debug info.
+    given: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
 
     /// Sources larger than this are not read.
     pub const limit = 64 * 1024 * 1024;
 
     pub const File = union(enum) { text: [:0]const u8, unreadable: anyerror };
-    pub const Cached = struct { path: []const u8, capture: usize };
     /// These say nothing about the file, so it is not taken for unreadable.
     pub const Error = error{ OutOfMemory, ProcessFdQuotaExceeded, SystemFdQuotaExceeded };
 
@@ -45,10 +44,8 @@ pub const Sources = struct {
     }
 
     pub fn text(self: *Sources, path: []const u8) Error!?[:0]const u8 {
-        return switch (try self.read(path)) {
-            .text => |found| found,
-            .unreadable => null,
-        };
+        const file = try self.read(path);
+        return if (file == .text) file.text else null;
     }
 
     /// Where the file is that the debug info puts at `given`, which is `file` in
@@ -56,25 +53,22 @@ pub const Sources = struct {
     /// build root, but `comp_dir` is the directory of the root module. So look
     /// for the relative part, which has a hash, in the directories above.
     pub fn locate(self: *Sources, given: []const u8, comp_dir: []const u8, dir: []const u8, file: []const u8) error{OutOfMemory}![]const u8 {
-        if (std.fs.path.isAbsolute(dir) or std.fs.path.isAbsolute(file)) return given;
-        if (!stale.inCache(dir) and !stale.inCache(file)) return given;
+        if (!stale.inCache(given)) return given;
+        if (self.cached.get(given)) |path| return path;
         const arena = self.arena.allocator();
-        const entry = try self.cached.getOrPut(arena, given);
-        if (!entry.found_existing) {
-            errdefer self.cached.removeByPtr(entry.key_ptr);
-            const key = try arena.dupe(u8, given);
-            entry.key_ptr.* = key;
-            entry.value_ptr.path = key;
-            var above: ?[]const u8 = if (isFile(self.io, given)) null else std.fs.path.dirname(comp_dir);
-            while (above) |root| : (above = std.fs.path.dirname(root)) {
-                const path = try std.fs.path.resolveAlloc(arena, &.{ root, dir, file });
-                if (!isFile(self.io, path)) continue;
-                entry.value_ptr.path = path;
-                break;
-            }
+        const key = try arena.dupe(u8, given);
+        var found: []const u8 = key;
+        const relative = !std.fs.path.isAbsolute(dir) and !std.fs.path.isAbsolute(file) and (stale.inCache(dir) or stale.inCache(file));
+        var above: ?[]const u8 = if (!relative or isFile(self.io, given)) null else std.fs.path.dirname(comp_dir);
+        while (above) |root| : (above = std.fs.path.dirname(root)) {
+            const path = try std.fs.path.resolveAlloc(arena, &.{ root, dir, file });
+            if (!isFile(self.io, path)) continue;
+            found = path;
+            break;
         }
-        entry.value_ptr.capture = self.capture;
-        return entry.value_ptr.path;
+        try (try self.given.getOrPutValue(arena, found, .empty)).value_ptr.append(arena, key);
+        try self.cached.put(arena, key, found);
+        return found;
     }
 };
 
@@ -180,6 +174,7 @@ test "a source in a cache is found from the directories above its module" {
         .{ "src", "own/" ++ hash, "src/own/" ++ hash },
         .{ "src", ".zig-cache/o/1fd66142b7b8fdae7aeca103fecaa5b1", "src/.zig-cache/o/1fd66142b7b8fdae7aeca103fecaa5b1" },
         .{ "src", "gen", "src/gen" },
+        .{ ".zig-cache/" ++ temp, "gen", ".zig-cache/" ++ temp ++ "/gen" },
     }) |case| {
         const comp_dir = try std.fs.path.join(arena, &.{ root, case[0] });
         const given = try std.fs.path.resolve(arena, &.{ comp_dir, case[1], "a.zig" });

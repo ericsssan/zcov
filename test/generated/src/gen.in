@@ -1,3 +1,6 @@
 pub fn two() u32 {
     return 2;
 }
+pub fn three() u32 {
+    return 3;
+}

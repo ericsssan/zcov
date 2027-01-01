@@ -493,6 +493,8 @@ A source generated into a cache inside the project is reported by where it is,
 such as `.zig-cache/o/<hash>/gen.zig`. The debug info gives it a path in the
 directory of the test's root module, such as `src/.zig-cache/o/<hash>/gen.zig`.
 `--include` and `--exclude` match either path, so `--include=src/` keeps it.
+If several test roots use the file, a pattern that matches its path under any of
+them keeps or leaves out the whole file, with the lines run by all of them.
 
 `--exclude-tests` leaves out every line of a `test` declaration, from the `test`
 keyword to its closing brace, in every format and in `--fail-under`. Functions

@@ -205,45 +205,58 @@ const PathFilter = struct {
     project_prefix: ?[]const u8,
     include: []const []const u8,
     exclude: []const []const u8,
-    /// Where the paths are from, to know those corrected by it.
+    /// Gives the paths that a generated file has in the debug info.
     sources: ?*const Sources = null,
 
+    /// Whether to keep the file at `path`, by all its paths known so far.
     fn accept(self: PathFilter, path: []const u8) bool {
-        var corrected = false;
-        if (self.sources) |sources| if (stale.inCache(path)) {
-            var it = sources.cached.iterator();
-            while (it.next()) |entry| {
-                if (entry.value_ptr.capture != sources.capture or !std.mem.eql(u8, entry.value_ptr.path, path)) continue;
-                if (self.acceptEither(path, entry.key_ptr.*)) return true;
-                corrected = true;
-            }
-        };
-        return !corrected and self.acceptEither(path, path);
+        const given = if (self.sources) |sources| sources.given.get(path) else null;
+        return self.acceptAny(path, if (given) |list| list.items else &.{path});
     }
 
-    /// Whether to keep what the debug info puts at `given` and is at `real`. A
-    /// pattern can be for either. The project is that of the code at `given`.
-    fn acceptEither(self: PathFilter, real: []const u8, given: []const u8) bool {
+    /// Whether no file was kept or left out before a path that changes that.
+    fn settled(self: PathFilter) bool {
+        var it = self.sources.?.given.iterator();
+        while (it.next()) |file| {
+            const kept = self.accept(file.key_ptr.*);
+            for (1..file.value_ptr.items.len) |n| if (self.acceptAny(file.key_ptr.*, file.value_ptr.items[0..n]) != kept) return false;
+        }
+        return true;
+    }
+
+    /// A pattern can be for where the file is or for any path in `given`.
+    fn acceptAny(self: PathFilter, path: []const u8, given: []const []const u8) bool {
         for (self.exclude) |pat| {
-            if (std.mem.indexOf(u8, real, pat) != null or std.mem.indexOf(u8, given, pat) != null) return false;
+            if (matches(pat, path, given)) return false;
         }
         if (self.include.len > 0) {
             for (self.include) |pat| {
-                if (std.mem.indexOf(u8, real, pat) != null or std.mem.indexOf(u8, given, pat) != null) return true;
+                if (matches(pat, path, given)) return true;
             }
             return false;
         }
+        // The project is that of the code at the path by the debug info.
+        for (given) |one| if (self.inProject(one)) return true;
+        return false;
+    }
+
+    fn matches(pattern: []const u8, path: []const u8, given: []const []const u8) bool {
+        for (given) |one| if (std.mem.indexOf(u8, one, pattern) != null) return true;
+        return std.mem.indexOf(u8, path, pattern) != null;
+    }
+
+    fn inProject(self: PathFilter, path: []const u8) bool {
         if (self.project_prefix) |prefix| {
             // The resolver joins every DWARF path with its compile unit's
             // directory, so a path that is still relative has no known root
             // and cannot be shown to be under the project. Keeping such paths
             // used to let ~140 std and compiler_rt files into Linux reports.
-            if (!std.fs.path.isAbsolute(given)) return false;
+            if (!std.fs.path.isAbsolute(path)) return false;
             // Compare the resolved path: `<project>/../x` starts with the
             // project prefix but is not in the project.
             var buf: [2 * std.fs.max_path_bytes]u8 = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&buf);
-            const clean = std.fs.path.resolveAlloc(fba.allocator(), &.{given}) catch return false;
+            const clean = std.fs.path.resolveAlloc(fba.allocator(), &.{path}) catch return false;
             if (!std.mem.startsWith(u8, clean, prefix)) return false;
             // Match a directory boundary so /a/proj does not match /a/project2.
             if (clean.len == prefix.len) return true;
@@ -546,10 +559,15 @@ fn generateReport(
 
     const check: ?SourceCheck = if (captures == .given) .{ .project = project_abs } else null;
 
-    for (zcov_files) |zcov_path| {
+    const known_gaps = missing.items.items.len;
+    var again = false;
+    var next: usize = 0;
+    while (next < zcov_files.len) {
+        const zcov_path = zcov_files[next];
+        next += 1;
         processZcovFile(gpa, &sources, zcov_path, &builder, filter, tests, missing, check) catch |err| {
             // A partly filtered report would be wrong, not just incomplete.
-            if (err == error.TestSourceUnreadable) return err;
+            if (test_lines.failed) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
             if (err == error.NoDebugInfo or err == error.MissingDebugInfo) std.debug.print(
                 "         its test binary has no debug info (built with strip, or ReleaseSmall?)\n",
@@ -568,6 +586,13 @@ fn generateReport(
             }
             try missing.add(.unreadable_capture, "{s}: {t}", .{ zcov_path, err });
         };
+        if (next < zcov_files.len or again or filter.settled()) continue;
+        std.debug.print("zig-cov: reading the captures again: the filters match another path of a generated file in a later one\n", .{});
+        again = true;
+        next = 0;
+        builder.deinit();
+        builder = .init(gpa);
+        missing.items.shrinkRetainingCapacity(known_gaps);
     }
 
     const left_out = for (missing.items.items) |gap| {
@@ -797,7 +822,6 @@ fn processZcovFile(
     check: ?SourceCheck,
 ) !void {
     const io = sources.io;
-    sources.capture += 1;
     var data = try zcov_format.read(gpa, io, zcov_path);
     defer data.deinit();
 
@@ -987,11 +1011,37 @@ test "a corrected path is kept or left out as the one it replaces" {
         const filter: PathFilter = .{ .project_prefix = case.project, .include = case.include, .exclude = case.exclude, .sources = &sources };
         try std.testing.expectEqual(case.kept, filter.accept(path));
     }
-    // In the next capture a module in lib/ has the file.
-    sources.capture += 1;
-    _ = try resolver.joinSourcePath(arena, &sources, try std.fs.path.join(arena, &.{ root, "lib" }), tail, "gen.zig");
-    const filter: PathFilter = .{ .project_prefix = null, .include = &.{"/src/"}, .exclude = none, .sources = &sources };
-    try std.testing.expect(!filter.accept(path));
+    // A module in lib/ has the file too, in a capture before or after.
+    const lib = try std.fs.path.join(arena, &.{ root, "lib" });
+    for ([_][2][]const u8{ .{ src, lib }, .{ lib, src } }) |order| {
+        var both: Sources = .init(gpa, io);
+        defer both.deinit();
+        for (order) |dir| _ = try resolver.joinSourcePath(arena, &both, dir, tail, "gen.zig");
+        for ([_]struct { include: []const []const u8 = none, exclude: []const []const u8 = none, project: ?[]const u8 = null, kept: bool, by: []const u8 }{
+            .{ .include = &.{"/src/"}, .kept = true, .by = src },
+            .{ .include = &.{"/lib/"}, .kept = true, .by = lib },
+            .{ .exclude = &.{"/src/"}, .kept = false, .by = src },
+            .{ .exclude = &.{"/lib/"}, .kept = false, .by = lib },
+            .{ .include = &.{"/src/"}, .exclude = &.{"/lib/"}, .kept = false, .by = lib },
+            .{ .project = lib, .kept = true, .by = lib },
+            .{ .kept = true, .by = order[0] },
+        }) |case| {
+            const filter: PathFilter = .{ .project_prefix = case.project, .include = case.include, .exclude = case.exclude, .sources = &both };
+            try std.testing.expectEqual(case.kept, filter.accept(path));
+            // The first capture was filtered right if its path decides.
+            try std.testing.expectEqual(case.by.ptr == order[0].ptr, filter.settled());
+        }
+    }
+
+    // A capture can also have the right path, from a cache given as absolute.
+    var absolute: Sources = .init(gpa, io);
+    defer absolute.deinit();
+    const filter: PathFilter = .{ .project_prefix = null, .include = none, .exclude = &.{"/src/"}, .sources = &absolute };
+    for ([_][]const u8{ std.fs.path.dirname(path).?, tail }, [_]bool{ true, false }) |dir, kept| {
+        try std.testing.expectEqualStrings(path, try resolver.joinSourcePath(arena, &absolute, src, dir, "gen.zig"));
+        try std.testing.expectEqual(kept, filter.accept(path));
+        try std.testing.expectEqual(kept, filter.settled());
+    }
 }
 
 test "--exclude-tests leaves test lines out of blocks and unsettled lines" {
