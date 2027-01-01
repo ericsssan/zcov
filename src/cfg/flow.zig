@@ -74,6 +74,9 @@ pub const Region = struct {
     /// so that blocks were copied, folded or dropped. Unoptimised code does
     /// none of that. Only where the probes name their counters.
     rearranged: bool = false,
+    /// For a function's first region: whether some increment does not show
+    /// which counter it adds to, as in unoptimised code without atomic adds.
+    unread: bool = false,
 };
 
 /// By which way control last left a branch, such as that of an `if`, on every
@@ -109,6 +112,13 @@ pub const Result = struct {
     /// Some function's counters were followed to their increments, so that
     /// this differs from an analysis of the table's addresses alone.
     followed: bool = false,
+    /// Whether an optimiser went over the code: more than one in ten of the
+    /// functions with several counters are `rearranged`. Nothing in the binary
+    /// says so. The share is measured: 0 to 0.4% in Debug builds, 57 to 91% in
+    /// ReleaseSafe and ReleaseFast. The mode of the root module decides for all
+    /// modules. An optimised binary below the limit counts as unoptimised, and
+    /// then the lines of `if` bodies are judged only in `rearranged` functions.
+    optimised: bool = false,
 
     pub fn deinit(self: *Result, gpa: std.mem.Allocator) void {
         gpa.free(self.regions);
@@ -228,6 +238,9 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     std.mem.sort(u64, gone.items, {}, std.sort.asc(u64));
 
     var followed = false;
+    // Functions with several counters, and those of them that are rearranged.
+    var several: usize = 0;
+    var several_rearranged: usize = 0;
 
     // Graph scratch space, reused from one function to the next.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -255,6 +268,10 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
             const next = std.sort.upperBound(u64, entries.items, entry, orderU64);
             break :lost i < gone.items.len and (next == entries.items.len or gone.items[i] < entries.items[next]);
         };
+        if (q - p > 1) {
+            several += 1;
+            if (rearranged) several_rearranged += 1;
+        }
         for (cfg.blocks.items, cfg.status.items, cfg.succs.items, idom, 0..) |b, s, succs, d, i| {
             const next: Slice = .{ .first = @intCast(next_regions.items.len), .len = @intCast(succs.items.len) };
             for (succs.items) |t| try next_regions.append(gpa, base + t);
@@ -268,6 +285,7 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
                 .next = next,
                 .counters = b.counters,
                 .rearranged = rearranged and i == 0,
+                .unread = cfg.unread and i == 0,
             });
         }
         try cfg.collectChoices(gpa, base, &choices, &choice_regions);
@@ -281,6 +299,7 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     errdefer gpa.free(owned_choice_regions);
     return .{
         .followed = followed,
+        .optimised = several_rearranged * 10 > several,
         .regions = owned_regions,
         .choices = owned_choices,
         .choice_regions = owned_choice_regions,
@@ -473,6 +492,7 @@ const Cfg = struct {
     preds: std.ArrayList(std.ArrayList(u32)) = .empty,
     status: std.ArrayList(Status) = .empty,
     increments: []const counters.Increment = &.{},
+    unread: bool = false,
     /// Counters are applied to the code that increments them, and not to the
     /// address the table names.
     followed: bool = false,
@@ -630,6 +650,9 @@ const Cfg = struct {
             const counter = pr.counter orelse continue;
             const range = &self.blocks.items[b.*].counters;
             range.* = if (range.*) |c| .{ @min(c[0], counter), @max(c[1], counter) } else .{ counter, counter };
+        }
+        for (self.increments) |inc| {
+            if (inc.target == null) self.unread = true;
         }
         self.rearranged = try self.isRearranged(gpa, probes);
         self.followed = try self.tableIsWrong(gpa, probes);

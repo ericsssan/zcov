@@ -1,7 +1,8 @@
-// Drives src/cases.zig and src/shared.zig. Every statement in these test bodies runs, so each is
+// Drives src/cases.zig, src/conditions.zig and src/shared.zig. Every statement in these test bodies runs, so each is
 // marked //@H: a `try` that succeeds must not hide the lines after it.
 const std = @import("std");
 const cases = @import("cases.zig");
+const conditions = @import("conditions.zig");
 const cpu = @import("cpu.zig");
 const shared = @import("shared.zig");
 const expectEqual = std.testing.expectEqual;
@@ -124,6 +125,49 @@ test "conditions that share a line, and conditions in two places" {
     cases.forIfRun(n[0..2], &r); //@H
     cases.guardsNever(&off, &r); //@H
     cases.guardsRun(&on, &r); //@H
+}
+
+test "conditions that have branches, and share a line with others" {
+    var on: bool = true;
+    var off: bool = false;
+    var zero: u32 = 0;
+    var one: u32 = 1;
+    var two: usize = 2;
+    var none: ?u32 = null;
+    var failed: error{Full}!u32 = error.Full;
+    var full: error{Full}!void = error.Full;
+    var xs: [2]u32 = .{ 5, 6 };
+    std.mem.doNotOptimizeAway(.{ &on, &off, &zero, &one, &two, &none, &failed, &full, &xs });
+    var r: u64 = 0; //@H
+    conditions.payloadCatch(one, &r); //@H
+    conditions.payloadCatchNever(none, &r); //@H
+    conditions.valueCatch(on, full, &r); //@H
+    conditions.valueCatchNever(off, full, &r); //@H
+    conditions.innerElse(on, &off, &r); //@H
+    conditions.innerElseNever(off, &off, &r); //@H
+    conditions.innerFirst(on, &on, &r); //@H
+    conditions.elseFor(off, &xs, &r); //@H
+    conditions.elseForNever(on, &xs, &r); //@H
+    conditions.elseWhile(off, &xs, &r); //@H
+    conditions.elseWhileNever(on, &xs, &r); //@H
+    conditions.argumentCatch(on, &failed, &r); //@H
+    conditions.argumentCatchNever(off, &failed, &r); //@H
+    conditions.argumentOrelse(on, &none, &r); //@H
+    conditions.argumentOrelseNever(off, &none, &r); //@H
+    conditions.argumentIf(on, &on, &r); //@H
+    conditions.argumentIfNever(off, &on, &r); //@H
+    conditions.comptimeGuard(one, &r); //@H
+    conditions.comptimeGuardNever(zero, &r); //@H
+    conditions.comptimeFor(two, &xs, &r); //@H
+    conditions.comptimeForNever(zero, &xs, &r); //@H
+    conditions.comptimeElse(off, &r); //@H
+    conditions.comptimeElseNever(on, &r); //@H
+    conditions.negated(off, &off, &r); //@H
+    conditions.negatedNever(off, &on, &r); //@H
+    conditions.ifInside(on, &on, &r); //@H
+    conditions.ifInsideNever(off, &on, &r); //@H
+    conditions.inlineOperand(on, on, &r); //@H
+    conditions.inlineOperandNever(on, off, &r); //@H
 }
 
 test "a plain branch" {

@@ -343,6 +343,14 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PASS [{d}] all {d} marked lines in test/accuracy/src/cpu.zig are reported as marked (Debug, -Dcpu={s})\n", .{ step, marked, cpu });
     }
 
+    // Whether a binary was optimised shows in its code, and the root module's
+    // mode decides it for all modules.
+    for ([_][]const u8{ "Debug", "ReleaseSafe" }) |mode| {
+        for ([_][]const u8{ "Debug", "ReleaseSafe" }) |lib_mode| try checkOptimised(gpa, io, init.environ_map, zcov_dir, mode, lib_mode);
+    }
+    step += 1;
+    std.debug.print("PASS [{d}] an optimised binary is told from its code, whatever the mode of a module other than the root\n", .{step});
+
     // An optimised build is noted as approximate, with the wrapper
     // (shared-module) and with the manual setup (accuracy); a Debug one is not.
     for ([_][]const u8{ build_options.shared_module_dir, build_options.accuracy_dir }) |dir| {
@@ -1727,6 +1735,34 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, haystack, needle) != null;
 }
 
+/// Build and run test/modes in the modes given, and compare what its code says
+/// about the optimiser with the mode of the root module.
+fn checkOptimised(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8, mode: []const u8, lib_mode: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tag = try std.fmt.allocPrint(arena, "modes-{s}-{s}", .{ mode, lib_mode });
+    const dir = try std.fs.path.join(arena, &.{ parent_dir, tag });
+    std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+    try runWithCoverage(gpa, io, env, build_options.modes_dir, dir, tag, &.{
+        try std.fmt.allocPrint(arena, "-Doptimize={s}", .{mode}),
+        try std.fmt.allocPrint(arena, "-Dlib-optimize={s}", .{lib_mode}),
+    });
+    const files = try collectZcovFiles(arena, io, dir);
+    check(files.len > 0, "test/modes produced no .zcov file");
+    for (files) |path| {
+        var d = try zcov_format.read(gpa, io, path);
+        defer d.deinit();
+        var a = try resolver.analyze(gpa, io, d.bin_path, d.slide, d.pcs, d.counts);
+        defer a.deinit();
+        std.debug.print("test/modes, root {s}, lib {s}: optimised {}\n", .{ mode, lib_mode, a.optimised });
+        check(a.optimised == !std.mem.eql(u8, mode, "Debug"), "test/modes: the code does not tell whether the binary was optimised");
+    }
+}
+
 /// Build and run test/accuracy with coverage, report it the way `zig-cov`
 /// does, and compare every `//@H` / `//@M` / `//@U` / `//@X` line. Returns how
 /// many were judged.
@@ -1773,7 +1809,7 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
 
     var judged: usize = 0;
     var failures: usize = 0;
-    for ([_][]const u8{ "src/cpu.zig", "src/cases.zig", "src/root.zig", "src/shared.zig" }) |rel| {
+    for ([_][]const u8{ "src/cpu.zig", "src/cases.zig", "src/conditions.zig", "src/root.zig", "src/shared.zig" }) |rel| {
         // The extra CPU build judges only cpu.zig. The other files have
         // separate accuracy issues with the non-LSE counter sequence (#70).
         if (cpu != null and !std.mem.eql(u8, rel, "src/cpu.zig")) break;

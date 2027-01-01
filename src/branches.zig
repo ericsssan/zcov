@@ -407,6 +407,8 @@ pub const IfBodies = struct {
         last: u32,
         /// Whether this is the `else`.
         otherwise: bool,
+        /// Where the condition's first and last token start.
+        condition: [2]Pos,
         parts: Parts,
         /// First and last line of the body itself.
         body: [2]u32,
@@ -466,6 +468,10 @@ pub const IfBodies = struct {
                     .first = lineOf(newlines.items, tree.tokenStart(full.ast.if_token)),
                     .last = lineOf(newlines.items, tree.tokenStart(tree.firstToken(full.ast.then_expr) - 1)),
                     .otherwise = otherwise,
+                    .condition = .{
+                        posOf(newlines.items, tree.tokenStart(tree.firstToken(full.ast.cond_expr))),
+                        posOf(newlines.items, tree.tokenStart(tree.lastToken(full.ast.cond_expr))),
+                    },
                     .parts = partsOf(&tree, full.ast.cond_expr),
                     .body = .{ first, last },
                     .brace = switch (tree.nodeTag(body)) {
@@ -497,6 +503,12 @@ fn lineOf(newlines: []const usize, offset: usize) u32 {
             return std.math.order(a, b);
         }
     }.order) + 1);
+}
+
+fn posOf(newlines: []const usize, offset: usize) Pos {
+    const line = lineOf(newlines, offset);
+    const start = if (line == 1) 0 else newlines[line - 2] + 1;
+    return .{ .line = line, .column = @intCast(offset - start + 1) };
 }
 
 /// A 1-based source position, as DWARF line tables give it.
