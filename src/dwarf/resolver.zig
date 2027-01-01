@@ -378,7 +378,8 @@ const Reading = union(enum) {
     /// From the addresses in the compiler's table. Holds the other reading,
     /// where there is one, to check this one against.
     table: ?*const flow.Result,
-    /// From the code that increments them.
+    /// From the code that increments them. The lines it finds are not reported
+    /// as run, they only unsettle misses.
     increments,
 };
 
@@ -411,7 +412,7 @@ fn attribute(
                 bodies = try .init(allocator, io, fl.result, by_increment, in.coverable, states, row_regions);
                 try doubtBodyRows(&bodies.?, states, doubted);
             },
-            .increments => {}, // never makes a line run
+            .increments => {},
         }
     }
     if (flow_input) |fl| try settleChoices(allocator, fl.result, in.coverable, states, row_regions);
@@ -442,7 +443,7 @@ fn attribute(
             try hit_rows.append(allocator, @intCast(i));
         }
         const owned = try list.toOwnedSlice(allocator);
-        const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states };
+        const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states, .only_unsettles = reading == .increments };
         break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, in.blocks, in.counts, entries.items, doubt);
     };
     errdefer freeLocations(allocator, hits);
@@ -1390,6 +1391,9 @@ const Doubt = struct {
     rows: []const u32,
     doubted: []const bool,
     states: []RowState,
+    /// As in `Reading.increments`. A row that nothing shows to have run or not is
+    /// kept then, or its line would stay missed.
+    only_unsettles: bool = false,
 };
 
 /// Withdraw covered claims that the evidence does not actually reach.
@@ -1418,7 +1422,16 @@ fn dropUnprovenBranches(
     if (blocks.len != counts.len or hits.len == 0) return hits;
 
     // Body entries per file.
-    const Entry = struct { line: u32, column: u32, executed: bool };
+    const Entry = struct {
+        line: u32,
+        column: u32,
+        executed: bool,
+        /// Whether it can be the entry of the body around it.
+        opens: bool = true,
+        /// The line of the `and` or `or` it is in the right side of, if zero
+        /// there. It is not the entry of a body that holds the operator.
+        operator: u32 = 0,
+    };
     var entry_map: std.StringHashMapUnmanaged(std.ArrayList(Entry)) = .empty;
     defer {
         var it = entry_map.valueIterator();
@@ -1432,7 +1445,8 @@ fn dropUnprovenBranches(
     }
     // A counter inside a nested conditional of a body's statement (the early
     // return of `if (len < 2) return -1;`, or a `try`'s error path) is not
-    // that body's entry. Drop those, reading each file once.
+    // that body's entry, nor is one that is zero in the right side of an `and`
+    // or `or`. Mark those, reading each file once.
     {
         var it = entry_map.iterator();
         while (it.next()) |fe| {
@@ -1453,17 +1467,17 @@ fn dropUnprovenBranches(
             }.lt);
             const pos = try allocator.alloc(branches.Pos, list.items.len);
             defer allocator.free(pos);
-            const nested = try allocator.alloc(bool, list.items.len);
-            defer allocator.free(nested);
+            const places = try allocator.alloc(branches.Place, list.items.len);
+            defer allocator.free(places);
             for (list.items, pos) |e, *p| p.* = .{ .line = e.line, .column = e.column };
-            branches.markNested(src, pos, nested);
-            var n: usize = 0;
-            for (list.items, nested) |e, skip| {
-                if (skip) continue;
-                list.items[n] = e;
-                n += 1;
-            }
-            list.shrinkRetainingCapacity(n);
+            branches.markNested(src, pos, places);
+            for (list.items, places) |*e, place| switch (place) {
+                .entry => {},
+                .operand => |at| if (!e.executed) {
+                    e.operator = at;
+                },
+                .nested => e.opens = false,
+            };
         }
     }
 
@@ -1520,6 +1534,7 @@ fn dropUnprovenBranches(
             break :blk parsed;
         };
 
+        var unsure = false;
         const keep = if (branches.innermost(file_spans, loc.line)) |body| inside: {
             if (flow_proven) {
                 // The control flow says this row ran, but Zig sometimes stamps
@@ -1528,17 +1543,43 @@ fn dropUnprovenBranches(
                 // ran, and the row belongs to the code that follows it.
                 const es = entry_map.get(loc.file) orelse break :inside true;
                 var any = false;
+                var skipped = false;
+                // When the body before the brace never ran, what is past the
+                // brace is judged by its own counters. The code after the whole
+                // statement can carry that line too, so the first counter past
+                // the brace, which runs before the rest, must have run as well.
+                const after = loc.line == body.end_line and loc.column > body.end_column;
+                var first: u32 = 0;
+                var first_ran = false;
+                var counted = false;
+                var ran = false;
                 for (es.items) |e| {
+                    if (after and e.line == loc.line and e.column > body.end_column) {
+                        if (first == 0) first = e.column; // sorted
+                        if (e.column == first and e.executed) first_ran = true;
+                        if (e.column == loc.column) {
+                            counted = true;
+                            if (e.executed) ran = true;
+                        }
+                    }
+                    if (!e.opens) continue;
                     const s = branches.innermost(file_spans, e.line) orelse continue;
                     if (s.start_line != body.start_line or s.end_line != body.end_line) continue;
                     // A body's entry counter sits on its first statement. One
                     // further in belongs to code after an early exit, such as
                     // the rest of a prong whose first statement is a guard.
                     if (s.first_line != 0 and e.line > s.first_line) continue;
+                    // With no other entry, nothing shows that the body ran.
+                    if (e.operator > s.start_line) {
+                        skipped = true;
+                        continue;
+                    }
                     if (e.executed) break :inside true;
                     any = true;
                 }
-                break :inside !any;
+                if (ran and first_ran) break :inside true;
+                unsure = if (any) after and (ran or !counted) else skipped and !doubt.only_unsettles;
+                break :inside !any or unsure;
             }
             const pts = points.get(loc.file) orelse break :inside false;
 
@@ -1563,7 +1604,7 @@ fn dropUnprovenBranches(
             break :inside false;
         } else true;
 
-        if (keep and !doubt.doubted[row]) {
+        if (keep and !unsure and !doubt.doubted[row]) {
             try kept.append(allocator, loc);
         } else {
             if (keep) doubt.states[row] = .unknown;
@@ -2137,19 +2178,19 @@ test "repairRows leaves a function that starts with code alone" {
 }
 
 const Verdict = enum { run, missed, not_settled };
+const TestCounter = struct { pc: u64, count: u8 };
 
 /// Runs `judgeLines` over one AArch64 function at address 0 whose counters
 /// start at 0x1000, and returns the verdict on each row's line. Row `i` is
-/// line `i + 1`.
+/// line `i + 1` of `file`.
 fn testVerdicts(
     comptime rows: usize,
-    /// The file the rows name, line 1 for the first row. Empty for none.
-    source: []const u8,
     words: []const u32,
     /// Per counter: the address the compiler's table gives it, and its value.
-    table: []const struct { pc: u64, count: u8 },
-    /// In ascending order.
+    table: []const TestCounter,
     row_addrs: [rows]u64,
+    file: []const u8,
+    columns: [rows]u32,
 ) ![rows]Verdict {
     const a = std.testing.allocator;
     const code = try a.alloc(u8, words.len * 4);
@@ -2169,22 +2210,17 @@ fn testVerdicts(
         count.* = t.count;
         pr.* = .{ .addr = t.pc, .executed = t.count != 0 };
     }
+    const blocks = try a.alloc(ResolvedLocation, table.len); // no lines known
+    defer a.free(blocks);
+    @memset(blocks, .{ .file = "", .line = 0, .column = 0 });
     std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
     var by_table = try flow.analyze(a, image, probes);
     defer by_table.deinit(a);
 
     var keys: [rows]AddrKey = undefined;
     for (row_addrs, &keys) |addr, *k| k.* = .{ .obj = 0, .addr = addr };
-    const blocks = try a.alloc(ResolvedLocation, table.len);
-    defer a.free(blocks);
-    @memset(blocks, .{ .file = "", .line = 0, .column = 0 });
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    if (source.len != 0) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "t.zig", .data = source });
-    const file = if (source.len != 0) try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "t.zig" }) else "";
-    defer a.free(file);
     var coverable = try a.alloc(ResolvedLocation, rows);
-    for (coverable, 1..) |*row, line| row.* = .{ .file = try a.dupe(u8, file), .line = @intCast(line), .column = 1 };
+    for (coverable, columns, 1..) |*row, column, line| row.* = .{ .file = try a.dupe(u8, file), .line = @intCast(line), .column = column };
     defer freeLocations(a, coverable);
     var unsettled: std.ArrayList(ResolvedLocation) = .empty;
     defer {
@@ -2223,10 +2259,10 @@ fn testVerdicts(
     return verdicts;
 }
 
-test "a missed line that an increment shows was reached is not settled" {
-    // The success path ran and no exit did. The table puts the first exit's
-    // counter in the success path, so the code after it looks missed.
-    const got = try testVerdicts(3, "", &.{
+/// The success path ran and no exit did. The table puts the first exit's
+/// counter in the success path, so the code after it looks missed.
+const misplaced_exit = struct {
+    const words = [_]u32{
         0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
         0x3500_00C8, //                           0x0c cbnz w8, 0x24
         0x3500_0128, //                           0x10 cbnz w8, 0x34
@@ -2236,22 +2272,46 @@ test "a missed line that an increment shows was reached is not settled" {
         0xD65F_03C0, //                           0x30 ret
         0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x34 second exit: counter 3
         0xD65F_03C0, //                           0x40 ret
-    }, &.{
+    };
+    const table = [_]TestCounter{
         .{ .pc = 0x00, .count = 1 },
         .{ .pc = 0x14, .count = 1 },
         .{ .pc = 0x1c, .count = 0 },
         .{ .pc = 0x34, .count = 0 },
-    }, .{ 0x0c, 0x20, 0x40 });
+    };
+};
+
+test "a missed line that an increment shows was reached is not settled" {
+    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x20, 0x40 }, "", .{ 1, 1, 1 });
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expectEqual(Verdict.not_settled, got[1]);
     try std.testing.expectEqual(Verdict.missed, got[2]);
+}
+
+test "a missed line stays not settled in a body with only a skipped operand for a counter" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data =
+        \\fn f() void { while (c()) {
+        \\    x = a or b;
+        \\    g(x);
+        \\} }
+    });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    // The success path is the body, the second exit the right side of the `or`.
+    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x40, 0x20 }, path, .{ 22, 14, 5 });
+    try std.testing.expectEqual(Verdict.run, got[0]);
+    try std.testing.expectEqual(Verdict.missed, got[1]);
+    try std.testing.expectEqual(Verdict.not_settled, got[2]);
 }
 
 test "a line that never ran is not run where a jump table's edge is unknown" {
     // The indirect jump goes to the shared increment at 0x2c with counter 2 in
     // x8. Without that edge the increment looks like counter 1's alone, and
     // counter 2's only one is at 0x34, which never ran.
-    const got = try testVerdicts(2, "", &.{
+    const got = try testVerdicts(2, &.{
         0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
         0x3400_00A8, //                           0x0c cbz w8, 0x20
         0x3400_0128, //                           0x10 cbz w8, 0x34
@@ -2268,7 +2328,7 @@ test "a line that never ran is not run where a jump table's edge is unknown" {
         .{ .pc = 0x20, .count = 0 },
         .{ .pc = 0x2c, .count = 1 },
         .{ .pc = 0x40, .count = 0 },
-    }, .{ 0x0c, 0x34 });
+    }, .{ 0x0c, 0x34 }, "", .{ 1, 1 });
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expectEqual(Verdict.not_settled, got[1]);
 }
@@ -2280,6 +2340,12 @@ test "a line of an if body is run only for code that the body's way alone leads 
         \\        r.* = 2;
         \\}
     ;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = source });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
     const words = [_]u32{
         0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
         0x3400_00A8, //                           0x0c cbz w8, 0x20
@@ -2305,14 +2371,121 @@ test "a line of an if body is run only for code that the body's way alone leads 
         .{ .pcs = .{ 0x00, 0x10, 0x1c, 0x30 }, .counts = .{ 1, 1, 1, 1 }, .then_row = 0x1c, .else_row = 0x2c, .want = .{ .not_settled, .not_settled } },
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
-        const got = try testVerdicts(3, source, &words, &.{
+        const got = try testVerdicts(3, &words, &.{
             .{ .pc = case.pcs[0], .count = case.counts[0] },
             .{ .pc = case.pcs[1], .count = case.counts[1] },
             .{ .pc = case.pcs[2], .count = case.counts[2] },
             .{ .pc = case.pcs[3], .count = case.counts[3] },
-        }, .{ 0x0c, case.then_row, case.else_row });
+        }, .{ 0x0c, case.then_row, case.else_row }, path, .{ 1, 1, 1 });
         try std.testing.expectEqual(Verdict.run, got[0]);
         try std.testing.expectEqual(case.want, got[1..3].*);
+    }
+}
+
+/// What `dropUnprovenBranches` makes of a row at `line` and `column` of
+/// `source` that the control flow says ran, given the counters in `entries`.
+fn testRow(source: []const u8, line: u32, column: u32, entries: []const struct { u32, u32, bool }) !Verdict {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = source });
+    const path = try tmp.dir.realPathFileAlloc(io, "a.zig", a);
+    defer a.free(path);
+
+    const body_entries = try a.alloc(BodyEntry, entries.len);
+    defer a.free(body_entries);
+    for (entries, body_entries) |e, *b| b.* = .{ .file = path, .line = e[0], .column = e[1], .executed = e[2] };
+    const hits = try a.alloc(ResolvedLocation, 1);
+    hits[0] = .{ .file = try a.dupe(u8, path), .line = line, .column = column };
+    var states = [_]RowState{.hit};
+    const kept = try dropUnprovenBranches(a, io, hits, &.{true}, &.{}, &.{}, body_entries, .{ .rows = &.{0}, .doubted = &.{false}, .states = &states });
+    defer freeLocations(a, kept);
+    return if (kept.len != 0) .run else if (states[0] == .unknown) .not_settled else .missed;
+}
+
+test "what follows a closing brace ran only if its own counter says so" {
+    const src =
+        \\fn f(a: bool, b: bool) void {
+        \\    if (a) {
+        \\        g(1);
+        \\    } else if (b) return;
+        \\}
+    ;
+    const body = .{ 3, 9, false };
+    // The condition, and what it guards.
+    try std.testing.expectEqual(.run, try testRow(src, 4, 16, &.{ body, .{ 4, 16, true }, .{ 4, 19, false } }));
+    try std.testing.expectEqual(.run, try testRow(src, 4, 19, &.{ body, .{ 4, 16, true }, .{ 4, 19, true } }));
+    try std.testing.expectEqual(.missed, try testRow(src, 4, 19, &.{ body, .{ 4, 16, false }, .{ 4, 19, false } }));
+    // Nothing on the line runs before the condition.
+    try std.testing.expectEqual(.not_settled, try testRow(src, 4, 19, &.{ body, .{ 4, 16, false }, .{ 4, 19, true } }));
+    try std.testing.expectEqual(.not_settled, try testRow(src, 4, 19, &.{ body, .{ 4, 16, true } }));
+    // The brace itself is part of the body.
+    try std.testing.expectEqual(.missed, try testRow(src, 4, 5, &.{ body, .{ 4, 16, true } }));
+}
+
+test "the counter of an operand that did not run is not its body's entry" {
+    const src =
+        \\fn f(n: u32, a: bool, b: bool) void {
+        \\    switch (n) {
+        \\        0 => {
+        \\            g(a or b);
+        \\            g(true);
+        \\        },
+        \\        else => {},
+        \\    }
+        \\}
+    ;
+    try std.testing.expectEqual(.not_settled, try testRow(src, 5, 13, &.{.{ 4, 20, false }}));
+    try std.testing.expectEqual(.run, try testRow(src, 5, 13, &.{ .{ 4, 20, true }, .{ 4, 15, false } }));
+    try std.testing.expectEqual(.missed, try testRow(src, 5, 13, &.{.{ 4, 15, false }}));
+}
+
+test "a body in an operand that did not run has its entry there" {
+    const src =
+        \\fn f(n: u32, a: bool, b: bool) void {
+        \\    switch (n) {
+        \\        0 => {
+        \\            g(a or blk: {
+        \\                if (b) {
+        \\                    g(b or h(a));
+        \\                    g(b);
+        \\                }
+        \\                break :blk b;
+        \\            });
+        \\            g(false);
+        \\        },
+        \\        else => {},
+        \\    }
+        \\}
+    ;
+    const skipped = .{ 6, 21, false };
+    try std.testing.expectEqual(.not_settled, try testRow(src, 11, 13, &.{ .{ 4, 20, false }, skipped }));
+    try std.testing.expectEqual(.missed, try testRow(src, 7, 21, &.{ .{ 4, 20, false }, skipped }));
+    // The right side of the `or` inside is not the entry of that body either.
+    try std.testing.expectEqual(.not_settled, try testRow(src, 7, 21, &.{ .{ 4, 20, false }, .{ 6, 28, false } }));
+    // A body that starts on the line of the operator is in the operand too.
+    const one_line =
+        \\fn f(a: bool, b: bool) void {
+        \\    if (b) {
+        \\        g(a or blk: { if (b) {
+        \\            g(true);
+        \\            g(b);
+        \\        } break :blk b; });
+        \\    }
+        \\}
+    ;
+    try std.testing.expectEqual(.missed, try testRow(one_line, 5, 13, &.{ .{ 3, 16, false }, .{ 4, 13, false } }));
+}
+
+test "a loop body with only skipped operands for counters is not settled" {
+    // The counters of two loops that never ran.
+    inline for (.{ "a or (S{ .a = b, .b = a }).get(b) or ask(b)", "(S{ .a = a, .b = b }).a or ask(b) or ask(a)" }) |first| {
+        const src = "fn f(n: u64, a: bool, b: bool) void {\n    for (0..n) |j| {\n        const v = " ++ first ++
+            ";\n        g(v);\n        g(j);\n    }\n    if (n == 3) {\n        g(a);\n    }\n}\n";
+        for ([_]u32{ 3, 4, 5 }) |line| {
+            try std.testing.expectEqual(.not_settled, try testRow(src, line, 9, &.{ .{ 3, 49, false }, .{ 3, 59, false }, .{ 7, 9, true }, .{ 8, 11, false } }));
+        }
     }
 }
 

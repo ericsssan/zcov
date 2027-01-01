@@ -74,6 +74,13 @@ jobs:
       - name: Integration test
         run: zig build itest
 
+      # A ReleaseSafe zig-cov, because a Debug one takes minutes here.
+      - name: Check generated programs
+        if: matrix.zig == '0.17.1'
+        run: |
+          zig build -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/zig-cov"
+          python3 scripts/test-generated-lines.py "$RUNNER_TEMP/zig-cov/bin/zig-cov"
+
       # Dogfooding: measure zig-cov's own test suite with zig-cov. Only on one
       # matrix job, so a single tracefile is uploaded per run rather than
       # several racing ones.

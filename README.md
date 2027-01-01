@@ -870,6 +870,8 @@ zig build bench
   - In optimised builds, lines that only the second reading finds to have run.
   - Switch prongs. Zig gives them no counters, so with several prongs nothing says which ran.
   - Code after a `try` whose error path ran: the counters show the error path was taken, not whether the success path also was on some other call.
+  - Lines that start with the closing brace of a body that never ran, such as `} else return x;`, when the counters do not show whether what follows the brace ran.
+  - Lines of a body, such as a `switch` prong, whose only counters are in the right side of an `and` or `or` in its first statement, when that side was never evaluated.
   - Lines of a `switch` prong, of the right side of `and`, `or`, `orelse` or `catch`, and of an `if`, `while` or `for` body without braces, when some of the code carrying the line's number is not shown to have run. The compiler can give the code after the `switch`, operand or branch those numbers too. A line that did run can be left out this way. A line that also holds the condition or the left side is not affected.
   - Lines of an `if` or `else` body, when code of the line ran, but none of it is code that only that body leads to. An optimised build moves code out of a body to where the paths join, or gives the body's line to the path around it, so the line can have code that ran when the body did not. Which way of the condition leads to the body is worked out from the order in which Zig numbers its counters. Some lines that did run are left out this way: about 1% of the run lines of zig-cov's own tests in `ReleaseSafe`, and more in code made mostly of such short bodies. A body on the same line as its condition is not checked.
 
@@ -884,7 +886,7 @@ zig build bench
   - Functions that are never referenced are not compiled, so their files or lines are absent rather than 0%.
   - A function zig-cov cannot decode (an architecture other than AArch64 or x86-64, or an instruction its decoder does not know) falls back to address order, where a line is hit if the last counter before it ran. That method has the old errors: lines after a successful `try` read as missed, and lines after code that left early can read as hit.
 
-  `test/accuracy` has 327 lines labelled by hand as run or never run. The integration test fails if one is reported as the opposite of its label. In optimised builds any of them may be left out as not settled; in Debug only those whose label allows it. `shared.zig` is checked in Debug only.
+  `test/accuracy` has 241 lines labelled by hand as run or never run. The integration test fails if one is reported as the opposite of its label. Some labels also allow the line to be left out as not settled. `scripts/test-generated-lines.py` does this for generated programs, with labels that come from running them. It fails if a line that ran is reported missed, or if the number of never-run lines reported run differs from the one recorded in the script.
 - **Function coverage is supported for Debug test builds.** Optimized function
   coverage has not been validated. A function with neither emitted debug
   information nor a recorded inline site is absent from function reports.
