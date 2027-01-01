@@ -1,8 +1,8 @@
 // Sources that do not come from the checkout as they are: a module generated
-// into the cache, a test root in the cache's tmp directory and, with
-// -Dupdate-source, a file the build writes back into the source tree. A temp
-// root is compiled anew by every build, so it is left out then, for the test
-// run to be cached.
+// into the cache, which the tests in src/ and lib/ import, a test root in the
+// cache's tmp directory and, with -Dupdate-source, a file the build writes back
+// into the source tree. A temp root is compiled anew by every build, so only the
+// test in src/ is run then, for the test run to be cached.
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
@@ -18,6 +18,9 @@ pub fn build(b: *std.Build) void {
     const root = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = .Debug });
     root.addAnonymousImport("gen", .{ .root_source_file = generated });
 
+    const other = b.createModule(.{ .root_source_file = b.path("lib/other.zig"), .target = target, .optimize = .Debug });
+    other.addAnonymousImport("gen", .{ .root_source_file = generated });
+
     const temp = b.addTempFiles().add("temp_test.zig",
         \\fn three() u32 {
         \\    return 3;
@@ -30,10 +33,10 @@ pub fn build(b: *std.Build) void {
     const temp_root = b.createModule(.{ .root_source_file = temp, .target = target, .optimize = .Debug });
 
     const test_step = b.step("test", "Run tests");
-    // In turn: the two share libFuzzer's files in the cache's tmp directory.
+    // In turn: they share libFuzzer's files in the cache's tmp directory.
     var previous: ?*std.Build.Step = null;
-    const modules = [_]*std.Build.Module{ root, temp_root };
-    for (modules[0..if (update_source) 1 else 2]) |module| {
+    const modules = [_]*std.Build.Module{ root, other, temp_root };
+    for (modules[0..if (update_source) 1 else modules.len]) |module| {
         const tests = b.addTest(.{ .root_module = module });
         if (coverage) {
             tests.use_llvm = true;

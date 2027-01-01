@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const branches = @import("../branches.zig");
 const cfg_binary = @import("../cfg/binary.zig");
 const flow = @import("../cfg/flow.zig");
+const Sources = @import("../sources.zig").Sources;
 const FunctionCoverage = @import("../coverage.zig").FunctionCoverage;
 /// Whether this is 0.17. Development builds of 0.18 sort below 0.18.0, so
 /// only the major and minor numbers are compared.
@@ -58,12 +59,13 @@ pub const ResolveError = debug.Info.LoadError || debug.Info.ResolveAddressesErro
 /// `.file`).
 pub fn resolveAddresses(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     bin_path: []const u8,
     slide: i64,
     pcs: []const u64,
 ) ResolveError![]ResolvedLocation {
     if (pcs.len == 0) return &.{};
+    const io = sources.io;
 
     // coverage and info must live in this frame: info.coverage points at coverage.
     var coverage: debug.Coverage = .init;
@@ -73,7 +75,7 @@ pub fn resolveAddresses(
     var info = try loadInfo(allocator, io, handle.path, &coverage);
     defer deinitDebugFile(&info, allocator, io);
 
-    return resolvePcs(allocator, io, &info, slide, pcs);
+    return resolvePcs(allocator, sources, &info, slide, pcs);
 }
 
 /// Line, block, and function records resolved from one coverage capture.
@@ -134,7 +136,7 @@ pub const Analysis = struct {
 /// last counter before it in memory fired.
 pub fn analyze(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     bin_path: []const u8,
     slide: i64,
     block_pcs: []const u64,
@@ -143,6 +145,8 @@ pub fn analyze(
     /// reading it is left unsettled.
     unparsed: *std.BufSet,
 ) ResolveError!Analysis {
+    const io = sources.io;
+    sources.setBinary(bin_path);
     // Executed subset, in the same address space as `block_pcs`.
     var hit_list: std.ArrayList(u64) = .empty;
     defer hit_list.deinit(allocator);
@@ -163,14 +167,14 @@ pub fn analyze(
     if (is_0_17) {
         // Loads every Mach-O object file that the blocks lie in.
         for (block_pcs) |pc| _ = translate(&info, allocator, io, try vaddrOf(pc, slide));
-        try repairFunctionStarts(allocator, io, &info, unparsed);
+        try repairFunctionStarts(allocator, sources, &info, unparsed);
     }
 
     // Locations of the blocks that actually executed.
     const hit_starts = if (pcs.len == 0)
         try allocator.alloc(ResolvedLocation, 0)
     else
-        try resolvePcs(allocator, io, &info, slide, pcs);
+        try resolvePcs(allocator, sources, &info, slide, pcs);
     defer freeLocations(allocator, hit_starts);
 
     // Control flow of the instrumented functions, decoded from the machine
@@ -212,14 +216,14 @@ pub fn analyze(
     var coverable_keys: std.ArrayList(AddrKey) = .empty;
     defer coverable_keys.deinit(allocator);
     var unreadable: usize = 0;
-    var coverable = try enumerateCoverable(allocator, &info, &coverable_keys, &unreadable);
+    var coverable = try enumerateCoverable(allocator, sources, &info, &coverable_keys, &unreadable);
     errdefer freeLocations(allocator, coverable);
 
     // Location of every block, in the order they were passed in.
     const blocks = if (block_pcs.len == 0)
         try allocator.alloc(ResolvedLocation, 0)
     else
-        try resolvePcs(allocator, io, &info, slide, block_pcs);
+        try resolvePcs(allocator, sources, &info, slide, block_pcs);
     errdefer freeLocations(allocator, blocks);
 
     // Record only probes at the linked function entry. A counter inside the
@@ -240,7 +244,7 @@ pub fn analyze(
             entry.value_ptr.count = null;
         }
     };
-    const functions = try enumerateFunctions(allocator, io, &info, &function_entries, unparsed);
+    const functions = try enumerateFunctions(allocator, sources, &info, &function_entries, unparsed);
     errdefer freeFunctions(allocator, functions);
 
     if (block_pcs.len == 0 or coverable.len != coverable_keys.items.len) {
@@ -248,8 +252,8 @@ pub fn analyze(
         // enumeration bailed part way: mark just the lines the PCs resolved to.
         var hits = try dupeLocations(allocator, hit_starts);
         errdefer freeLocations(allocator, hits);
-        hits = try dropPastEof(allocator, io, hits);
-        coverable = try dropPastEof(allocator, io, coverable);
+        hits = try dropPastEof(allocator, sources, hits);
+        coverable = try dropPastEof(allocator, sources, coverable);
         return .{ .counters_len = countersLen(image), .hits = hits, .coverable = coverable, .blocks = blocks, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
     }
 
@@ -296,7 +300,7 @@ pub fn analyze(
         for (unsettled.items) |loc| allocator.free(loc.file);
         unsettled.deinit(allocator);
     }
-    const lines = try judgeLines(allocator, io, &info, input, flow_result, &unsettled);
+    const lines = try judgeLines(allocator, sources, &info, input, flow_result, &unsettled);
     coverable = lines.coverable;
     var hits = lines.hits;
     errdefer freeLocations(allocator, hits);
@@ -304,9 +308,9 @@ pub fn analyze(
     errdefer freeLocations(allocator, left_out);
     // Only now: `coverable` must stay parallel to `coverable_keys` until the
     // attribution above is done.
-    hits = try dropPastEof(allocator, io, hits);
-    coverable = try dropPastEof(allocator, io, coverable);
-    left_out = try dropPastEof(allocator, io, left_out);
+    hits = try dropPastEof(allocator, sources, hits);
+    coverable = try dropPastEof(allocator, sources, coverable);
+    left_out = try dropPastEof(allocator, sources, left_out);
     return .{ .counters_len = countersLen(image), .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .functions = functions, .unreadable_line_tables = unreadable, .optimised = lines.optimised, .allocator = allocator };
 }
 
@@ -347,7 +351,7 @@ const AttributionInput = struct {
 /// `in.coverable` on success.
 fn judgeLines(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     info: *debug.Info,
     in: AttributionInput,
     flow_result: ?flow.Result,
@@ -362,14 +366,14 @@ fn judgeLines(
     var by_increment: ?flow.Result = if (in.image) |im| try followIncrements(allocator, im, in) else null;
     defer if (by_increment) |*result| result.deinit(allocator);
 
-    const by_table = try attribute(allocator, io, info, in, flow_result, .{ .table = if (by_increment) |*result| result else null });
+    const by_table = try attribute(allocator, sources, info, in, flow_result, .{ .table = if (by_increment) |*result| result else null });
     defer allocator.free(by_table.states);
     errdefer freeLocations(allocator, by_table.hits);
 
     const followed_hits = hits: {
         const result = by_increment orelse break :hits try allocator.alloc(ResolvedLocation, 0);
         if (!result.followed) break :hits try allocator.alloc(ResolvedLocation, 0);
-        const attributed = try attribute(allocator, io, info, in, result, .increments);
+        const attributed = try attribute(allocator, sources, info, in, result, .increments);
         allocator.free(attributed.states);
         break :hits attributed.hits;
     };
@@ -394,7 +398,7 @@ const Reading = union(enum) {
 /// the counters. The caller owns both.
 fn attribute(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     info: *debug.Info,
     in: AttributionInput,
     flow_result: ?flow.Result,
@@ -413,10 +417,10 @@ fn attribute(
     var bodies: ?Bodies = null;
     defer if (bodies) |*b| b.deinit();
     if (flow_input) |fl| {
-        try doubtSharedRows(allocator, io, fl.result, in, states, row_regions, doubted, reading);
+        try doubtSharedRows(allocator, sources, fl.result, in, states, row_regions, doubted, reading);
         switch (reading) {
             .table => |by_increment| {
-                bodies = try .init(allocator, io, fl.result, by_increment, in.coverable, states, row_regions, in.unparsed);
+                bodies = try .init(allocator, sources, fl.result, by_increment, in.coverable, states, row_regions, in.unparsed);
                 try doubtBodyRows(&bodies.?, states, doubted);
             },
             .increments => {},
@@ -451,7 +455,7 @@ fn attribute(
         }
         const owned = try list.toOwnedSlice(allocator);
         const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states, .only_unsettles = reading == .increments };
-        break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, in.blocks, in.counts, entries.items, doubt);
+        break :hits try dropUnprovenBranches(allocator, sources, owned, from_flow.items, in.blocks, in.counts, entries.items, doubt);
     };
     errdefer freeLocations(allocator, hits);
     // After the rules above: a call inlined into code that ran did happen,
@@ -464,7 +468,7 @@ fn attribute(
             for (unproven.items) |loc| allocator.free(loc.file);
             unproven.deinit(allocator);
         }
-        hits = try addInlinedCallHits(allocator, info, fl, calls, if (bodies) |*b| b else null, hits, &unproven);
+        hits = try addInlinedCallHits(allocator, sources, info, fl, calls, if (bodies) |*b| b else null, hits, &unproven);
         try doubtMissed(allocator, in.coverable, states, unproven.items);
     }
     return .{ .states = states, .hits = hits };
@@ -554,7 +558,7 @@ fn openBinary(io: std.Io, bin_path: []const u8) !OpenedBinary {
 /// and a coverable line for the same row always get the same path.
 fn resolvePcs(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     info: *debug.Info,
     slide: i64,
     pcs: []const u64,
@@ -570,7 +574,7 @@ fn resolvePcs(
 
     for (pcs, result) |pc, *out| {
         const vaddr = try vaddrOf(pc, slide);
-        out.* = try locate(allocator, io, info, vaddr);
+        out.* = try locate(allocator, sources, info, vaddr);
         done += 1;
     }
     return result;
@@ -581,11 +585,11 @@ const unknown_location: ResolvedLocation = .{ .file = "<unknown>", .line = 0, .c
 /// Source location of one virtual address, or `unknown_location`.
 fn locate(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     info: *debug.Info,
     vaddr: u64,
 ) error{OutOfMemory}!ResolvedLocation {
-    const key = translate(info, allocator, io, vaddr) orelse return unknown_location;
+    const key = translate(info, allocator, sources.io, vaddr) orelse return unknown_location;
     const d: *debug.Dwarf = @ptrFromInt(key.obj);
     if (d.compile_units_by_pc.len == 0) {
         d.populateRanges(allocator) catch return unknown_location;
@@ -597,7 +601,7 @@ fn locate(
     const slc = &cu.src_loc_cache.?;
     const entry = slc.findSource(key.addr) catch return unknown_location;
     if (entry.isInvalid()) return unknown_location;
-    const path = try sourcePath(allocator, cu, slc, entry.file) orelse return unknown_location;
+    const path = try sourcePath(allocator, sources, cu, slc, entry.file) orelse return unknown_location;
     return .{ .file = path, .line = entry.line, .column = entry.column };
 }
 
@@ -733,13 +737,14 @@ const FlowInput = struct { result: flow.Result, spans: []const Span };
 /// Takes ownership of `hits` on success.
 fn addInlinedCallHits(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     info: *debug.Info,
     flow_input: FlowInput,
     calls: []const u64,
     bodies: ?*Bodies,
     hits: []ResolvedLocation,
     unproven: *std.ArrayList(ResolvedLocation),
-) error{OutOfMemory}![]ResolvedLocation {
+) Sources.Error![]ResolvedLocation {
     var seen: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
     defer seen.deinit(allocator);
     for (hits) |h| try seen.put(allocator, .{ .file = h.file, .line = h.line }, {});
@@ -748,10 +753,10 @@ fn addInlinedCallHits(
     defer list.deinit(allocator);
     errdefer for (list.items) |loc| allocator.free(loc.file);
     switch (info.impl) {
-        .elf => |*ef| if (ef.dwarf) |*d| try inlinedCalls(allocator, d, flow_input, calls, bodies, &seen, &list, unproven),
+        .elf => |*ef| if (ef.dwarf) |*d| try inlinedCalls(allocator, sources, d, flow_input, calls, bodies, &seen, &list, unproven),
         .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
             const of = &(maybe_of.* catch continue);
-            try inlinedCalls(allocator, &of.dwarf, flow_input, calls, bodies, &seen, &list, unproven);
+            try inlinedCalls(allocator, sources, &of.dwarf, flow_input, calls, bodies, &seen, &list, unproven);
         },
     }
     if (list.items.len == 0) return hits;
@@ -762,6 +767,7 @@ fn addInlinedCallHits(
 
 fn inlinedCalls(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     d: *const debug.Dwarf,
     flow_input: FlowInput,
     calls: []const u64,
@@ -769,7 +775,7 @@ fn inlinedCalls(
     seen: *std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80),
     out: *std.ArrayList(ResolvedLocation),
     unproven: *std.ArrayList(ResolvedLocation),
-) error{OutOfMemory}!void {
+) Sources.Error!void {
     for (d.compile_units.items(.compile_unit)) |*cu| {
         // The line enumeration has already populated these caches.
         const slc = if (cu.src_loc_cache) |*cache| cache else continue;
@@ -782,7 +788,7 @@ fn inlinedCalls(
             const start = Span.vaddrOf(flow_input.spans, .{ .obj = @intFromPtr(d), .addr = low }) orelse continue;
             var n = std.sort.lowerBound(u64, calls, start, debug.Dwarf.order_u64);
             if (n == calls.len or calls[n] - start >= high - low) continue;
-            const file = try sourcePath(allocator, cu, slc, call.file) orelse continue;
+            const file = try sourcePath(allocator, sources, cu, slc, call.file) orelse continue;
             errdefer allocator.free(file);
             if (bodies) |b| {
                 while (n < calls.len and calls[n] - start < high - low) : (n += 1) {
@@ -819,7 +825,7 @@ fn inlinedCalls(
 /// dominate one another, and would all be left unsettled.
 fn doubtSharedRows(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     result: flow.Result,
     in: AttributionInput,
     states: []const RowState,
@@ -849,14 +855,7 @@ fn doubtSharedRows(
         const file = try files.getOrPut(arena, first.file);
         if (!file.found_existing) {
             // A source that cannot be read leaves its rows as they are.
-            file.value_ptr.* = if (std.Io.Dir.cwd().readFileAllocOptions(
-                io,
-                first.file,
-                arena,
-                std.Io.Limit.limited(8 * 1024 * 1024),
-                .of(u8),
-                0,
-            )) |src| try branches.sharedCodeLines(arena, src) else |_| @as(std.AutoHashMapUnmanaged(u32, void), .empty);
+            file.value_ptr.* = if (try sources.text(first.file)) |src| try branches.sharedCodeLines(arena, src) else @as(std.AutoHashMapUnmanaged(u32, void), .empty);
             if (file.value_ptr.* == null) try in.unparsed.insert(first.file);
         }
         if (file.value_ptr.*) |shared| {
@@ -991,7 +990,7 @@ fn doubtBodyRows(bodies: *Bodies, states: []RowState, doubted: []bool) !void {
 const Bodies = struct {
     /// For what is kept of each source file.
     arena: std.heap.ArenaAllocator,
-    io: std.Io,
+    sources: *Sources,
     lines: LineRows,
     /// With the rows that say nothing about their line.
     all: LineRows,
@@ -1009,7 +1008,7 @@ const Bodies = struct {
 
     fn init(
         allocator: std.mem.Allocator,
-        io: std.Io,
+        sources: *Sources,
         result: flow.Result,
         by_increment: ?*const flow.Result,
         coverable: []const ResolvedLocation,
@@ -1023,7 +1022,7 @@ const Bodies = struct {
         errdefer all.deinit(allocator);
         return .{
             .arena = .init(allocator),
-            .io = io,
+            .sources = sources,
             .lines = lines,
             .all = all,
             .increments = by_increment,
@@ -1057,9 +1056,9 @@ const Bodies = struct {
         if (!file.found_existing) {
             file.key_ptr.* = try arena.dupe(u8, path);
             // A source that cannot be read has no bodies.
-            file.value_ptr.* = if (std.Io.Dir.cwd().readFileAllocOptions(self.io, path, arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src|
+            file.value_ptr.* = if (try self.sources.text(path)) |src|
                 try branches.IfBodies.parse(arena, src)
-            else |_|
+            else
                 @as(branches.IfBodies, .{});
             if (file.value_ptr.* == null) try self.unparsed.insert(path);
         }
@@ -1460,7 +1459,7 @@ const Doubt = struct {
 /// Takes ownership of `hits` and returns the surviving subset.
 fn dropUnprovenBranches(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     hits: []ResolvedLocation,
     /// Per hit: proven by control flow rather than inferred from address order.
     from_flow: []const bool,
@@ -1503,15 +1502,7 @@ fn dropUnprovenBranches(
         var it = entry_map.iterator();
         while (it.next()) |fe| {
             const list = fe.value_ptr;
-            const src = std.Io.Dir.cwd().readFileAllocOptions(
-                io,
-                fe.key_ptr.*,
-                allocator,
-                std.Io.Limit.limited(8 * 1024 * 1024),
-                .of(u8),
-                0,
-            ) catch continue; // unreadable: keep the entries as they are
-            defer allocator.free(src);
+            const src = try sources.text(fe.key_ptr.*) orelse continue; // unreadable: keep the entries as they are
             std.mem.sort(Entry, list.items, {}, struct {
                 fn lt(_: void, a: Entry, b: Entry) bool {
                     return branches.Pos.lessThan({}, .{ .line = a.line, .column = a.column }, .{ .line = b.line, .column = b.column });
@@ -1570,17 +1561,9 @@ fn dropUnprovenBranches(
             // A source we cannot read or parse yields no spans, which simply
             // means nothing is second-guessed for that file.
             var parsed: []const branches.Span = &.{};
-            if (std.Io.Dir.cwd().readFileAllocOptions(
-                io,
-                loc.file,
-                allocator,
-                std.Io.Limit.limited(8 * 1024 * 1024),
-                .of(u8),
-                0,
-            )) |src| {
-                defer allocator.free(src);
+            if (try sources.text(loc.file)) |src| {
                 parsed = branches.conditionalBodies(allocator, src) catch &.{};
-            } else |_| {}
+            }
             const key = allocator.dupe(u8, loc.file) catch break :blk parsed;
             spans.put(allocator, key, parsed) catch allocator.free(key);
             break :blk parsed;
@@ -1690,6 +1673,7 @@ fn dupeLocations(allocator: std.mem.Allocator, locs: []const ResolvedLocation) !
 /// directory/file strings the address resolver uses, so they match hit paths.
 fn enumerateCoverable(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     info: *debug.Info,
     keys: *std.ArrayList(AddrKey),
     unreadable: *usize,
@@ -1701,7 +1685,7 @@ fn enumerateCoverable(
     }
 
     switch (info.impl) {
-        .elf => |*ef| try enumerateDwarf(allocator, &ef.dwarf.?, &out, keys, unreadable),
+        .elf => |*ef| try enumerateDwarf(allocator, sources, &ef.dwarf.?, &out, keys, unreadable),
         .macho => |*mf| {
             // Mach-O debug info is split per object file, loaded lazily during
             // address resolution.
@@ -1710,7 +1694,7 @@ fn enumerateCoverable(
                     unreadable.* += 1;
                     continue;
                 });
-                try enumerateDwarf(allocator, &of.dwarf, &out, keys, unreadable);
+                try enumerateDwarf(allocator, sources, &of.dwarf, &out, keys, unreadable);
             }
         },
     }
@@ -1720,6 +1704,7 @@ fn enumerateCoverable(
 
 fn enumerateDwarf(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     d: *debug.Dwarf,
     out: *std.ArrayList(ResolvedLocation),
     keys: *std.ArrayList(AddrKey),
@@ -1739,7 +1724,7 @@ fn enumerateDwarf(
         for (slc.line_table.keys(), slc.line_table.values()) |addr, entry| {
             if (entry.isInvalid()) continue; // end_sequence marker
             if (entry.line == 0) continue;
-            const path = try sourcePath(allocator, cu, slc, entry.file) orelse continue;
+            const path = try sourcePath(allocator, sources, cu, slc, entry.file) orelse continue;
             try out.append(allocator, .{ .file = path, .line = entry.line, .column = entry.column });
             try keys.append(allocator, .{ .obj = obj, .addr = addr });
         }
@@ -1753,18 +1738,18 @@ fn enumerateDwarf(
 /// where a correct table (and 0.18) has them.
 fn repairFunctionStarts(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     info: *debug.Info,
     unparsed: *std.BufSet,
-) error{OutOfMemory}!void {
+) Sources.Error!void {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     var files: BodyLines = .empty;
     switch (info.impl) {
-        .elf => |*ef| if (ef.dwarf) |*d| try repairDwarf(arena.allocator(), allocator, io, d, &files, unparsed),
+        .elf => |*ef| if (ef.dwarf) |*d| try repairDwarf(arena.allocator(), allocator, sources, d, &files, unparsed),
         .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
             const of = &(maybe_of.* catch continue);
-            try repairDwarf(arena.allocator(), allocator, io, &of.dwarf, &files, unparsed);
+            try repairDwarf(arena.allocator(), allocator, sources, &of.dwarf, &files, unparsed);
         },
     }
 }
@@ -1775,11 +1760,11 @@ const BodyLines = std.StringHashMapUnmanaged(?std.AutoHashMapUnmanaged(u32, u32)
 fn repairDwarf(
     arena: std.mem.Allocator,
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     d: *debug.Dwarf,
     files: *BodyLines,
     unparsed: *std.BufSet,
-) error{OutOfMemory}!void {
+) Sources.Error!void {
     for (d.compile_units.items(.compile_unit), 0..) |*cu, i| {
         if (cu.funcs_by_pc.len == 0) continue;
         if (cu.src_loc_cache == null) d.populateSrcLocCache(allocator, @fromBackingInt(i)) catch continue;
@@ -1794,15 +1779,15 @@ fn repairDwarf(
             if (n == addrs.len or addrs[n] != low) continue;
             const first = rows[n];
             if (first.isInvalid()) continue;
-            const path = try sourcePath(arena, cu, slc, first.file) orelse continue;
+            const path = try sourcePath(arena, sources, cu, slc, first.file) orelse continue;
             if (!std.mem.endsWith(u8, path, ".zig")) continue;
             const file = try files.getOrPut(arena, path);
             if (!file.found_existing) {
                 file.value_ptr.* = @as(std.AutoHashMapUnmanaged(u32, u32), .empty);
-                if (std.Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src| {
+                if (try sources.text(path)) |src| {
                     file.value_ptr.* = try branches.functionBodyLines(arena, src);
                     if (file.value_ptr.* == null) try unparsed.insert(path);
-                } else |_| {} // unreadable: keep the rows as they are
+                } // unreadable: keep the rows as they are
             }
             const line = startLine(file.value_ptr.*, decl_line) orelse continue;
             var end = n;
@@ -1860,23 +1845,23 @@ fn freeFunctions(allocator: std.mem.Allocator, functions: []ResolvedFunction) vo
 /// Source path -> `branches.copiedFunctionLines` of that file; null when it
 /// cannot be read or does not parse.
 const CopiedLines = struct {
-    io: std.Io,
+    sources: *Sources,
     arena: std.mem.Allocator,
     unparsed: *std.BufSet,
     files: std.StringHashMapUnmanaged(?std.AutoHashMapUnmanaged(u32, void)) = .empty,
 
     /// Whether the function with code of `line` of `path` may have copies. True
     /// when there is no source to tell by, which can only lower what is hit.
-    fn has(self: *CopiedLines, path: []const u8, line: u32) error{OutOfMemory}!bool {
+    fn has(self: *CopiedLines, path: []const u8, line: u32) Sources.Error!bool {
         if (!std.mem.endsWith(u8, path, ".zig")) return false;
         const file = try self.files.getOrPut(self.arena, path);
         if (!file.found_existing) {
             file.key_ptr.* = try self.arena.dupe(u8, path);
             file.value_ptr.* = null;
-            if (std.Io.Dir.cwd().readFileAllocOptions(self.io, path, self.arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src| {
+            if (try self.sources.text(path)) |src| {
                 file.value_ptr.* = try branches.copiedFunctionLines(self.arena, src);
                 if (file.value_ptr.* == null) try self.unparsed.insert(path);
-            } else |_| {}
+            }
         }
         const lines = file.value_ptr.* orelse return true;
         return lines.contains(line);
@@ -1885,11 +1870,11 @@ const CopiedLines = struct {
 
 fn enumerateFunctions(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     info: *debug.Info,
     entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
     unparsed: *std.BufSet,
-) error{OutOfMemory}![]ResolvedFunction {
+) Sources.Error![]ResolvedFunction {
     var out: std.ArrayList(ResolvedFunction) = .empty;
     errdefer {
         for (out.items) |f| {
@@ -1901,12 +1886,12 @@ fn enumerateFunctions(
     }
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    var copied: CopiedLines = .{ .io = io, .arena = arena.allocator(), .unparsed = unparsed };
+    var copied: CopiedLines = .{ .sources = sources, .arena = arena.allocator(), .unparsed = unparsed };
     switch (info.impl) {
-        .elf => |*ef| if (ef.dwarf) |*d| try enumerateDwarfFunctions(allocator, d, entries, &copied, &out),
+        .elf => |*ef| if (ef.dwarf) |*d| try enumerateDwarfFunctions(allocator, sources, d, entries, &copied, &out),
         .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
             const of = &(maybe_of.* catch continue);
-            try enumerateDwarfFunctions(allocator, &of.dwarf, entries, &copied, &out);
+            try enumerateDwarfFunctions(allocator, sources, &of.dwarf, entries, &copied, &out);
         },
     }
     return out.toOwnedSlice(allocator);
@@ -1914,11 +1899,12 @@ fn enumerateFunctions(
 
 fn enumerateDwarfFunctions(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     d: *const debug.Dwarf,
     entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
     copied: *CopiedLines,
     out: *std.ArrayList(ResolvedFunction),
-) error{OutOfMemory}!void {
+) Sources.Error!void {
     for (d.compile_units.items(.compile_unit)) |*cu| {
         // The line enumeration has already populated these caches.
         const slc = if (cu.src_loc_cache) |*cache| cache else continue;
@@ -1944,7 +1930,7 @@ fn enumerateDwarfFunctions(
             // inline body's first line-table row with the caller's line number
             // paired with the callee's file.
             if (row.isInvalid() or row.line == 0) continue;
-            const file = try sourcePath(allocator, cu, slc, row.file) orelse continue;
+            const file = try sourcePath(allocator, sources, cu, slc, row.file) orelse continue;
             errdefer allocator.free(file);
             const name = try allocator.dupe(u8, if (entry) |e| e.name else debug_name);
             errdefer allocator.free(name);
@@ -1969,6 +1955,7 @@ fn enumerateDwarfFunctions(
 /// index is out of range. Caller owns the result.
 fn sourcePath(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     cu: *const debug.Dwarf.CompileUnit,
     slc: *const debug.Dwarf.CompileUnit.SrcLocCache,
     file: u32,
@@ -1983,7 +1970,7 @@ fn sourcePath(
     // DWARF 5 also records the compilation directory as directory 0.
     const comp_dir: []const u8 = cu.comp_dir orelse
         if (slc.directories.len > 0) slc.directories[0].path else "";
-    return try joinSourcePath(allocator, comp_dir, slc.directories[fe.dir_index].path, fe.path);
+    return try joinSourcePath(allocator, sources, comp_dir, slc.directories[fe.dir_index].path, fe.path);
 }
 
 /// Build a source path the way DWARF defines it: a relative file name is
@@ -1993,8 +1980,11 @@ fn sourcePath(
 /// Skipping the last step is what made Linux reports list ~140 files of Zig's
 /// std and compiler_rt as project files: their compile units use the directory
 /// entries `std` and `compiler_rt`, relative to the Zig lib directory.
+///
+/// A source in a Zig cache is given the path it has (`Sources.locate`).
 pub fn joinSourcePath(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     comp_dir: []const u8,
     dir: []const u8,
     file: []const u8,
@@ -2016,7 +2006,13 @@ pub fn joinSourcePath(
     // Resolve `.` and `..` so the path names the file it really is: the
     // project filter compares prefixes, and `<project>/../x` is not in it.
     defer allocator.free(joined);
-    return std.fs.path.resolveAlloc(allocator, &.{joined});
+    const given = try std.fs.path.resolveAlloc(allocator, &.{joined});
+    errdefer allocator.free(given);
+    const path = try sources.locate(given, dir, file);
+    if (path.ptr == given.ptr) return given;
+    const copy = try allocator.dupe(u8, path);
+    allocator.free(given);
+    return copy;
 }
 
 /// Drop locations whose line lies past the end of their source file.
@@ -2035,7 +2031,7 @@ pub fn joinSourcePath(
 /// consumed and the surviving rows are returned; on error it is left untouched.
 fn dropPastEof(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     locs: []ResolvedLocation,
 ) ![]ResolvedLocation {
     // Line count per file, read once. null = unreadable, keep everything.
@@ -2049,15 +2045,7 @@ fn dropPastEof(
     // Everything that can fail happens before `locs` is touched.
     for (locs) |loc| {
         if (loc.line == 0 or line_counts.contains(loc.file)) continue;
-        const count: ?u32 = if (std.Io.Dir.cwd().readFileAlloc(
-            io,
-            loc.file,
-            allocator,
-            std.Io.Limit.limited(64 * 1024 * 1024),
-        )) |src| c: {
-            defer allocator.free(src);
-            break :c countLines(src);
-        } else |_| null;
+        const count: ?u32 = if (try sources.text(loc.file)) |src| countLines(src) else null;
         const key = try allocator.dupe(u8, loc.file);
         line_counts.put(allocator, key, count) catch |e| {
             allocator.free(key);
@@ -2162,43 +2150,51 @@ test "report address slides preserve discarded PC entries" {
 
 test "joinSourcePath resolves a relative directory against comp_dir (Linux std/compiler_rt)" {
     const a = std.testing.allocator;
+    var sources: Sources = .init(a, std.testing.io);
+    defer sources.deinit();
     // What Linux builds emit for Zig's prebuilt fuzzer runtime and compiler_rt:
     // a relative directory entry, relative to the Zig lib directory.
-    const p = try joinSourcePath(a, "/opt/zig/lib", "std", "mem.zig");
+    const p = try joinSourcePath(a, &sources, "/opt/zig/lib", "std", "mem.zig");
     defer a.free(p);
     try std.testing.expectEqualStrings("/opt/zig/lib/std/mem.zig", p);
 
-    const q = try joinSourcePath(a, "/opt/zig/lib", "compiler_rt", "absv.zig");
+    const q = try joinSourcePath(a, &sources, "/opt/zig/lib", "compiler_rt", "absv.zig");
     defer a.free(q);
     try std.testing.expectEqualStrings("/opt/zig/lib/compiler_rt/absv.zig", q);
 }
 
 test "joinSourcePath keeps absolute directories and files as they are" {
     const a = std.testing.allocator;
-    const p = try joinSourcePath(a, "/home/u/proj", "/home/u/proj/src", "main.zig");
+    var sources: Sources = .init(a, std.testing.io);
+    defer sources.deinit();
+    const p = try joinSourcePath(a, &sources, "/home/u/proj", "/home/u/proj/src", "main.zig");
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/proj/src/main.zig", p);
 
-    const q = try joinSourcePath(a, "/home/u/proj", "src", "/abs/file.zig");
+    const q = try joinSourcePath(a, &sources, "/home/u/proj", "src", "/abs/file.zig");
     defer a.free(q);
     try std.testing.expectEqualStrings("/abs/file.zig", q);
 }
 
 test "joinSourcePath with an empty directory entry uses comp_dir" {
     const a = std.testing.allocator;
-    const p = try joinSourcePath(a, "/home/u/proj", "", "build.zig");
+    var sources: Sources = .init(a, std.testing.io);
+    defer sources.deinit();
+    const p = try joinSourcePath(a, &sources, "/home/u/proj", "", "build.zig");
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/proj/build.zig", p);
 
     // Without any directory information the name is all there is.
-    const q = try joinSourcePath(a, "", "", "build.zig");
+    const q = try joinSourcePath(a, &sources, "", "", "build.zig");
     defer a.free(q);
     try std.testing.expectEqualStrings("build.zig", q);
 }
 
 test "joinSourcePath resolves . and .. in the result" {
     const a = std.testing.allocator;
-    const p = try joinSourcePath(a, "/home/u/proj", "../other/./src", "x.zig");
+    var sources: Sources = .init(a, std.testing.io);
+    defer sources.deinit();
+    const p = try joinSourcePath(a, &sources, "/home/u/proj", "../other/./src", "x.zig");
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/other/src/x.zig", p);
 }
@@ -2272,6 +2268,8 @@ fn testVerdicts(
         lines: ?[rows]u32 = null,
         /// Whether the source at `file` parses, if there is one.
         parses: bool = true,
+        /// To read the source with.
+        io: ?std.Io = null,
     },
 ) ![rows]Verdict {
     const a = std.testing.allocator;
@@ -2351,8 +2349,10 @@ fn testVerdicts(
         try cu.funcs_by_pc.append(arena, .{ .low_pc = call.addr, .high_pc = call.addr + 4, .func = @fromBackingInt(0) });
     }
     var info: debug.Info = .{ .impl = .{ .elf = elf }, .coverage = undefined };
+    var sources: Sources = .init(a, more.io orelse std.testing.io);
+    defer sources.deinit();
     const dwarf_obj = if (info.impl.elf.dwarf) |*d| @intFromPtr(d) else 1;
-    const lines = try judgeLines(a, std.testing.io, &info, .{
+    const lines = try judgeLines(a, &sources, &info, .{
         .image = image,
         .flow_fns = &.{0},
         .spans = &.{ .{ .obj = 0, .addr = 0, .len = words.len * 4, .vaddr = 0 }, .{ .obj = dwarf_obj, .addr = 0, .len = words.len * 4, .vaddr = 0 } },
@@ -2581,28 +2581,8 @@ test "a source that does not parse unsettles the lines that only it can show to 
     }
 }
 
-test "each reader of a source records one that does not parse" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "fn f(\n) void { if (a) fn() }\n" });
-    const path = try tmp.dir.realPathFileAlloc(io, "a.zig", gpa);
-    defer gpa.free(path);
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    {
-        var unparsed: std.BufSet = .init(gpa);
-        defer unparsed.deinit();
-        var copied: CopiedLines = .{ .io = io, .arena = arena, .unparsed = &unparsed };
-        try std.testing.expect(try copied.has(path, 1));
-        try std.testing.expect(unparsed.contains(path));
-    }
-
-    if (!is_0_17) return; // only its line tables are repaired
-    // One function, declared on line 1, whose first row is on line 9.
+/// One function of `path`, declared on line 1, whose first row is on line 9.
+fn testFunction(arena: std.mem.Allocator, path: []const u8) !debug.Dwarf {
     var dwarf: debug.Dwarf = undefined;
     dwarf.compile_units = .empty;
     try dwarf.compile_units.append(arena, undefined);
@@ -2621,12 +2601,84 @@ test "each reader of a source records one that does not parse" {
     cu.funcs_start = @fromBackingInt(0);
     cu.funcs_by_pc = .empty;
     try cu.funcs_by_pc.append(arena, .{ .low_pc = 0x10, .high_pc = 0x20, .func = @fromBackingInt(0) });
+    return dwarf;
+}
+
+test "each reader of a source records one that does not parse" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "fn f(\n) void { if (a) fn() }\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "a.zig", gpa);
+    defer gpa.free(path);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+
+    {
+        var unparsed: std.BufSet = .init(gpa);
+        defer unparsed.deinit();
+        var copied: CopiedLines = .{ .sources = &sources, .arena = arena, .unparsed = &unparsed };
+        try std.testing.expect(try copied.has(path, 1));
+        try std.testing.expect(unparsed.contains(path));
+    }
+
+    if (!is_0_17) return; // only its line tables are repaired
+    var dwarf = try testFunction(arena, path);
+    const cu = &dwarf.compile_units.items(.compile_unit)[0];
     var unparsed: std.BufSet = .init(gpa);
     defer unparsed.deinit();
     var files: BodyLines = .empty;
-    try repairDwarf(arena, gpa, io, &dwarf, &files, &unparsed);
+    try repairDwarf(arena, gpa, &sources, &dwarf, &files, &unparsed);
     try std.testing.expect(unparsed.contains(path));
     try std.testing.expectEqual(1, cu.src_loc_cache.?.line_table.values()[0].line);
+}
+
+test "no reader of a source goes on without it when the system is short of something" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = @import("../sources.zig").testIo(error.SystemResources);
+    const path = "/p/a.zig";
+    const table = [_]TestCounter{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x10, .count = 0 },
+        .{ .pc = 0x20, .count = 1 },
+        .{ .pc = 0x30, .count = 1 },
+    };
+    const all_ran = [_]TestCounter{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x10, .count = 1 },
+        .{ .pc = 0x20, .count = 1 },
+        .{ .pc = 0x30, .count = 1 },
+        .{ .pc = 0x00, .count = 1 },
+    };
+    // Unoptimised code with a line in question, and optimised code without one.
+    try std.testing.expectError(error.SystemResources, testVerdicts(3, &two_arms, &table, .{ 0x0c, 0x1c, 0x3c }, path, .{ 1, 2, 2 }, .{ .lines = .{ 1, 2, 2 }, .io = io }));
+    try std.testing.expectError(error.SystemResources, testVerdicts(3, &two_arms, &all_ran, .{ 0x0c, 0x1c, 0x3c }, path, .{ 1, 2, 2 }, .{ .io = io }));
+
+    var sources: Sources = .init(arena, io);
+    const hits = try arena.dupe(ResolvedLocation, &.{.{ .file = path, .line = 1, .column = 1 }});
+    // The entry of a body is in another source than the hit, which was read.
+    try sources.files.put(arena, path, .{ .text = "" });
+    const entry: BodyEntry = .{ .file = "/p/b.zig", .line = 1, .column = 1, .executed = false };
+    var states = [_]RowState{.hit};
+    // For the entries of bodies, and for the bodies.
+    for ([_][]const BodyEntry{ &.{entry}, &.{} }) |entries| {
+        if (entries.len == 0) _ = sources.files.remove(path);
+        try std.testing.expectError(error.SystemResources, dropUnprovenBranches(arena, &sources, hits, &.{true}, &.{}, &.{}, entries, .{ .rows = &.{0}, .doubted = &.{false}, .states = &states }));
+    }
+    try std.testing.expectError(error.SystemResources, dropPastEof(arena, &sources, hits));
+    var unparsed: std.BufSet = .init(arena);
+    var copied: CopiedLines = .{ .sources = &sources, .arena = arena, .unparsed = &unparsed };
+    try std.testing.expectError(error.SystemResources, copied.has(path, 1));
+    if (!is_0_17) return;
+    var dwarf = try testFunction(arena, path);
+    var files: BodyLines = .empty;
+    try std.testing.expectError(error.SystemResources, repairDwarf(arena, arena, &sources, &dwarf, &files, &unparsed));
 }
 
 test "a function starts on its declaration when its source does not parse" {
@@ -2733,7 +2785,9 @@ fn testRow(source: []const u8, line: u32, column: u32, entries: []const struct {
     const hits = try a.alloc(ResolvedLocation, 1);
     hits[0] = .{ .file = try a.dupe(u8, path), .line = line, .column = column };
     var states = [_]RowState{.hit};
-    const kept = try dropUnprovenBranches(a, io, hits, &.{true}, &.{}, &.{}, body_entries, .{ .rows = &.{0}, .doubted = &.{false}, .states = &states });
+    var sources: Sources = .init(a, io);
+    defer sources.deinit();
+    const kept = try dropUnprovenBranches(a, &sources, hits, &.{true}, &.{}, &.{}, body_entries, .{ .rows = &.{0}, .doubted = &.{false}, .states = &states });
     defer freeLocations(a, kept);
     return if (kept.len != 0) .run else if (states[0] == .unknown) .not_settled else .missed;
 }
@@ -2852,7 +2906,9 @@ test "dropPastEof drops rows past the end of the file and keeps the rest" {
     // An unreadable file keeps its rows: there is nothing to check against.
     locs[4] = .{ .file = try a.dupe(u8, "/nonexistent/zcov/x.zig"), .line = 999, .column = 1 };
 
-    const kept = try dropPastEof(a, io, locs);
+    var sources: Sources = .init(a, io);
+    defer sources.deinit();
+    const kept = try dropPastEof(a, &sources, locs);
     defer freeLocations(a, kept);
 
     try std.testing.expectEqual(@as(usize, 3), kept.len);

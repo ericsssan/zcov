@@ -46,6 +46,7 @@ const cobertura_report = @import("report/cobertura.zig");
 const github_report = @import("report/github.zig");
 const orchestrator = @import("build_orchestrator.zig");
 const stale = @import("stale.zig");
+const Sources = @import("sources.zig").Sources;
 const test_blocks = @import("test_blocks.zig");
 const gaps = @import("gaps.zig");
 /// Line coverage fell short of --fail-under.
@@ -204,17 +205,47 @@ const PathFilter = struct {
     project_prefix: ?[]const u8,
     include: []const []const u8,
     exclude: []const []const u8,
+    /// Gives the paths that a generated file has in the debug info.
+    sources: ?*const Sources = null,
 
+    /// Whether to keep the file at `path`, by all its paths known so far.
     fn accept(self: PathFilter, path: []const u8) bool {
+        const given = if (self.sources) |sources| sources.given.get(path) else null;
+        return self.acceptAny(path, if (given) |list| list.items else &.{path});
+    }
+
+    /// Whether no file was kept or left out before a path that changes that.
+    fn settled(self: PathFilter) bool {
+        var it = self.sources.?.given.iterator();
+        while (it.next()) |file| {
+            const kept = self.accept(file.key_ptr.*);
+            for (1..file.value_ptr.items.len) |n| if (self.acceptAny(file.key_ptr.*, file.value_ptr.items[0..n]) != kept) return false;
+        }
+        return true;
+    }
+
+    /// A pattern can be for where the file is or for any path in `given`.
+    fn acceptAny(self: PathFilter, path: []const u8, given: []const []const u8) bool {
         for (self.exclude) |pat| {
-            if (std.mem.indexOf(u8, path, pat) != null) return false;
+            if (matches(pat, path, given)) return false;
         }
         if (self.include.len > 0) {
             for (self.include) |pat| {
-                if (std.mem.indexOf(u8, path, pat) != null) return true;
+                if (matches(pat, path, given)) return true;
             }
             return false;
         }
+        // The project is that of the code at the path by the debug info.
+        for (given) |one| if (self.inProject(one)) return true;
+        return false;
+    }
+
+    fn matches(pattern: []const u8, path: []const u8, given: []const []const u8) bool {
+        for (given) |one| if (std.mem.indexOf(u8, one, pattern) != null) return true;
+        return std.mem.indexOf(u8, path, pattern) != null;
+    }
+
+    fn inProject(self: PathFilter, path: []const u8) bool {
         if (self.project_prefix) |prefix| {
             // The resolver joins every DWARF path with its compile unit's
             // directory, so a path that is still relative has no known root
@@ -512,22 +543,32 @@ fn generateReport(
     // but the resolved project path is still used as the Cobertura source root.
     const project_prefix: ?[]const u8 = if (opts.include.items.len == 0) project_abs else null;
 
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+
     const filter = PathFilter{
         .project_prefix = project_prefix,
         .include = opts.include.items,
         .exclude = opts.exclude.items,
+        .sources = &sources,
     };
 
-    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .io = io };
+    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .sources = &sources };
     defer test_lines.deinit();
     const tests: ?*test_blocks.Lines = if (opts.exclude_tests) &test_lines else null;
 
     const check: ?SourceCheck = if (captures == .given) .{ .project = project_abs } else null;
 
-    for (zcov_files) |zcov_path| {
-        processZcovFile(gpa, io, zcov_path, &builder, filter, tests, missing, check) catch |err| {
+    var unparsed: std.BufSet = .init(sources.arena.allocator());
+    var accepted: std.ArrayList([]const u8) = .empty;
+    var again = false;
+    var files = zcov_files;
+    while (files.len > 0) {
+        const zcov_path = files[0];
+        files = files[1..];
+        processZcovFile(gpa, &sources, zcov_path, &builder, filter, tests, missing, check, &unparsed, if (again) null else &accepted) catch |err| {
             // A partly filtered report would be wrong, not just incomplete.
-            if (err == error.TestSourceUnreadable) return err;
+            if (test_lines.failed) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
             if (err == error.NoDebugInfo or err == error.MissingDebugInfo) std.debug.print(
                 "         its test binary has no debug info (built with strip, or ReleaseSmall?)\n",
@@ -546,7 +587,17 @@ fn generateReport(
             }
             try missing.add(.unreadable_capture, "{s}: {t}", .{ zcov_path, err });
         };
+        if (files.len > 0 or again or filter.settled()) continue;
+        std.debug.print("zig-cov: reading the captures again: the filters match another path of a generated file in a later one\n", .{});
+        again = true;
+        files = accepted.items;
+        builder.deinit();
+        builder = .init(gpa);
     }
+    var warnings: std.Io.Writer.Allocating = .init(gpa);
+    defer warnings.deinit();
+    try noteUnparsed(&warnings.writer, missing, filter, &unparsed);
+    std.debug.print("{s}", .{warnings.written()});
 
     const left_out = for (missing.items.items) |gap| {
         if (gap.kind == .stale_capture) break true;
@@ -576,7 +627,7 @@ fn generateReport(
     var stdout_buf: [4096]u8 = undefined;
     var stdout_fw = stdoutWriter(std.Io.File.stdout(), io, &stdout_buf);
     const stdout = &stdout_fw.interface;
-    const outcome = try writeReport(gpa, io, stdout, &cov_data, opts, project_abs, tests);
+    const outcome = try writeReport(gpa, &sources, stdout, &cov_data, opts, project_abs, tests);
     return withGaps(outcome, missing.failing(), opts.fail_under);
 }
 
@@ -609,13 +660,14 @@ fn stdoutWriter(file: std.Io.File, io: std.Io, buf: []u8) std.Io.File.Writer {
 /// on stderr so a report piped to a file or another tool stays clean.
 fn writeReport(
     gpa: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     stdout: *std.Io.Writer,
     cov_data: *const coverage.CoverageData,
     opts: *const Opts,
     project_abs: ?[]const u8,
     excluded_tests: ?*const test_blocks.Lines,
 ) !Outcome {
+    const io = sources.io;
     switch (opts.format) {
         .summary => {
             const passes = try summary_report.write(stdout, cov_data, .{
@@ -696,13 +748,13 @@ fn writeReport(
             defer file.close(io);
             var file_buf: [4096]u8 = undefined;
             var file_fw = file.writer(io, &file_buf);
-            try html_report.write(gpa, io, &file_fw.interface, cov_data);
+            try html_report.write(gpa, sources, &file_fw.interface, cov_data);
             try file_fw.interface.flush();
             std.debug.print("zig-cov: wrote HTML report to {s}\n", .{out_path});
         },
         .html_pages => {
             const out_path = opts.output orelse "coverage";
-            html_report.writePages(gpa, io, out_path, cov_data, project_abs) catch |err| {
+            html_report.writePages(gpa, sources, out_path, cov_data, project_abs) catch |err| {
                 if (err == error.PathAlreadyExists) {
                     std.debug.print("zig-cov: html-pages requires a new output directory: {s}\n", .{out_path});
                 }
@@ -764,7 +816,7 @@ fn changedSource(
 
 fn processZcovFile(
     gpa: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     zcov_path: []const u8,
     builder: *coverage.Builder,
     filter: PathFilter,
@@ -772,14 +824,19 @@ fn processZcovFile(
     missing: *gaps.List,
     /// Set to check that the capture is from the build on disk.
     check: ?SourceCheck,
+    all_unparsed: *std.BufSet,
+    /// Gets the capture if it is in the report. Null if it was read before, and
+    /// what there is to say about it was said.
+    accepted: ?*std.ArrayList([]const u8),
 ) !void {
+    const io = sources.io;
     var data = try zcov_format.read(gpa, io, zcov_path);
     defer data.deinit();
 
     try resolver.validateBinaryPath(data.bin_path);
     if (data.pcs.len == 0) return;
 
-    std.debug.print("zig-cov: resolving {d} PCs from {s}...\n", .{ data.pcs.len, data.bin_path });
+    if (accepted != null) std.debug.print("zig-cov: resolving {d} PCs from {s}...\n", .{ data.pcs.len, data.bin_path });
 
     if (check != null and stale.binaryReplaced(io, zcov_path, data.bin_path)) {
         return leaveOut(missing, zcov_path, "its test binary was rebuilt after it was written", .{});
@@ -789,7 +846,7 @@ fn processZcovFile(
     defer unparsed.deinit();
     var analysis = try resolver.analyze(
         gpa,
-        io,
+        sources,
         data.bin_path,
         data.slide,
         data.pcs,
@@ -808,12 +865,7 @@ fn processZcovFile(
         } });
     };
 
-    var warnings: std.Io.Writer.Allocating = .init(gpa);
-    defer warnings.deinit();
-    try noteUnparsed(&warnings.writer, missing, filter, &unparsed);
-    std.debug.print("{s}", .{warnings.written()});
-
-    if (analysis.unreadable_line_tables != 0) {
+    if (analysis.unreadable_line_tables != 0 and accepted != null) {
         std.debug.print(
             "zig-cov: warning: could not read {d} line table(s) of '{s}'; their lines are not in the report\n",
             .{ analysis.unreadable_line_tables, data.bin_path },
@@ -828,18 +880,18 @@ fn processZcovFile(
         if (loc.line != 0) break;
     } else return error.NoDebugInfo;
 
+    if (accepted) |list| try list.append(sources.arena.allocator(), zcov_path);
+    try sources.keepPaths();
+    var it = unparsed.iterator();
+    while (it.next()) |path| try all_unparsed.insert(path.*);
     try recordAnalysis(builder, &data, &analysis, filter, tests);
 }
 
-/// Warn about each source in the report that does not parse, and record the gap,
-/// once however many captures it is in.
+/// Warn about each source in the report that does not parse, and record the gap.
 fn noteUnparsed(w: *std.Io.Writer, missing: *gaps.List, filter: PathFilter, unparsed: *const std.BufSet) !void {
     var it = unparsed.iterator();
-    next: while (it.next()) |path| {
+    while (it.next()) |path| {
         if (!filter.accept(path.*)) continue;
-        for (missing.items.items) |gap| {
-            if (gap.kind == .unchecked_source and std.mem.eql(u8, gap.detail, path.*)) continue :next;
-        }
         try missing.add(.unchecked_source, "{s}", .{path.*});
         try w.print(
             "zig-cov: warning: could not parse '{s}' with Zig {s}, which zig-cov was built with; lines it cannot show to have run without the source are left out as not settled\n",
@@ -859,8 +911,7 @@ test "a source that does not parse is named and recorded once, if it is in the r
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();
     const filter: PathFilter = .{ .project_prefix = null, .include = &.{"src/"}, .exclude = &.{} };
-    // As from two captures.
-    for (0..2) |_| try noteUnparsed(&w.writer, &missing, filter, &unparsed);
+    try noteUnparsed(&w.writer, &missing, filter, &unparsed);
     try std.testing.expectEqual(1, std.mem.count(u8, w.written(), "\n"));
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "could not parse '/p/src/a.zig' with Zig " ++ builtin.zig_version_string) != null);
     try std.testing.expectEqual(1, missing.items.items.len);
@@ -928,6 +979,55 @@ fn recordAnalysis(
 // Tests
 // ---------------------------------------------------------------------------
 
+test "a generated file is kept or left out by any of its paths" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tail = ".cache/o/0fd66142b7b8fdae7aeca103fecaa5b1";
+    const binary = "/p/.cache/o/1fd66142b7b8fdae7aeca103fecaa5b1/test";
+    const path = "/p/" ++ tail ++ "/gen.zig";
+
+    // Test binaries with roots in src/ and lib/, in both orders.
+    for ([_][2][]const u8{ .{ "/p/src", "/p/lib" }, .{ "/p/lib", "/p/src" } }) |order| {
+        var sources: Sources = .init(gpa, std.testing.io);
+        defer sources.deinit();
+        for (order) |root| {
+            sources.setBinary(binary);
+            try std.testing.expectEqualStrings(path, try resolver.joinSourcePath(arena, &sources, root, tail, "gen.zig"));
+            try sources.keepPaths();
+        }
+        // The path of a capture that is left out does not count.
+        sources.setBinary(binary);
+        _ = try resolver.joinSourcePath(arena, &sources, "/p/old", tail, "gen.zig");
+
+        const none: []const []const u8 = &.{};
+        for ([_]struct { include: []const []const u8 = none, exclude: []const []const u8 = none, project: ?[]const u8 = null, kept: bool, by: ?[]const u8 = null }{
+            .{ .kept = true },
+            .{ .include = &.{"/src/"}, .kept = true, .by = "/src" },
+            .{ .include = &.{"/lib/"}, .kept = true, .by = "/lib" },
+            .{ .include = &.{"/p/.cache/"}, .kept = true },
+            .{ .include = &.{"/old/"}, .kept = false },
+            .{ .exclude = &.{"/src/"}, .kept = false, .by = "/src" },
+            .{ .exclude = &.{"/lib/"}, .kept = false, .by = "/lib" },
+            .{ .exclude = &.{"/p/.cache/"}, .kept = false },
+            .{ .exclude = &.{"/old/"}, .kept = true },
+            .{ .include = &.{"/src/"}, .exclude = &.{"/lib/"}, .kept = false, .by = "/lib" },
+            // The cache of a project in a subdirectory can be outside it.
+            .{ .project = "/p/src", .kept = true, .by = "/src" },
+            .{ .project = "/p/lib", .kept = true, .by = "/lib" },
+            .{ .project = "/p/old", .kept = false },
+            .{ .project = "/p/.cache", .kept = false },
+        }) |case| {
+            const filter: PathFilter = .{ .project_prefix = case.project, .include = case.include, .exclude = case.exclude, .sources = &sources };
+            try std.testing.expectEqual(case.kept, filter.accept(path));
+            // The first capture was filtered right if its path decides.
+            const first = case.by == null or std.mem.indexOf(u8, order[0], case.by.?) != null;
+            try std.testing.expectEqual(first, filter.settled());
+        }
+    }
+}
+
 test "--exclude-tests leaves test lines out of blocks and unsettled lines" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -954,7 +1054,9 @@ test "--exclude-tests leaves test lines out of blocks and unsettled lines" {
         .allocator = gpa,
     };
     const filter: PathFilter = .{ .project_prefix = null, .include = &.{}, .exclude = &.{} };
-    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .io = io };
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .sources = &sources };
     defer test_lines.deinit();
 
     for ([_]?*test_blocks.Lines{ null, &test_lines }) |tests| {
@@ -1031,7 +1133,9 @@ test "github annotations split at tests only with --exclude-tests" {
             "::notice::Coverage 0.0% (0/4 lines)\n",
     };
     for (cases, [_]bool{ false, true }) |expected, exclude_tests| {
-        var test_lines: test_blocks.Lines = .{ .gpa = gpa, .io = io };
+        var sources: Sources = .init(gpa, io);
+        defer sources.deinit();
+        var test_lines: test_blocks.Lines = .{ .gpa = gpa, .sources = &sources };
         defer test_lines.deinit();
         const tests = if (exclude_tests) &test_lines else null;
         var builder = coverage.Builder.init(gpa);
@@ -1042,7 +1146,7 @@ test "github annotations split at tests only with --exclude-tests" {
         var stdout = std.Io.Writer.Allocating.init(gpa);
         defer stdout.deinit();
         const opts: Opts = .{ .format = .github, .exclude_tests = exclude_tests };
-        try std.testing.expectEqual(Outcome.pass, try writeReport(gpa, io, &stdout.writer, &cov, &opts, dir, tests));
+        try std.testing.expectEqual(Outcome.pass, try writeReport(gpa, &sources, &stdout.writer, &cov, &opts, dir, tests));
         try std.testing.expectEqualStrings(expected, stdout.written());
     }
 }
@@ -1304,17 +1408,19 @@ fn expectFailUnder(format: Format) !void {
 
     var buf = std.Io.Writer.Allocating.init(alloc);
     defer buf.deinit();
+    var sources: Sources = .init(alloc, io);
+    defer sources.deinit();
     // Below the threshold: every format must report it.
     var opts: Opts = .{ .format = format, .output = out_path, .color = false, .fail_under = 80 };
-    try std.testing.expectEqual(Outcome.below_threshold, try writeReport(alloc, io, &buf.writer, &data, &opts, null, null));
+    try std.testing.expectEqual(Outcome.below_threshold, try writeReport(alloc, &sources, &buf.writer, &data, &opts, null, null));
     try std.testing.expectEqual(exit_below_threshold, Outcome.below_threshold.exitCode());
     // At or above it, and with no threshold, it passes.
     try removeThresholdReport(tmp.dir, io, format);
     opts.fail_under = 50;
-    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null, null));
+    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, &sources, &buf.writer, &data, &opts, null, null));
     opts.fail_under = 0;
     try removeThresholdReport(tmp.dir, io, format);
-    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null, null));
+    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, &sources, &buf.writer, &data, &opts, null, null));
 }
 
 fn removeThresholdReport(dir: std.Io.Dir, io: std.Io, format: Format) !void {
@@ -1374,7 +1480,9 @@ fn expectShown(hit: u32, never: []const []const u8, shown: []const []const u8) !
         var stdout = std.Io.Writer.Allocating.init(gpa);
         defer stdout.deinit();
         const opts: Opts = .{ .format = format, .output = out_path, .color = false };
-        _ = try writeReport(gpa, io, &stdout.writer, &data, &opts, null, null);
+        var sources: Sources = .init(gpa, io);
+        defer sources.deinit();
+        _ = try writeReport(gpa, &sources, &stdout.writer, &data, &opts, null, null);
 
         const file: ?[]u8 = switch (format) {
             .summary, .github => null,

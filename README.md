@@ -74,7 +74,7 @@ The line tables of 0.17.1 give some functions, seen with generic ones, a wrong
 line at the start and at some places further on. zig-cov corrects the start, and
 later rows that have no column, so a few lines can keep the wrong number. It
 reads the source file for this, which must be present, unchanged since the tests
-were built and at most 8 MB.
+were built and at most 64 MB.
 
 The two versions compile the same code differently, so their reports for one
 project can differ: in whether test-body lines and test functions are measured,
@@ -488,6 +488,19 @@ Any `--include` replaces both rules, so it has to name your own files too:
 `--include=src/ --include=zig-pkg/` adds the dependencies' files, and also any
 other path containing those substrings. To report everything, the std library
 included, pass `--include=.zig`.
+
+A source generated into a cache inside the project is reported by where it is,
+such as `.zig-cache/o/<hash>/gen.zig`. The debug info gives it a path in the
+directory of the test's root module, such as `src/.zig-cache/o/<hash>/gen.zig`.
+So `--include=src/` keeps it.
+If several test roots use the file, `--include` and `--exclude` each match its
+path under any of them, as well as where it is. The file is kept or left out as a
+whole, and a kept file counts the lines that any of them ran. A match by
+`--exclude` on any of the paths leaves the file out.
+
+zig-cov takes the cache that the test binary is in. The path stays as the debug
+info has it in two cases: when the binary was run from elsewhere, such as
+`zig-out/bin`, and when the cache is a link to a directory of another name.
 
 `--exclude-tests` leaves out every line of a `test` declaration, from the `test`
 keyword to its closing brace, in every format and in `--fail-under`. Functions

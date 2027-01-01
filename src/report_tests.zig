@@ -79,8 +79,11 @@ test "anchor: github.write is reachable" {
 // Calling into it pulls in its file, and with it the path-joining and
 // past-end-of-file tests.
 const resolver = @import("dwarf/resolver.zig");
+const Sources = @import("sources.zig").Sources;
 test "anchor: dwarf/resolver is reachable" {
-    const p = try resolver.joinSourcePath(std.testing.allocator, "/lib", "std", "mem.zig");
+    var sources: Sources = .init(std.testing.allocator, std.testing.io);
+    defer sources.deinit();
+    const p = try resolver.joinSourcePath(std.testing.allocator, &sources, "/lib", "std", "mem.zig");
     defer std.testing.allocator.free(p);
     try std.testing.expectEqualStrings("/lib/std/mem.zig", p);
     _ = &resolver.analyze;
