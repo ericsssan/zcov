@@ -451,6 +451,8 @@ pub const IfBodies = struct {
         var newlines: std.ArrayList(usize) = .empty;
         for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
         const tree = try std.zig.Ast.parse(arena, source, .{});
+        // A file edited into something that does not parse has no bodies.
+        if (tree.errors.len != 0) return .{};
         for (0..tree.nodes.len) |i| {
             const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
             const full = tree.fullIf(node) orelse continue;
@@ -1343,6 +1345,15 @@ test "IfBodies: the lines of each arm, with the innermost condition" {
     for (want) |w| {
         const arm = bodies.arms[bodies.lines.get(w[0]).?];
         try std.testing.expectEqual(w[0] == 10 or w[0] == 18, arm.brace == w[0]);
+    }
+}
+
+test "IfBodies: a source that does not parse has no bodies" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][:0]const u8{ "fn f() void { if (a) fn() }", "fn f() void {\n if (a)\n g();" }) |source| {
+        const bodies = try IfBodies.parse(arena.allocator(), source);
+        try std.testing.expectEqual(0, bodies.arms.len);
     }
 }
 

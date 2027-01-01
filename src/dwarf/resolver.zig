@@ -2201,6 +2201,12 @@ test "repairRows leaves a function that starts with code alone" {
 const Verdict = enum { run, missed, not_settled };
 const TestCounter = struct { pc: u64, count: u8 };
 
+fn testCode(arena: std.mem.Allocator, words: []const u32) ![]const u8 {
+    const code = try arena.alloc(u8, words.len * 4);
+    for (words, 0..) |w, i| std.mem.writeInt(u32, code[i * 4 ..][0..4], w, .little);
+    return code;
+}
+
 /// Runs `judgeLines` over one AArch64 function at address 0 whose counters
 /// start at 0x1000, and returns the verdict on each row's line. Row `i` is
 /// line `i + 1` of `file`.
@@ -2212,27 +2218,46 @@ fn testVerdicts(
     row_addrs: [rows]u64,
     file: []const u8,
     columns: [rows]u32,
+    more: struct {
+        /// How many functions of unoptimised code the binary has besides.
+        plain: u32 = 0,
+        /// An inlined range of one call instruction, and the line of `file`
+        /// that the inlined function was called from.
+        inlined: ?struct { addr: u64, line: u32 } = null,
+    },
 ) ![rows]Verdict {
     const a = std.testing.allocator;
-    const code = try a.alloc(u8, words.len * 4);
-    defer a.free(code);
-    for (words, 0..) |w, i| std.mem.writeInt(u32, code[i * 4 ..][0..4], w, .little);
-    var functions = [_]cfg_binary.Function{.{ .addr = 0, .code = code }};
-    const image: cfg_binary.Image = .{ .arch = .aarch64, .functions = &functions, .counters = .{ .addr = 0x1000, .len = table.len } };
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const functions = try arena.alloc(cfg_binary.Function, 1 + more.plain);
+    functions[0] = .{ .addr = 0, .code = try testCode(arena, words) };
+    var all: std.ArrayList(TestCounter) = .empty;
+    try all.appendSlice(arena, table);
+    for (functions[1..], 0..) |*f, i| {
+        const counter: u32 = @intCast(all.items.len);
+        f.* = .{
+            .addr = words.len * 4 + i * 0x20,
+            .code = try testCode(arena, &.{
+                0xB000_0008, 0x9100_0108 | (counter << 10), 0x3829_0109, //       entry: its first counter
+                0x3400_0088, //                                                 cbz w8, to the ret
+                0xB000_0008, 0x9100_0108 | ((counter + 1) << 10), 0x3829_0109, // its second
+                0xD65F_03C0, //                                                 ret
+            }),
+        };
+        try all.appendSlice(arena, &.{ .{ .pc = f.addr, .count = 1 }, .{ .pc = f.addr + 0x10, .count = 1 } });
+    }
+    const image: cfg_binary.Image = .{ .arch = .aarch64, .functions = functions, .counters = .{ .addr = 0x1000, .len = all.items.len } };
 
-    const pcs = try a.alloc(u64, table.len);
-    defer a.free(pcs);
-    const counts = try a.alloc(u8, table.len);
-    defer a.free(counts);
-    const probes = try a.alloc(flow.Probe, table.len);
-    defer a.free(probes);
-    for (table, pcs, counts, probes) |t, *pc, *count, *pr| {
+    const pcs = try arena.alloc(u64, all.items.len);
+    const counts = try arena.alloc(u8, all.items.len);
+    const probes = try arena.alloc(flow.Probe, all.items.len);
+    for (all.items, pcs, counts, probes) |t, *pc, *count, *pr| {
         pc.* = t.pc;
         count.* = t.count;
         pr.* = .{ .addr = t.pc, .executed = t.count != 0 };
     }
-    const blocks = try a.alloc(ResolvedLocation, table.len); // no lines known
-    defer a.free(blocks);
+    const blocks = try arena.alloc(ResolvedLocation, all.items.len); // no lines known
     @memset(blocks, .{ .file = "", .line = 0, .column = 0 });
     std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
     var by_table = try flow.analyze(a, image, probes);
@@ -2249,14 +2274,34 @@ fn testVerdicts(
         unsettled.deinit(a);
     }
 
-    // No debug info: only inlined calls are looked up in it.
+    // Only inlined calls are looked up in the debug info.
     var elf: debug.ElfFile = undefined;
     elf.dwarf = null;
+    if (more.inlined) |call| {
+        elf.dwarf = @as(debug.Dwarf, undefined);
+        const units = &elf.dwarf.?.compile_units;
+        units.* = .empty;
+        try units.append(arena, undefined);
+        const cu = &units.items(.compile_unit)[0];
+        cu.comp_dir = null;
+        cu.src_loc_cache = .{
+            .line_table = .{},
+            .directories = &.{.{ .path = "" }},
+            .files = try arena.dupe(@TypeOf(cu.src_loc_cache.?.directories[0]), &.{.{ .path = file }}),
+            .version = 5,
+        };
+        cu.funcs = .empty;
+        try cu.funcs.append(arena, undefined);
+        cu.funcs.items[0].call_loc = .{ .line = call.line, .column = 9, .file = 0 };
+        cu.funcs_by_pc = .empty;
+        try cu.funcs_by_pc.append(arena, .{ .low_pc = call.addr, .high_pc = call.addr + 4, .func = @fromBackingInt(0) });
+    }
     var info: debug.Info = .{ .impl = .{ .elf = elf }, .coverage = undefined };
+    const dwarf_obj = if (info.impl.elf.dwarf) |*d| @intFromPtr(d) else 1;
     const lines = try judgeLines(a, std.testing.io, &info, .{
         .image = image,
         .flow_fns = &.{0},
-        .spans = &.{.{ .obj = 0, .addr = 0, .len = code.len, .vaddr = 0 }},
+        .spans = &.{ .{ .obj = 0, .addr = 0, .len = words.len * 4, .vaddr = 0 }, .{ .obj = dwarf_obj, .addr = 0, .len = words.len * 4, .vaddr = 0 } },
         .exec_keys = &.{},
         .block_keys = &.{},
         .coverable = coverable,
@@ -2303,7 +2348,7 @@ const misplaced_exit = struct {
 };
 
 test "a missed line that an increment shows was reached is not settled" {
-    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x20, 0x40 }, "", .{ 1, 1, 1 });
+    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x20, 0x40 }, "", .{ 1, 1, 1 }, .{});
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expectEqual(Verdict.not_settled, got[1]);
     try std.testing.expectEqual(Verdict.missed, got[2]);
@@ -2322,7 +2367,7 @@ test "a missed line stays not settled in a body with only a skipped operand for 
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
     defer a.free(path);
     // The success path is the body, the second exit the right side of the `or`.
-    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x40, 0x20 }, path, .{ 22, 14, 5 });
+    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x40, 0x20 }, path, .{ 22, 14, 5 }, .{});
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expectEqual(Verdict.missed, got[1]);
     try std.testing.expectEqual(Verdict.not_settled, got[2]);
@@ -2349,7 +2394,7 @@ test "a line that never ran is not run where a jump table's edge is unknown" {
         .{ .pc = 0x20, .count = 0 },
         .{ .pc = 0x2c, .count = 1 },
         .{ .pc = 0x40, .count = 0 },
-    }, .{ 0x0c, 0x34 }, "", .{ 1, 1 });
+    }, .{ 0x0c, 0x34 }, "", .{ 1, 1 }, .{});
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expectEqual(Verdict.not_settled, got[1]);
 }
@@ -2373,9 +2418,10 @@ test "a line of an if body is run only for code that the body's way alone leads 
         0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x10 `then`: counter 1
         0x1400_0005, //                           0x1c b 0x30
         0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x20 `else`: counter 2
-        0xD503_201F, //                           0x2c nop
+        0x9400_4000, //                           0x2c a call
         0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x30 both: counter 3
-        0xD65F_03C0, //                           0x3c ret
+        0x9400_4000, //                           0x3c a call
+        0xD65F_03C0, //                           0x40 ret
     };
     const Case = struct {
         counts: [4]u8 = .{ 1, 1, 0, 1 },
@@ -2383,8 +2429,12 @@ test "a line of an if body is run only for code that the body's way alone leads 
         /// A counter that nothing adds to, as where a block was folded into the
         /// entry: only optimised code has one.
         optimised: bool = true,
+        /// See `testVerdicts`.
+        plain: u32 = 0,
+        call: ?struct { addr: u64, line: u32 } = null,
         then_row: u64,
         else_row: u64,
+        condition: Verdict = .run,
         want: [2]Verdict,
     };
     for ([_]Case{
@@ -2392,6 +2442,17 @@ test "a line of an if body is run only for code that the body's way alone leads 
         .{ .counts = .{ 1, 0, 1, 1 }, .then_row = 0x1c, .else_row = 0x2c, .want = .{ .missed, .run } },
         // The row of a body is on the counter of the other arm.
         .{ .counts = .{ 1, 0, 1, 1 }, .then_row = 0x2c, .else_row = 0x2c, .want = .{ .not_settled, .run } },
+        // So it is where the body did run. The other arm's code says nothing.
+        .{ .then_row = 0x2c, .else_row = 0x2c, .want = .{ .not_settled, .missed } },
+        // Nothing ran, the condition neither.
+        .{ .counts = .{ 0, 0, 0, 0 }, .then_row = 0x2c, .else_row = 0x2c, .condition = .missed, .want = .{ .missed, .missed } },
+        // An inlined call shows its line to have run, unless the other way
+        // leads to it too.
+        .{ .counts = .{ 1, 0, 1, 1 }, .call = .{ .addr = 0x2c, .line = 3 }, .then_row = 0x1c, .else_row = 0x3c, .want = .{ .missed, .run } },
+        .{ .counts = .{ 1, 0, 1, 1 }, .call = .{ .addr = 0x3c, .line = 2 }, .then_row = 0x1c, .else_row = 0x2c, .want = .{ .not_settled, .run } },
+        // A rearranged function in a binary that has too few of them to count
+        // as optimised.
+        .{ .plain = 10, .counts = .{ 1, 0, 1, 1 }, .then_row = 0x2c, .else_row = 0x2c, .want = .{ .not_settled, .run } },
         // Unoptimised code stays where its counters are, so it is not judged.
         .{ .optimised = false, .counts = .{ 1, 0, 1, 1 }, .then_row = 0x2c, .else_row = 0x2c, .want = .{ .run, .run } },
         // Code of both bodies was folded into what follows them.
@@ -2410,8 +2471,11 @@ test "a line of an if body is run only for code that the body's way alone leads 
             .{ .pc = case.pcs[3], .count = case.counts[3] },
             .{ .pc = case.pcs[0], .count = case.counts[0] },
         };
-        const got = try testVerdicts(3, &words, table[0..if (case.optimised) 5 else 4], .{ 0x0c, case.then_row, case.else_row }, path, .{ 34, 9, 9 });
-        try std.testing.expectEqual(Verdict.run, got[0]);
+        const got = try testVerdicts(3, &words, table[0..if (case.optimised) 5 else 4], .{ 0x0c, case.then_row, case.else_row }, path, .{ 34, 9, 9 }, .{
+            .plain = case.plain,
+            .inlined = if (case.call) |c| .{ .addr = c.addr, .line = c.line } else null,
+        });
+        try std.testing.expectEqual(case.condition, got[0]);
         try std.testing.expectEqual(case.want, got[1..3].*);
     }
 }
@@ -2451,10 +2515,47 @@ test "a condition's branch whose counters are out of order hides the one before 
             .{ .pc = 0x34, .count = 0 },
             .{ .pc = last, .count = 1 },
             .{ .pc = 0x00, .count = 1 },
-        }, .{ 0x0c, 0x1c, 0x2c, 0x40 }, path, .{ 43, 9, 9, 9 });
+        }, .{ 0x0c, 0x1c, 0x2c, 0x40 }, path, .{ 43, 9, 9, 9 }, .{});
         try std.testing.expectEqual(want, got[2]);
         try std.testing.expectEqual(Verdict.missed, got[3]);
     }
+}
+
+test "a bounds check in a condition or body does not hide the way to what follows" {
+    const source =
+        \\fn f(a: bool, x: []u8, i: usize) void { if (a and
+        \\        x[0] > 0) {
+        \\        x[i] = 1;
+        \\        x[0] = 2;
+        \\} }
+    ;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = source });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    // Both stores were made without a branch on `x[0] > 0`, so the bounds
+    // check is the last branch of the condition.
+    const got = try testVerdicts(4, &.{
+        0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
+        0x3400_0188, //                           0x0c a: cbz w8, 0x3c
+        0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x10 right side: counter 1
+        0x3400_0188, //                           0x1c bounds check: cbz w8, 0x4c
+        0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x20 body: counter 2
+        0x3400_0108, //                           0x2c bounds check: cbz w8, 0x4c
+        0xD503_201F, 0xD503_201F, 0xD65F_03C0, // 0x30 nop, nop, ret
+        0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x3c past the body: counter 3
+        0xD65F_03C0, //                           0x48 ret
+        0xD420_0020, //                           0x4c brk
+    }, &.{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x10, .count = 1 },
+        .{ .pc = 0x20, .count = 1 },
+        .{ .pc = 0x3c, .count = 0 },
+        .{ .pc = 0x00, .count = 1 },
+    }, .{ 0x0c, 0x1c, 0x2c, 0x30 }, path, .{ 45, 9, 9, 9 }, .{});
+    try std.testing.expectEqual(@as([4]Verdict, @splat(.run)), got);
 }
 
 /// What `dropUnprovenBranches` makes of a row at `line` and `column` of
