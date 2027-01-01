@@ -21,6 +21,8 @@ pub const Span = struct {
     /// Line of the body's first token, where its first statement starts; 0
     /// for an empty body.
     first_line: u32 = 0,
+    /// Column of the closing brace.
+    end_column: u32 = 0,
 
     /// Whether `line` is part of the conditional body itself.
     ///
@@ -53,13 +55,16 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
     // walking forward through the text rather than rescanning it each time.
     var scanned: usize = 0;
     var line: u32 = 1;
+    var line_start: usize = 0;
     // Whether a branch keyword has been seen since the last statement boundary.
     var pending_branch = false;
 
     while (true) {
         const t = tok.next();
         while (scanned < t.loc.start) : (scanned += 1) {
-            if (source[scanned] == '\n') line += 1;
+            if (source[scanned] != '\n') continue;
+            line += 1;
+            line_start = scanned + 1;
         }
         if (stack.items.len > 0 and t.tag != .r_brace and t.tag != .eof) {
             const top = &stack.items[stack.items.len - 1];
@@ -88,7 +93,7 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
             .r_brace => {
                 const open = stack.pop() orelse continue; // unbalanced source
                 if (open.conditional) {
-                    try out.append(gpa, .{ .start_line = open.line, .end_line = line, .first_line = open.first_line });
+                    try out.append(gpa, .{ .start_line = open.line, .end_line = line, .first_line = open.first_line, .end_column = @intCast(t.loc.start - line_start + 1) });
                 }
             },
             else => {},
@@ -407,18 +412,30 @@ pub const Pos = struct {
     }
 };
 
+/// What a counter at a position says about the braced body around it.
+pub const Place = union(enum) {
+    /// It is the entry of the body, if it is on its first statement.
+    entry,
+    /// In the right side of an `and` or `or` on this line. Its counter proves
+    /// that the statement was reached when it is not zero, and nothing when it
+    /// is. A body opened inside the operand still has its entry there.
+    operand: u32,
+    /// In a branch nested inside the statement.
+    nested,
+};
+
 /// For each position (sorted with `Pos.lessThan`), whether the code there is
-/// a conditional nested inside its statement rather than the statement
-/// itself: the arm of a braceless `if`, `else`, `while`, `for`, `catch` or
-/// `orelse`, or a `try`.
+/// the right side of an `and` or `or`, or a conditional nested inside its
+/// statement rather than the statement itself: the arm of a braceless `if`,
+/// `else`, `while`, `for`, `catch` or `orelse`, or a `try`.
 ///
 /// A counter found at such a position belongs to that inner branch. It is not
 /// the entry of the braced body around the statement: the first statement of
 /// a switch prong can be `if (len < 2) return -1;` or `const a = try f();`,
 /// and the counter of that early return or error path says nothing about
 /// whether the prong ran.
-pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []bool) void {
-    @memset(out, false);
+pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []Place) void {
+    @memset(out, .entry);
     if (positions.len == 0) return;
     var tok = std.zig.Tokenizer.init(source);
     var scanned: usize = 0;
@@ -433,6 +450,10 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []bool) voi
     var await_cond = false; // just saw if/while/for, expecting `(`
     var bdepth: u32 = 0; // { nesting
     var defer_level: ?u32 = null; // brace depth of a `defer`/`errdefer` statement in progress
+    // The `and`s and `or`s whose right side is in progress, one per nesting of
+    // braces, with the depths they are at.
+    var operators: [32]struct { line: u32, depth: u32, bdepth: u32 } = undefined;
+    var open: usize = 0;
 
     while (next < positions.len) {
         const t = tok.next();
@@ -446,7 +467,18 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []bool) voi
         // Answer every position this token is at or past.
         while (next < positions.len and !Pos.lessThan({}, here, positions[next])) : (next += 1) {
             const at_token = here.line == positions[next].line and here.column == positions[next].column;
-            out[next] = nested or (at_token and t.tag == .keyword_try);
+            out[next] = if (nested or (at_token and t.tag == .keyword_try)) .nested else if (open != 0) .{ .operand = operators[open - 1].line } else .entry;
+        }
+        // What ends the right sides in progress. Braces inside one do not.
+        while (open != 0) : (open -= 1) {
+            const o = operators[open - 1];
+            const ends = switch (t.tag) {
+                .semicolon, .equal_angle_bracket_right, .r_brace => bdepth <= o.bdepth,
+                .comma => depth == 0 and bdepth <= o.bdepth,
+                .r_paren, .r_bracket => depth <= o.depth,
+                else => false,
+            };
+            if (!ends) break;
         }
         switch (t.tag) {
             .eof => break,
@@ -470,6 +502,10 @@ pub fn markNested(source: [:0]const u8, positions: []const Pos, out: []bool) voi
             .comma => if (depth == 0) {
                 nested = false;
                 cond_depth = null;
+            },
+            .keyword_and, .keyword_or => if (open < operators.len and (open == 0 or operators[open - 1].bdepth < bdepth)) {
+                operators[open] = .{ .line = line, .depth = depth, .bdepth = bdepth };
+                open += 1;
             },
             .keyword_if, .keyword_while, .keyword_for => await_cond = true,
             .keyword_else, .keyword_catch, .keyword_orelse => nested = true,
@@ -678,9 +714,9 @@ test "markNested: guards and trys inside a statement are nested" {
         .{ .line = 9, .column = 17 }, // braceless body on its own line
         .{ .line = 10, .column = 13 }, // `return a`
     };
-    var got: [ps.len]bool = undefined;
+    var got: [ps.len]Place = undefined;
     markNested(src, &ps, &got);
-    try std.testing.expectEqualSlices(bool, &.{ false, true, false, true, false, false, true, false }, &got);
+    try std.testing.expectEqualSlices(Place, &.{ .entry, .nested, .entry, .nested, .entry, .entry, .nested, .entry }, &got);
 }
 
 test "markNested: a deferred statement is nested until it ends" {
@@ -706,9 +742,97 @@ test "markNested: a deferred statement is nested until it ends" {
         .{ .line = 8, .column = 13 }, // the guard after both: a statement again
         .{ .line = 9, .column = 13 }, // `return 1`
     };
-    var got: [ps.len]bool = undefined;
+    var got: [ps.len]Place = undefined;
     markNested(src, &ps, &got);
-    try std.testing.expectEqualSlices(bool, &.{ false, true, true, false, false }, &got);
+    try std.testing.expectEqualSlices(Place, &.{ .entry, .nested, .nested, .entry, .entry }, &got);
+}
+
+test "markNested: the right side of `and` and `or` is an operand up to its end" {
+    const src =
+        \\fn f(a: bool, b: bool) void {
+        \\    if (a or b)
+        \\        g(a and b, a);
+        \\    g(h(a or b), a);
+        \\    g(a, b);
+        \\}
+    ;
+    const ps = [_]Pos{
+        .{ .line = 2, .column = 9 }, // `a`
+        .{ .line = 2, .column = 14 }, // `b`
+        .{ .line = 3, .column = 9 }, // the body without braces
+        .{ .line = 4, .column = 14 }, // `b`
+        .{ .line = 4, .column = 18 }, // the next argument
+        .{ .line = 5, .column = 5 }, // the next statement
+    };
+    var got: [ps.len]Place = undefined;
+    markNested(src, &ps, &got);
+    try std.testing.expectEqualSlices(Place, &.{ .entry, .{ .operand = 2 }, .nested, .{ .operand = 4 }, .entry, .entry }, &got);
+}
+
+test "markNested: braces in the right side of `or` do not end it, a comma after it does" {
+    const src =
+        \\fn f(a: bool, b: bool) void {
+        \\    x = a or (S{ .a = b, .b = a }).get(b);
+        \\    x = a or y: { g(1); break :y h(b); };
+        \\    x = switch (a or z: { g(2); break :z b; }) { true => g(3), false => g(4) };
+        \\    x = a or switch (n) { 1 => h(b), 2 => h(a) };
+        \\    x = .{ .a = a or b, .b = g(5) };
+        \\    g(6);
+        \\    g(a or b, h(b));
+        \\    x = a or b
+        \\        or h(b);
+        \\}
+    ;
+    const ps = [_]Pos{
+        .{ .line = 2, .column = 31 }, // `a`, past a comma in the literal
+        .{ .line = 2, .column = 40 }, // the argument of `get`
+        .{ .line = 3, .column = 25 }, // past a semicolon in the block
+        .{ .line = 4, .column = 33 }, // the same in a condition
+        .{ .line = 4, .column = 58 }, // a prong after the condition
+        .{ .line = 5, .column = 32 }, // a prong in the operand
+        .{ .line = 5, .column = 43 }, // the one after it
+        .{ .line = 6, .column = 30 }, // the next field
+        .{ .line = 7, .column = 5 }, // the next statement
+        .{ .line = 8, .column = 15 }, // past a comma in parentheses
+        .{ .line = 10, .column = 12 }, // the operand of the second `or`
+    };
+    var got: [ps.len]Place = undefined;
+    markNested(src, &ps, &got);
+    try std.testing.expectEqualSlices(Place, &.{
+        .{ .operand = 2 }, .{ .operand = 2 }, .{ .operand = 3 },
+        .{ .operand = 4 }, .entry,            .{ .operand = 5 },
+        .{ .operand = 5 }, .entry,            .entry,
+        .{ .operand = 8 }, .{ .operand = 9 },
+    }, &got);
+}
+
+test "markNested: operators nested deeper than it keeps count for the last one kept" {
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (0..40) |_| try w.writeAll("x = a or z: {\n");
+    try w.writeAll("g(1);\n");
+    for (0..40) |_| try w.writeAll("};\n");
+    try w.writeAll("g(2);\n\x00");
+    const src = buf[0 .. w.end - 1 :0];
+    const ps = [_]Pos{ .{ .line = 41, .column = 1 }, .{ .line = 82, .column = 1 } };
+    var got: [ps.len]Place = undefined;
+    markNested(src, &ps, &got);
+    try std.testing.expectEqualSlices(Place, &.{ .{ .operand = 32 }, .entry }, &got);
+}
+
+test "a span knows the column of its closing brace" {
+    const alloc = std.testing.allocator;
+    const spans = try spansOf(alloc,
+        \\fn f(a: bool, b: bool) void {
+        \\    if (a) {
+        \\        g();
+        \\    } else if (b) { h(); }
+        \\}
+    );
+    defer alloc.free(spans);
+    try std.testing.expectEqual(2, spans.len);
+    try std.testing.expectEqual(5, spans[0].end_column);
+    try std.testing.expectEqual(26, spans[1].end_column);
 }
 
 test "functionBodyLines keys on the line the declaration starts on" {
