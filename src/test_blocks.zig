@@ -6,6 +6,7 @@
 //! comments are never brace tokens.
 
 const std = @import("std");
+const Sources = @import("sources.zig").Sources;
 
 /// Inclusive line range, 1-based: the `test` keyword to its closing brace.
 pub const Span = struct {
@@ -58,7 +59,7 @@ pub fn find(gpa: std.mem.Allocator, source: [:0]const u8, unclosed: *?u32) ![]Sp
 /// Answers whether a source line belongs to a test, reading each file once.
 pub const Lines = struct {
     gpa: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     /// Destination for unclosed-test warnings. Defaults to stderr.
     warning_writer: ?*std.Io.Writer = null,
     /// file path → what was read from it.
@@ -83,7 +84,7 @@ pub const Lines = struct {
 
     /// Set `built` from the test binary that the next lines come from.
     pub fn setBinary(self: *Lines, path: []const u8) void {
-        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch null;
+        const stat = std.Io.Dir.cwd().statFile(self.sources.io, path, .{}) catch null;
         self.built = if (stat) |st| st.mtime else null;
     }
 
@@ -116,20 +117,16 @@ pub const Lines = struct {
     }
 
     fn load(self: *Lines, path: []const u8) !*File {
-        const source = std.Io.Dir.cwd().readFileAllocOptions(
-            self.io,
-            path,
-            self.gpa,
-            std.Io.Limit.limited(64 * 1024 * 1024),
-            .of(u8),
-            0,
-        ) catch |err| {
-            std.debug.print("zig-cov: --exclude-tests: cannot read '{s}': {t}\n", .{ path, err });
-            return error.TestSourceUnreadable;
+        const file = self.sources.read(path) catch |err| Sources.File{ .unreadable = err };
+        const source = switch (file) {
+            .text => |text| text,
+            .unreadable => |err| {
+                std.debug.print("zig-cov: --exclude-tests: cannot read '{s}': {t}\n", .{ path, err });
+                return error.TestSourceUnreadable;
+            },
         };
-        defer self.gpa.free(source);
 
-        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| {
+        const stat = std.Io.Dir.cwd().statFile(self.sources.io, path, .{}) catch |err| {
             std.debug.print("zig-cov: --exclude-tests: cannot read '{s}': {t}\n", .{ path, err });
             return error.TestSourceUnreadable;
         };
@@ -249,7 +246,9 @@ test "Lines warns once about an unclosed test and keeps the remaining lines" {
     defer gpa.free(path);
     var warnings: std.Io.Writer.Allocating = .init(gpa);
     defer warnings.deinit();
-    var lines: Lines = .{ .gpa = gpa, .io = io, .warning_writer = &warnings.writer };
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+    var lines: Lines = .{ .gpa = gpa, .sources = &sources, .warning_writer = &warnings.writer };
     defer lines.deinit();
 
     for ([_]bool{ false, true, true, true, false, false, false, false }, 1..) |excluded, line| {
@@ -271,7 +270,9 @@ test "Lines answers by line, and fails on a file it cannot read" {
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", std.testing.allocator);
     defer std.testing.allocator.free(path);
 
-    var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    var sources: Sources = .init(std.testing.allocator, std.testing.io);
+    defer sources.deinit();
+    var lines: Lines = .{ .gpa = std.testing.allocator, .sources = &sources };
     defer lines.deinit();
     try std.testing.expect(!try lines.contains(path, 1));
     for (2..5) |line| try std.testing.expect(try lines.contains(path, @intCast(line)));
@@ -285,7 +286,9 @@ test "Lines notes a source modified after the test binary was built" {
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", std.testing.allocator);
     defer std.testing.allocator.free(path);
 
-    var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    var sources: Sources = .init(std.testing.allocator, std.testing.io);
+    defer sources.deinit();
+    var lines: Lines = .{ .gpa = std.testing.allocator, .sources = &sources };
     defer lines.deinit();
     // The source itself stands in for a binary built no earlier than it.
     lines.setBinary(path);
@@ -305,8 +308,14 @@ test "Lines fails on a missing Zig source" {
     const path = try std.fs.path.join(std.testing.allocator, &.{ dir, "gone.zig" });
     defer std.testing.allocator.free(path);
 
-    var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    var sources: Sources = .init(std.testing.allocator, std.testing.io);
+    defer sources.deinit();
+    var lines: Lines = .{ .gpa = std.testing.allocator, .sources = &sources };
     defer lines.deinit();
+    try std.testing.expectError(error.TestSourceUnreadable, lines.contains(path, 1));
+    // No lines are kept for want of memory either.
+    sources.deinit();
+    sources = .init(std.testing.failing_allocator, std.testing.io);
     try std.testing.expectError(error.TestSourceUnreadable, lines.contains(path, 1));
 }
 
@@ -318,7 +327,9 @@ test "Lines leaves out nothing from a file that is not Zig source" {
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.c", std.testing.allocator);
     defer std.testing.allocator.free(path);
 
-    var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    var sources: Sources = .init(std.testing.allocator, std.testing.io);
+    defer sources.deinit();
+    var lines: Lines = .{ .gpa = std.testing.allocator, .sources = &sources };
     defer lines.deinit();
     try std.testing.expect(!try lines.contains(path, 1));
     // It is not read, so it need not be there.

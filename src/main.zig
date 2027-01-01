@@ -46,6 +46,7 @@ const cobertura_report = @import("report/cobertura.zig");
 const github_report = @import("report/github.zig");
 const orchestrator = @import("build_orchestrator.zig");
 const stale = @import("stale.zig");
+const Sources = @import("sources.zig").Sources;
 const test_blocks = @import("test_blocks.zig");
 const gaps = @import("gaps.zig");
 /// Line coverage fell short of --fail-under.
@@ -512,20 +513,23 @@ fn generateReport(
     // but the resolved project path is still used as the Cobertura source root.
     const project_prefix: ?[]const u8 = if (opts.include.items.len == 0) project_abs else null;
 
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+
     const filter = PathFilter{
         .project_prefix = project_prefix,
         .include = opts.include.items,
         .exclude = opts.exclude.items,
     };
 
-    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .io = io };
+    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .sources = &sources };
     defer test_lines.deinit();
     const tests: ?*test_blocks.Lines = if (opts.exclude_tests) &test_lines else null;
 
     const check: ?SourceCheck = if (captures == .given) .{ .project = project_abs } else null;
 
     for (zcov_files) |zcov_path| {
-        processZcovFile(gpa, io, zcov_path, &builder, filter, tests, missing, check) catch |err| {
+        processZcovFile(gpa, &sources, zcov_path, &builder, filter, tests, missing, check) catch |err| {
             // A partly filtered report would be wrong, not just incomplete.
             if (err == error.TestSourceUnreadable) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
@@ -576,7 +580,7 @@ fn generateReport(
     var stdout_buf: [4096]u8 = undefined;
     var stdout_fw = stdoutWriter(std.Io.File.stdout(), io, &stdout_buf);
     const stdout = &stdout_fw.interface;
-    const outcome = try writeReport(gpa, io, stdout, &cov_data, opts, project_abs, tests);
+    const outcome = try writeReport(gpa, &sources, stdout, &cov_data, opts, project_abs, tests);
     return withGaps(outcome, missing.failing(), opts.fail_under);
 }
 
@@ -609,13 +613,14 @@ fn stdoutWriter(file: std.Io.File, io: std.Io, buf: []u8) std.Io.File.Writer {
 /// on stderr so a report piped to a file or another tool stays clean.
 fn writeReport(
     gpa: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     stdout: *std.Io.Writer,
     cov_data: *const coverage.CoverageData,
     opts: *const Opts,
     project_abs: ?[]const u8,
     excluded_tests: ?*const test_blocks.Lines,
 ) !Outcome {
+    const io = sources.io;
     switch (opts.format) {
         .summary => {
             const passes = try summary_report.write(stdout, cov_data, .{
@@ -696,13 +701,13 @@ fn writeReport(
             defer file.close(io);
             var file_buf: [4096]u8 = undefined;
             var file_fw = file.writer(io, &file_buf);
-            try html_report.write(gpa, io, &file_fw.interface, cov_data);
+            try html_report.write(gpa, sources, &file_fw.interface, cov_data);
             try file_fw.interface.flush();
             std.debug.print("zig-cov: wrote HTML report to {s}\n", .{out_path});
         },
         .html_pages => {
             const out_path = opts.output orelse "coverage";
-            html_report.writePages(gpa, io, out_path, cov_data, project_abs) catch |err| {
+            html_report.writePages(gpa, sources, out_path, cov_data, project_abs) catch |err| {
                 if (err == error.PathAlreadyExists) {
                     std.debug.print("zig-cov: html-pages requires a new output directory: {s}\n", .{out_path});
                 }
@@ -764,7 +769,7 @@ fn changedSource(
 
 fn processZcovFile(
     gpa: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     zcov_path: []const u8,
     builder: *coverage.Builder,
     filter: PathFilter,
@@ -773,6 +778,7 @@ fn processZcovFile(
     /// Set to check that the capture is from the build on disk.
     check: ?SourceCheck,
 ) !void {
+    const io = sources.io;
     var data = try zcov_format.read(gpa, io, zcov_path);
     defer data.deinit();
 
@@ -789,7 +795,7 @@ fn processZcovFile(
     defer unparsed.deinit();
     var analysis = try resolver.analyze(
         gpa,
-        io,
+        sources,
         data.bin_path,
         data.slide,
         data.pcs,
@@ -954,7 +960,9 @@ test "--exclude-tests leaves test lines out of blocks and unsettled lines" {
         .allocator = gpa,
     };
     const filter: PathFilter = .{ .project_prefix = null, .include = &.{}, .exclude = &.{} };
-    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .io = io };
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+    var test_lines: test_blocks.Lines = .{ .gpa = gpa, .sources = &sources };
     defer test_lines.deinit();
 
     for ([_]?*test_blocks.Lines{ null, &test_lines }) |tests| {
@@ -1031,7 +1039,9 @@ test "github annotations split at tests only with --exclude-tests" {
             "::notice::Coverage 0.0% (0/4 lines)\n",
     };
     for (cases, [_]bool{ false, true }) |expected, exclude_tests| {
-        var test_lines: test_blocks.Lines = .{ .gpa = gpa, .io = io };
+        var sources: Sources = .init(gpa, io);
+        defer sources.deinit();
+        var test_lines: test_blocks.Lines = .{ .gpa = gpa, .sources = &sources };
         defer test_lines.deinit();
         const tests = if (exclude_tests) &test_lines else null;
         var builder = coverage.Builder.init(gpa);
@@ -1042,7 +1052,7 @@ test "github annotations split at tests only with --exclude-tests" {
         var stdout = std.Io.Writer.Allocating.init(gpa);
         defer stdout.deinit();
         const opts: Opts = .{ .format = .github, .exclude_tests = exclude_tests };
-        try std.testing.expectEqual(Outcome.pass, try writeReport(gpa, io, &stdout.writer, &cov, &opts, dir, tests));
+        try std.testing.expectEqual(Outcome.pass, try writeReport(gpa, &sources, &stdout.writer, &cov, &opts, dir, tests));
         try std.testing.expectEqualStrings(expected, stdout.written());
     }
 }
@@ -1304,17 +1314,19 @@ fn expectFailUnder(format: Format) !void {
 
     var buf = std.Io.Writer.Allocating.init(alloc);
     defer buf.deinit();
+    var sources: Sources = .init(alloc, io);
+    defer sources.deinit();
     // Below the threshold: every format must report it.
     var opts: Opts = .{ .format = format, .output = out_path, .color = false, .fail_under = 80 };
-    try std.testing.expectEqual(Outcome.below_threshold, try writeReport(alloc, io, &buf.writer, &data, &opts, null, null));
+    try std.testing.expectEqual(Outcome.below_threshold, try writeReport(alloc, &sources, &buf.writer, &data, &opts, null, null));
     try std.testing.expectEqual(exit_below_threshold, Outcome.below_threshold.exitCode());
     // At or above it, and with no threshold, it passes.
     try removeThresholdReport(tmp.dir, io, format);
     opts.fail_under = 50;
-    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null, null));
+    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, &sources, &buf.writer, &data, &opts, null, null));
     opts.fail_under = 0;
     try removeThresholdReport(tmp.dir, io, format);
-    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, io, &buf.writer, &data, &opts, null, null));
+    try std.testing.expectEqual(Outcome.pass, try writeReport(alloc, &sources, &buf.writer, &data, &opts, null, null));
 }
 
 fn removeThresholdReport(dir: std.Io.Dir, io: std.Io, format: Format) !void {
@@ -1374,7 +1386,9 @@ fn expectShown(hit: u32, never: []const []const u8, shown: []const []const u8) !
         var stdout = std.Io.Writer.Allocating.init(gpa);
         defer stdout.deinit();
         const opts: Opts = .{ .format = format, .output = out_path, .color = false };
-        _ = try writeReport(gpa, io, &stdout.writer, &data, &opts, null, null);
+        var sources: Sources = .init(gpa, io);
+        defer sources.deinit();
+        _ = try writeReport(gpa, &sources, &stdout.writer, &data, &opts, null, null);
 
         const file: ?[]u8 = switch (format) {
             .summary, .github => null,

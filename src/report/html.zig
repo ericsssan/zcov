@@ -10,17 +10,15 @@
 //! i.e. lines absent from DWARF) are shown uncolored, matching genhtml/lcov.
 
 const std = @import("std");
+const Sources = @import("../sources.zig").Sources;
 const coverage = @import("../coverage.zig");
 
-/// Cap on how much of a source file we read for rendering.
-const max_source_bytes = 8 * 1024 * 1024;
-
-/// Write a complete HTML report to `writer`. Reads each file's source from disk
-/// (via `io`) to render the annotated source view; files that cannot be read
+/// Write a complete HTML report to `writer`. Renders each file's text from
+/// `sources` in the annotated source view; files that cannot be read
 /// still appear, with a "source not available" note and their line data.
 pub fn write(
     gpa: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     writer: *std.Io.Writer,
     data: *const coverage.CoverageData,
 ) !void {
@@ -29,7 +27,7 @@ pub fn write(
 
     try writeHead(writer, null);
     try writeOverview(writer, data, sorted, null);
-    for (sorted, 0..) |fc, idx| try writeSource(gpa, io, writer, fc, idx);
+    for (sorted, 0..) |fc, idx| try renderFile(gpa, writer, fc, idx, try sources.text(fc.path));
     try writeFoot(writer);
 }
 
@@ -38,7 +36,7 @@ const Layout = enum { single, pages };
 /// Create a fresh report directory with portable, source-tree-style page URLs.
 pub fn writePages(
     gpa: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     out_path: []const u8,
     data: *const coverage.CoverageData,
     source_root: ?[]const u8,
@@ -52,6 +50,7 @@ pub fn writePages(
         path.* = try pagePath(arena.allocator(), fc.path, source_root);
     }
 
+    const io = sources.io;
     const cwd = std.Io.Dir.cwd();
     try cwd.createDir(io, out_path, .default_dir);
     const out = try cwd.openDir(io, out_path, .{ .follow_symlinks = false });
@@ -74,7 +73,7 @@ pub fn writePages(
         try writer.writeAll("<header><a href=\"");
         try writeRootLink(writer, depth, "index.html");
         try writer.writeAll("\">Coverage Report</a></header>\n");
-        try writeSource(gpa, io, writer, fc, idx);
+        try renderFile(gpa, writer, fc, idx, try sources.text(fc.path));
         try writeFoot(writer);
         try writer.flush();
     }
@@ -191,22 +190,6 @@ fn sortedFiles(gpa: std.mem.Allocator, data: *const coverage.CoverageData) ![]*c
         }
     }.lt);
     return sorted;
-}
-
-fn writeSource(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    writer: *std.Io.Writer,
-    fc: *const coverage.FileCoverage,
-    idx: usize,
-) !void {
-    const source = readSource(gpa, io, fc.path);
-    defer if (source) |s| gpa.free(s);
-    try renderFile(gpa, writer, fc, idx, source);
-}
-
-fn readSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, std.Io.Limit.limited(max_source_bytes)) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -631,8 +614,10 @@ test "html-pages writes deterministic links and rejects an existing output root"
         .files = &files,
         .summary = .{ .lines_found = 3, .lines_hit = 3, .functions_found = 2, .functions_hit = 1 },
     };
-    try writePages(alloc, io, report, &data, src_path);
-    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, io, report, &data, src_path));
+    var sources: Sources = .init(alloc, io);
+    defer sources.deinit();
+    try writePages(alloc, &sources, report, &data, src_path);
+    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, &sources, report, &data, src_path));
 
     const dir = try tmp.dir.openDir(io, "report", .{});
     defer dir.close(io);
@@ -691,7 +676,9 @@ test "html-pages refuses an output symlink" {
         .files = &.{},
         .summary = .{ .lines_found = 0, .lines_hit = 0, .functions_found = 0, .functions_hit = 0 },
     };
-    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, io, report, &data, null));
+    var sources: Sources = .init(alloc, io);
+    defer sources.deinit();
+    try std.testing.expectError(error.PathAlreadyExists, writePages(alloc, &sources, report, &data, null));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/index.html", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/style.css", .{}));
 }

@@ -24,6 +24,7 @@ const build_options = @import("build_options");
 
 const zcov_format = @import("runtime/zcov_format.zig");
 const resolver = @import("dwarf/resolver.zig");
+const Sources = @import("sources.zig").Sources;
 const coverage_mod = @import("coverage.zig");
 const lcov = @import("report/lcov.zig");
 const json = @import("report/json.zig");
@@ -918,7 +919,9 @@ fn checkReportStatus(
 fn analyze(gpa: std.mem.Allocator, io: std.Io, data: *const zcov_format.ZcovData) !resolver.Analysis {
     var unparsed: std.BufSet = .init(gpa);
     defer unparsed.deinit();
-    const analysis = try resolver.analyze(gpa, io, data.bin_path, data.slide, data.pcs, data.counts, &unparsed);
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+    const analysis = try resolver.analyze(gpa, &sources, data.bin_path, data.slide, data.pcs, data.counts, &unparsed);
     check(unparsed.count() == 0, "a source of a test binary does not parse");
     return analysis;
 }
@@ -1634,7 +1637,9 @@ fn checkFunctionCoverage(
     check(contains(output.written(), "\"functions_found\": 2,") and
         contains(output.written(), "\"functions_hit\": 1,"), "JSON reports one of two functions covered");
     output.clearRetainingCapacity();
-    try html.write(gpa, io, &output.writer, &pair_data);
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+    try html.write(gpa, &sources, &output.writer, &pair_data);
     check(contains(output.written(), "1/2 functions"), "HTML reports one of two functions covered");
     check(contains(output.written(), "<code>pair.uncalled</code>") and
         contains(output.written(), "src/pair.zig:5</span>"), "HTML names the uncovered function and its source location");
