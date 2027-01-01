@@ -1003,9 +1003,16 @@ fn checkStaleCaptures(
     check(contains(unparsable.stderr, "math.zig changed after its test binary was built"), "stale: a source that no longer parses must be named");
     // With an older time the edit is missed, and only the parser notices.
     try setModified(io, math, .{ .nanoseconds = built.nanoseconds - std.time.ns_per_s });
-    const unnoticed = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", "--format=lcov", project_arg, captures[2], captures[2] } });
+    const status_path = try std.fs.path.join(arena, &.{ temp_dir, "unparsable.status.json" });
+    const status_arg = try std.fmt.allocPrint(arena, "--status-file={s}", .{status_path});
+    const unnoticed = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", "--format=lcov", status_arg, project_arg, captures[2], captures[2] } });
     check(unnoticed.term == .exited and unnoticed.term.exited == 0, "stale: a source that does not parse must not fail the report");
     check(std.mem.count(u8, unnoticed.stderr, "could not parse") == 1 and contains(unnoticed.stderr, "math.zig' with Zig "), "stale: a source that does not parse must be named once");
+    const status = try readStatus(gpa, io, status_path);
+    defer status.deinit();
+    check(status.value.gaps.len == 2 and status.value.has("unchecked_source"), "stale: a source that does not parse must be in the status file once");
+    const gated = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", "--fail-under=0.1", project_arg, captures[2] } });
+    check(gated.term == .exited and gated.term.exited == 1, "stale: a source that does not parse must fail --fail-under");
 
     try cwd.deleteFile(io, math);
     const gone = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, captures[2] } });

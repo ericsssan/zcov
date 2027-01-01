@@ -158,9 +158,9 @@ for said in '' ' ' 'not json' '{}' '{"version":2,"complete":true,"tests_exit_cod
         fail "exit $status and outputs '$(cat "$tmp/outputs")' with status file: '$said'"
 done
 
-# Another target unmeasured or unchecked: complete=false, or a failure with
+# Another target unmeasured or unchecked, or a source: complete=false, or a failure with
 # fail-under, whether or not any message says so.
-for gap in 'foreign_target lost' 'targets_unchecked unchecked'; do
+for gap in 'foreign_target lost' 'targets_unchecked unchecked' 'unchecked_source unchecked'; do
     # shellcheck disable=SC2086
     STUB_STATUS=$(status_of false 0 $gap)
     run_action ''

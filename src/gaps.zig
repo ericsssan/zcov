@@ -32,6 +32,8 @@ pub const Kind = enum {
     foreign_target,
     /// No coverage data to report.
     no_coverage,
+    /// A source file that does not parse, so what depends on it is not known.
+    unchecked_source,
     /// Tests for another target were not looked for.
     targets_unchecked,
     /// The project directory could not be searched for stray captures.
@@ -49,6 +51,7 @@ pub const Kind = enum {
             .foreign_target,
             .no_coverage,
             => .lost,
+            .unchecked_source,
             .targets_unchecked,
             .strays_unchecked,
             .completeness_unknown,
@@ -131,6 +134,14 @@ test "only an empty list with passing tests is complete" {
             "\"class\":\"lost\",\"detail\":\"test (riscv64-linux-musl)\"}]}\n",
         w.buffered(),
     );
+}
+
+test "a source that does not parse is not lost coverage, and fails a threshold" {
+    var list: List = .init(std.testing.allocator);
+    defer list.deinit();
+    try list.add(.unchecked_source, "a.zig", .{});
+    try std.testing.expectEqual(Class.unchecked, list.items.items[0].class);
+    try std.testing.expectEqual(@as(usize, 1), list.failing());
 }
 
 test "not knowing whether report has every capture does not fail a threshold" {

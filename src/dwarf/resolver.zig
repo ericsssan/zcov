@@ -2574,7 +2574,59 @@ test "a source that does not parse unsettles the lines that only it can show to 
             [_]Verdict{ needs_source, needs_source, needs_source },
             try testVerdicts(3, &two_arms, &table, .{ 0x0c, 0x2c, 0x3c }, path, .{ 1, 2, 2 }, .{ .parses = parses, .inlined = .{ .addr = 0x3c, .line = 2 } }),
         );
+        // The table says line 2 was missed, the increments that one of its
+        // rows ran. That is still enough to unsettle it.
+        const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x20, 0x40 }, path, .{ 1, 2, 2 }, .{ .lines = .{ 1, 2, 2 }, .parses = parses });
+        try std.testing.expectEqual(Verdict.not_settled, got[1]);
     }
+}
+
+test "each reader of a source records one that does not parse" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "fn f(\n) void { if (a) fn() }\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "a.zig", gpa);
+    defer gpa.free(path);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var unparsed: std.BufSet = .init(gpa);
+        defer unparsed.deinit();
+        var copied: CopiedLines = .{ .io = io, .arena = arena, .unparsed = &unparsed };
+        try std.testing.expect(try copied.has(path, 1));
+        try std.testing.expect(unparsed.contains(path));
+    }
+
+    if (!is_0_17) return; // only its line tables are repaired
+    // One function, declared on line 1, whose first row is on line 9.
+    var dwarf: debug.Dwarf = undefined;
+    dwarf.compile_units = .empty;
+    try dwarf.compile_units.append(arena, undefined);
+    const cu = &dwarf.compile_units.items(.compile_unit)[0];
+    cu.comp_dir = null;
+    cu.src_loc_cache = .{
+        .line_table = .{},
+        .directories = &.{.{ .path = "" }},
+        .files = try arena.dupe(@TypeOf(cu.src_loc_cache.?.directories[0]), &.{.{ .path = path }}),
+        .version = 5,
+    };
+    try cu.src_loc_cache.?.line_table.put(arena, 0x10, .{ .line = 9, .column = 0, .file = 0 });
+    cu.funcs = .empty;
+    try cu.funcs.append(arena, undefined);
+    cu.funcs.items[0].decl_line = 1;
+    cu.funcs_start = @fromBackingInt(0);
+    cu.funcs_by_pc = .empty;
+    try cu.funcs_by_pc.append(arena, .{ .low_pc = 0x10, .high_pc = 0x20, .func = @fromBackingInt(0) });
+    var unparsed: std.BufSet = .init(gpa);
+    defer unparsed.deinit();
+    var files: BodyLines = .empty;
+    try repairDwarf(arena, gpa, io, &dwarf, &files, &unparsed);
+    try std.testing.expect(unparsed.contains(path));
+    try std.testing.expectEqual(1, cu.src_loc_cache.?.line_table.values()[0].line);
 }
 
 test "a function starts on its declaration when its source does not parse" {
