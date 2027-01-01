@@ -333,6 +333,8 @@ const AttributionInput = struct {
     counts: []const u8,
     blocks: []const ResolvedLocation,
     slide: i64,
+    /// The lines found are not reported as run, they only unsettle misses.
+    only_unsettles: bool = false,
 };
 
 /// The lines that ran, and the rows of every line that has a verdict. Each line
@@ -415,7 +417,7 @@ fn attribute(
             try hit_rows.append(allocator, @intCast(i));
         }
         const owned = try list.toOwnedSlice(allocator);
-        const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states };
+        const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states, .only_unsettles = in.only_unsettles };
         break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, in.blocks, in.counts, entries.items, doubt);
     };
     errdefer freeLocations(allocator, hits);
@@ -455,7 +457,9 @@ fn hitsByIncrement(
     var result = try flow.analyze(allocator, image, probes);
     defer result.deinit(allocator);
     if (!result.followed) return allocator.alloc(ResolvedLocation, 0);
-    const attributed = try attribute(allocator, io, info, in, result);
+    var second = in;
+    second.only_unsettles = true;
+    const attributed = try attribute(allocator, io, info, second, result);
     allocator.free(attributed.states);
     return attributed.hits;
 }
@@ -1094,6 +1098,9 @@ const Doubt = struct {
     rows: []const u32,
     doubted: []const bool,
     states: []RowState,
+    /// See `AttributionInput`. A row that nothing shows to have run or not is
+    /// kept then, or its line would stay missed.
+    only_unsettles: bool = false,
 };
 
 /// Withdraw covered claims that the evidence does not actually reach.
@@ -1278,7 +1285,7 @@ fn dropUnprovenBranches(
                     any = true;
                 }
                 if (ran and first_ran) break :inside true;
-                unsure = if (any) after and (ran or !counted) else skipped;
+                unsure = if (any) after and (ran or !counted) else skipped and !doubt.only_unsettles;
                 break :inside !any or unsure;
             }
             const pts = points.get(loc.file) orelse break :inside false;
@@ -1878,16 +1885,19 @@ test "repairRows leaves a function that starts with code alone" {
 }
 
 const Verdict = enum { run, missed, not_settled };
+const TestCounter = struct { pc: u64, count: u8 };
 
 /// Runs `judgeLines` over one AArch64 function at address 0 whose counters
 /// start at 0x1000, and returns the verdict on each row's line. Row `i` is
-/// line `i + 1`.
+/// line `i + 1` of `file`.
 fn testVerdicts(
     comptime rows: usize,
     words: []const u32,
     /// Per counter: the address the compiler's table gives it, and its value.
-    table: []const struct { pc: u64, count: u8 },
+    table: []const TestCounter,
     row_addrs: [rows]u64,
+    file: []const u8,
+    columns: [rows]u32,
 ) ![rows]Verdict {
     const a = std.testing.allocator;
     const code = try a.alloc(u8, words.len * 4);
@@ -1907,6 +1917,9 @@ fn testVerdicts(
         count.* = t.count;
         pr.* = .{ .addr = t.pc, .executed = t.count != 0 };
     }
+    const blocks = try a.alloc(ResolvedLocation, table.len); // no lines known
+    defer a.free(blocks);
+    @memset(blocks, .{ .file = "", .line = 0, .column = 0 });
     std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
     var by_table = try flow.analyze(a, image, probes);
     defer by_table.deinit(a);
@@ -1914,10 +1927,13 @@ fn testVerdicts(
     var keys: [rows]AddrKey = undefined;
     for (row_addrs, &keys) |addr, *k| k.* = .{ .obj = 0, .addr = addr };
     var coverable = try a.alloc(ResolvedLocation, rows);
-    for (coverable, 1..) |*row, line| row.* = .{ .file = "", .line = @intCast(line), .column = 1 };
+    for (coverable, columns, 1..) |*row, column, line| row.* = .{ .file = try a.dupe(u8, file), .line = @intCast(line), .column = column };
     defer freeLocations(a, coverable);
     var unsettled: std.ArrayList(ResolvedLocation) = .empty;
-    defer unsettled.deinit(a);
+    defer {
+        for (unsettled.items) |loc| a.free(loc.file);
+        unsettled.deinit(a);
+    }
 
     // No debug info: only inlined calls are looked up in it.
     var elf: debug.ElfFile = undefined;
@@ -1933,7 +1949,7 @@ fn testVerdicts(
         .coverable_keys = &keys,
         .block_pcs = pcs,
         .counts = counts,
-        .blocks = &.{},
+        .blocks = blocks,
         .slide = 0,
     }, by_table, &unsettled);
     coverable = lines.coverable;
@@ -1950,10 +1966,10 @@ fn testVerdicts(
     return verdicts;
 }
 
-test "a missed line that an increment shows was reached is not settled" {
-    // The success path ran and no exit did. The table puts the first exit's
-    // counter in the success path, so the code after it looks missed.
-    const got = try testVerdicts(3, &.{
+/// The success path ran and no exit did. The table puts the first exit's
+/// counter in the success path, so the code after it looks missed.
+const misplaced_exit = struct {
+    const words = [_]u32{
         0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
         0x3500_00C8, //                           0x0c cbnz w8, 0x24
         0x3500_0128, //                           0x10 cbnz w8, 0x34
@@ -1963,15 +1979,39 @@ test "a missed line that an increment shows was reached is not settled" {
         0xD65F_03C0, //                           0x30 ret
         0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x34 second exit: counter 3
         0xD65F_03C0, //                           0x40 ret
-    }, &.{
+    };
+    const table = [_]TestCounter{
         .{ .pc = 0x00, .count = 1 },
         .{ .pc = 0x14, .count = 1 },
         .{ .pc = 0x1c, .count = 0 },
         .{ .pc = 0x34, .count = 0 },
-    }, .{ 0x0c, 0x20, 0x40 });
+    };
+};
+
+test "a missed line that an increment shows was reached is not settled" {
+    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x20, 0x40 }, "", .{ 1, 1, 1 });
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expectEqual(Verdict.not_settled, got[1]);
     try std.testing.expectEqual(Verdict.missed, got[2]);
+}
+
+test "a missed line stays not settled in a body with only a skipped operand for a counter" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data =
+        \\fn f() void { while (c()) {
+        \\    x = a or b;
+        \\    g(x);
+        \\} }
+    });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    // The success path is the body, the second exit the right side of the `or`.
+    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x40, 0x20 }, path, .{ 22, 14, 5 });
+    try std.testing.expectEqual(Verdict.run, got[0]);
+    try std.testing.expectEqual(Verdict.missed, got[1]);
+    try std.testing.expectEqual(Verdict.not_settled, got[2]);
 }
 
 test "a line that never ran is not run where a jump table's edge is unknown" {
@@ -1995,7 +2035,7 @@ test "a line that never ran is not run where a jump table's edge is unknown" {
         .{ .pc = 0x20, .count = 0 },
         .{ .pc = 0x2c, .count = 1 },
         .{ .pc = 0x40, .count = 0 },
-    }, .{ 0x0c, 0x34 });
+    }, .{ 0x0c, 0x34 }, "", .{ 1, 1 });
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expect(got[1] != .run);
 }
