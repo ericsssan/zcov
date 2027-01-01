@@ -22,8 +22,8 @@ FUNCTIONS = 150
 # Per platform and seed: the lines that ran and are reported run, the others
 # being not settled, and the lines that never ran and are reported run.
 RECORDED = {
-    'Darwin arm64': {1: (1461, 22), 2: (1603, 14), 3: (1654, 18)},
-    'Linux x86_64': {1: (1461, 22), 2: (1606, 14), 3: (1653, 18)},
+    'Darwin arm64': {1: (1459, 22), 2: (1598, 14), 3: (1646, 18)},
+    'Linux x86_64': {1: (1459, 22), 2: (1601, 14), 3: (1645, 18)},
 }
 
 HEAD = '''const std = @import("std");

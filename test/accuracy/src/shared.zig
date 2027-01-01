@@ -242,13 +242,14 @@ pub fn lastElseSkipped(n: u32) void {
     } else put(3); //@M
 }
 
-// The counter of a skipped operand says nothing about the prong it is in.
+// The counter of a skipped operand says nothing about the prong it is in, and
+// the prong has no other.
 pub fn operandFirst(s: *const Triple, n: u32) bool {
     var ok = false; //@H
     switch (n) { //@H
         0 => {
-            ok = s.x == 0 or s.y == 0; //@H
-            put(1); //@H
+            ok = s.x == 0 or s.y == 0; //@U
+            put(1); //@U
         },
         else => put(2), //@M
     }
@@ -267,8 +268,8 @@ pub fn operandBraces(s: *const Triple, n: u32) bool {
     var ok = false; //@H
     switch (n) { //@H
         0 => {
-            ok = s.x == 0 or (Flag{ .on = s.y == 0 }).get(); //@H
-            put(1); //@H
+            ok = s.x == 0 or (Flag{ .on = s.y == 0 }).get(); //@U
+            put(1); //@U
         },
         else => {
             put(2); //@M
@@ -277,9 +278,9 @@ pub fn operandBraces(s: *const Triple, n: u32) bool {
     switch (n) { //@H
         0 => {
             // zig fmt: off
-            ok = s.x == 0 or blk: { put(3); break :blk Flag.get(.{ .on = s.y == 0 }); }; //@H
+            ok = s.x == 0 or blk: { put(3); break :blk Flag.get(.{ .on = s.y == 0 }); }; //@U
             // zig fmt: on
-            put(4); //@H
+            put(4); //@U
         },
         else => {
             put(5); //@M

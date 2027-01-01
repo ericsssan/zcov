@@ -778,6 +778,9 @@ test "markNested: braces in the right side of `or` do not end it, a comma after 
         \\    x = a or switch (n) { 1 => h(b), 2 => h(a) };
         \\    x = .{ .a = a or b, .b = g(5) };
         \\    g(6);
+        \\    g(a or b, h(b));
+        \\    x = a or b
+        \\        or h(b);
         \\}
     ;
     const ps = [_]Pos{
@@ -790,6 +793,8 @@ test "markNested: braces in the right side of `or` do not end it, a comma after 
         .{ .line = 5, .column = 43 }, // the one after it
         .{ .line = 6, .column = 30 }, // the next field
         .{ .line = 7, .column = 5 }, // the next statement
+        .{ .line = 8, .column = 15 }, // past a comma in parentheses
+        .{ .line = 10, .column = 12 }, // the operand of the second `or`
     };
     var got: [ps.len]Place = undefined;
     markNested(src, &ps, &got);
@@ -797,7 +802,22 @@ test "markNested: braces in the right side of `or` do not end it, a comma after 
         .{ .operand = 2 }, .{ .operand = 2 }, .{ .operand = 3 },
         .{ .operand = 4 }, .entry,            .{ .operand = 5 },
         .{ .operand = 5 }, .entry,            .entry,
+        .{ .operand = 8 }, .{ .operand = 9 },
     }, &got);
+}
+
+test "markNested: operators nested deeper than it keeps count for the last one kept" {
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (0..40) |_| try w.writeAll("x = a or z: {\n");
+    try w.writeAll("g(1);\n");
+    for (0..40) |_| try w.writeAll("};\n");
+    try w.writeAll("g(2);\n\x00");
+    const src = buf[0 .. w.end - 1 :0];
+    const ps = [_]Pos{ .{ .line = 41, .column = 1 }, .{ .line = 82, .column = 1 } };
+    var got: [ps.len]Place = undefined;
+    markNested(src, &ps, &got);
+    try std.testing.expectEqualSlices(Place, &.{ .{ .operand = 32 }, .entry }, &got);
 }
 
 test "a span knows the column of its closing brace" {

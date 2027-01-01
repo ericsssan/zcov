@@ -1243,6 +1243,7 @@ fn dropUnprovenBranches(
                 // ran, and the row belongs to the code that follows it.
                 const es = entry_map.get(loc.file) orelse break :inside true;
                 var any = false;
+                var skipped = false;
                 // When the body before the brace never ran, what is past the
                 // brace is judged by its own counters. The code after the whole
                 // statement can carry that line too, so the first counter past
@@ -1264,16 +1265,20 @@ fn dropUnprovenBranches(
                     if (!e.opens) continue;
                     const s = branches.innermost(file_spans, e.line) orelse continue;
                     if (s.start_line != body.start_line or s.end_line != body.end_line) continue;
-                    if (e.operator > s.start_line) continue;
                     // A body's entry counter sits on its first statement. One
                     // further in belongs to code after an early exit, such as
                     // the rest of a prong whose first statement is a guard.
                     if (s.first_line != 0 and e.line > s.first_line) continue;
+                    // With no other entry, nothing shows that the body ran.
+                    if (e.operator > s.start_line) {
+                        skipped = true;
+                        continue;
+                    }
                     if (e.executed) break :inside true;
                     any = true;
                 }
                 if (ran and first_ran) break :inside true;
-                unsure = any and after and (ran or !counted);
+                unsure = if (any) after and (ran or !counted) else skipped;
                 break :inside !any or unsure;
             }
             const pts = points.get(loc.file) orelse break :inside false;
@@ -2049,7 +2054,7 @@ test "the counter of an operand that did not run is not its body's entry" {
         \\    }
         \\}
     ;
-    try std.testing.expectEqual(.run, try testRow(src, 5, 13, &.{.{ 4, 20, false }}));
+    try std.testing.expectEqual(.not_settled, try testRow(src, 5, 13, &.{.{ 4, 20, false }}));
     try std.testing.expectEqual(.run, try testRow(src, 5, 13, &.{ .{ 4, 20, true }, .{ 4, 15, false } }));
     try std.testing.expectEqual(.missed, try testRow(src, 5, 13, &.{.{ 4, 15, false }}));
 }
@@ -2073,10 +2078,33 @@ test "a body in an operand that did not run has its entry there" {
         \\}
     ;
     const skipped = .{ 6, 21, false };
-    try std.testing.expectEqual(.run, try testRow(src, 11, 13, &.{ .{ 4, 20, false }, skipped }));
+    try std.testing.expectEqual(.not_settled, try testRow(src, 11, 13, &.{ .{ 4, 20, false }, skipped }));
     try std.testing.expectEqual(.missed, try testRow(src, 7, 21, &.{ .{ 4, 20, false }, skipped }));
     // The right side of the `or` inside is not the entry of that body either.
-    try std.testing.expectEqual(.run, try testRow(src, 7, 21, &.{ .{ 4, 20, false }, .{ 6, 28, false } }));
+    try std.testing.expectEqual(.not_settled, try testRow(src, 7, 21, &.{ .{ 4, 20, false }, .{ 6, 28, false } }));
+    // A body that starts on the line of the operator is in the operand too.
+    const one_line =
+        \\fn f(a: bool, b: bool) void {
+        \\    if (b) {
+        \\        g(a or blk: { if (b) {
+        \\            g(true);
+        \\            g(b);
+        \\        } break :blk b; });
+        \\    }
+        \\}
+    ;
+    try std.testing.expectEqual(.missed, try testRow(one_line, 5, 13, &.{ .{ 3, 16, false }, .{ 4, 13, false } }));
+}
+
+test "a loop body with only skipped operands for counters is not settled" {
+    // The counters of two loops that never ran.
+    inline for (.{ "a or (S{ .a = b, .b = a }).get(b) or ask(b)", "(S{ .a = a, .b = b }).a or ask(b) or ask(a)" }) |first| {
+        const src = "fn f(n: u64, a: bool, b: bool) void {\n    for (0..n) |j| {\n        const v = " ++ first ++
+            ";\n        g(v);\n        g(j);\n    }\n    if (n == 3) {\n        g(a);\n    }\n}\n";
+        for ([_]u32{ 3, 4, 5 }) |line| {
+            try std.testing.expectEqual(.not_settled, try testRow(src, line, 9, &.{ .{ 3, 49, false }, .{ 3, 59, false }, .{ 7, 9, true }, .{ 8, 11, false } }));
+        }
+    }
 }
 
 test "countLines counts a final line without a newline" {
