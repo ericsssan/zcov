@@ -32,7 +32,7 @@ pub const Kind = enum {
     foreign_target,
     /// No coverage data to report.
     no_coverage,
-    /// A source file that does not parse, so what depends on it is not known.
+    /// A source file that cannot be read or does not parse, so what depends on it is not known.
     unchecked_source,
     /// Tests for another target were not looked for.
     targets_unchecked,

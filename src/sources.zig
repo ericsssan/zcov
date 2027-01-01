@@ -176,6 +176,26 @@ pub fn testIo(comptime reason: std.Io.Dir.StatFileError) std.Io {
     return .{ .userdata = std.testing.io.userdata, .vtable = &S.vtable };
 }
 
+/// Fails one allocation, unlike `std.testing.FailingAllocator`, which fails every
+/// later one too: then going on after the first is not noticed.
+pub const TestAllocator = struct {
+    gpa: std.mem.Allocator,
+    child: std.mem.Allocator = undefined,
+    fail_at: ?usize = null,
+    /// Of each allocation. None is resized, so that they are the same each time.
+    sizes: std.ArrayList(usize) = .empty,
+
+    pub fn allocator(self: *TestAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = std.mem.Allocator.noFree } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *TestAllocator = @ptrCast(@alignCast(ctx));
+        self.sizes.append(self.gpa, len) catch return null;
+        return if (self.fail_at == self.sizes.items.len - 1) null else self.child.rawAlloc(len, alignment, ret_addr);
+    }
+};
+
 test "what the system is short of is not the source's fault" {
     inline for (.{ error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources }) |reason| {
         var sources: Sources = .init(std.testing.allocator, testIo(reason));

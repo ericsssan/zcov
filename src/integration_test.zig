@@ -24,7 +24,9 @@ const build_options = @import("build_options");
 
 const zcov_format = @import("runtime/zcov_format.zig");
 const resolver = @import("dwarf/resolver.zig");
+const cfg_binary = @import("cfg/binary.zig");
 const Sources = @import("sources.zig").Sources;
+const TestAllocator = @import("sources.zig").TestAllocator;
 const coverage_mod = @import("coverage.zig");
 const lcov = @import("report/lcov.zig");
 const json = @import("report/json.zig");
@@ -1126,6 +1128,26 @@ fn checkGeneratedSources(
                 const gone = try std.process.run(arena, io, .{ .argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", project_arg, "--exclude-tests" }, captures }) });
                 check(gone.term == .exited and gone.term.exited == 125, "generated: --exclude-tests must stop at a source that is gone");
                 check(contains(gone.stderr, try std.fmt.allocPrint(arena, "cannot read '{s}'", .{real})), "generated: the source that is gone must be named");
+
+                // Without --exclude-tests there is a report, where nothing of it is
+                // run. It is named once, and only where the report has the file.
+                const named = try std.fmt.allocPrint(arena, "cannot read '{s}' (not found)", .{real});
+                for ([_]bool{ true, false }) |kept| {
+                    const report = try std.fmt.allocPrint(arena, "{s}.lcov", .{project});
+                    const status = try std.fmt.allocPrint(arena, "{s}-gone-{}.json", .{ project, kept });
+                    const gone_argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", project_arg, "--format=lcov", if (kept) "--exclude=/none/" else "--exclude=/gen.zig", try std.fmt.allocPrint(arena, "--output={s}", .{report}), try std.fmt.allocPrint(arena, "--status-file={s}", .{status}) }, captures });
+                    const made = try std.process.run(arena, io, .{ .argv = gone_argv });
+                    check(made.term == .exited and made.term.exited == 0, "generated: a source that is gone must not fail the report");
+                    check(std.mem.count(u8, made.stderr, named) == @intFromBool(kept), "generated: a source that is gone must be named once, if it is in the report");
+                    const parsed = try readStatus(gpa, io, status);
+                    defer parsed.deinit();
+                    check(parsed.value.has("unchecked_source") == kept, "generated: a source that is gone must be in the status file, if it is in the report");
+                    var files = std.mem.splitSequence(u8, try cwd.readFileAlloc(io, report, arena, .limited(1 << 20)), "SF:");
+                    while (files.next()) |file| if (contains(file, "/gen.zig\n")) {
+                        var lines = std.mem.splitScalar(u8, file, '\n');
+                        while (lines.next()) |line| check(!std.mem.startsWith(u8, line, "DA:") or std.mem.endsWith(u8, line, ",0"), "generated: no line of a source that is gone may be run");
+                    };
+                }
                 continue;
             }
             // The test run is cached, but the source is written again.
@@ -1901,6 +1923,7 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
         for (a.hits) |loc| if (loc.line != 0) try cov.recordHit(loc.file, loc.line);
         for (a.unsettled) |loc| try cov.recordUnsettled(loc.file, loc.line);
     }
+    if (cpu == null and std.mem.eql(u8, mode, "Debug")) try checkOutOfMemory(gpa, io, files[0]);
     if (cpu == null) {
         // tryErr's lines after the failing `try` cannot be settled: they are
         // left out, and counted as such rather than silently dropped.
@@ -1908,6 +1931,23 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
         defer probe.deinit();
         check(probe.summary.lines_unsettled > 0, "test/accuracy: no line was counted as not settled");
     }
+
+    // The same again, as if no source could be read.
+    var without = coverage_mod.Builder.init(gpa);
+    defer without.deinit();
+    if (cpu == null) for (files) |path| {
+        var d = try zcov_format.read(gpa, io, path);
+        defer d.deinit();
+        var unparsed: std.BufSet = .init(gpa);
+        defer unparsed.deinit();
+        var sources: Sources = .init(gpa, io);
+        defer sources.deinit();
+        var it = cov.file_map.keyIterator();
+        while (it.next()) |key| try sources.files.put(sources.arena.allocator(), key.*, .{ .unreadable = error.AccessDenied });
+        var a = try resolver.analyze(gpa, &sources, d.bin_path, d.slide, d.pcs, d.counts, &unparsed);
+        defer a.deinit();
+        for (a.hits) |loc| if (loc.line != 0) try without.recordHit(loc.file, loc.line);
+    };
 
     var judged: usize = 0;
     var failures: usize = 0;
@@ -1924,6 +1964,8 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
             fail("an accuracy source is missing from the report");
         };
         const lines = cov.file_map.get(key).?;
+        const lines_without: std.AutoHashMapUnmanaged(u32, u32) = without.file_map.get(key) orelse .empty;
+        check(lines_without.count() == 0 or std.mem.eql(u8, mode, "Debug"), "test/accuracy: a line of an optimised build is run without its source");
         var it = std.mem.splitScalar(u8, src, '\n');
         var n: u32 = 0;
         while (it.next()) |text| {
@@ -1936,6 +1978,10 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
             const want_listed = std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \r"), "//@X");
             if (!want_hit and !want_miss and !want_unmissed and !want_listed) continue;
             const hits = lines.get(n) orelse 0;
+            if ((want_miss or want_listed) and lines_without.contains(n)) {
+                std.debug.print("  {s}:{d} never ran but is reported hit without its source: {s}\n", .{ rel, n, std.mem.trim(u8, text, " ") });
+                failures += 1;
+            }
             // An optimised build folds or drops some lines, and the analysis
             // leaves out what it cannot settle; there only a wrong verdict
             // counts. A Debug build must report every line that ran.
@@ -1957,6 +2003,56 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
     check(failures == 0, "test/accuracy lines are reported wrongly (listed above)");
     check(judged > 0, "test/accuracy has no marked lines");
     return judged;
+}
+
+/// Fail one allocation of an analysis, at several places: it must fail then, not
+/// take what it could not work out for something that is not there.
+fn checkOutOfMemory(gpa: std.mem.Allocator, io: std.Io, zcov_path: []const u8) !void {
+    var d = try zcov_format.read(gpa, io, zcov_path);
+    defer d.deinit();
+    const binary = try std.Io.Dir.cwd().readFileAlloc(io, d.bin_path, gpa, .limited(1 << 30));
+    defer gpa.free(binary);
+
+    // What decoding the binary asks for tells where the analysis does that.
+    var all: TestAllocator = .{ .gpa = gpa };
+    defer all.sizes.deinit(gpa);
+    try std.testing.expectEqual(null, try analyzeWith(gpa, io, &d, &all));
+    var decoding: TestAllocator = .{ .gpa = gpa };
+    defer decoding.sizes.deinit(gpa);
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        decoding.child = arena.allocator();
+        _ = try cfg_binary.load(decoding.allocator(), binary);
+    }
+    const sizes = decoding.sizes.items[0..@min(decoding.sizes.items.len, 20)];
+    const decode = std.mem.find(usize, all.sizes.items, sizes) orelse fail("out of memory: the analysis does not decode the binary");
+
+    const samples = 8;
+    for (0..samples + 1) |n| {
+        const index = if (n == samples) decode else all.sizes.items.len * n / samples;
+        var failing: TestAllocator = .{ .gpa = gpa, .fail_at = index };
+        defer failing.sizes.deinit(gpa);
+        const got = try analyzeWith(gpa, io, &d, &failing);
+        if (got == null or got.? != error.OutOfMemory) {
+            std.debug.print("  allocation {d} of {d} failed, and the analysis ended with {?}\n", .{ index, all.sizes.items.len, got });
+            fail("out of memory: an analysis that runs out of memory must fail");
+        }
+    }
+    std.debug.print("PASS an analysis that runs out of memory fails ({d} allocations)\n", .{all.sizes.items.len});
+}
+
+/// The error that analysing `d` ends with, if any.
+fn analyzeWith(gpa: std.mem.Allocator, io: std.Io, d: *const zcov_format.ZcovData, allocator: *TestAllocator) !?anyerror {
+    var arena: std.heap.ArenaAllocator = .init(gpa); // an analysis that fails may not free everything
+    defer arena.deinit();
+    allocator.child = arena.allocator();
+    var unparsed: std.BufSet = .init(gpa);
+    defer unparsed.deinit();
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+    _ = resolver.analyze(allocator.allocator(), &sources, d.bin_path, d.slide, d.pcs, d.counts, &unparsed) catch |err| return @as(?anyerror, err);
+    return null;
 }
 
 // ---------------------------------------------------------------------------

@@ -597,6 +597,7 @@ fn generateReport(
     var warnings: std.Io.Writer.Allocating = .init(gpa);
     defer warnings.deinit();
     try noteUnparsed(&warnings.writer, missing, filter, &unparsed);
+    try noteUnreadable(&warnings.writer, missing, filter, &builder);
     std.debug.print("{s}", .{warnings.written()});
 
     const left_out = for (missing.items.items) |gap| {
@@ -900,6 +901,37 @@ fn noteUnparsed(w: *std.Io.Writer, missing: *gaps.List, filter: PathFilter, unpa
     }
 }
 
+/// Warn about each source in the report that cannot be read, and record the gap.
+/// Only those with a line that it changes: one that runs, or is not settled.
+fn noteUnreadable(w: *std.Io.Writer, missing: *gaps.List, filter: PathFilter, builder: *const coverage.Builder) !void {
+    var it = filter.sources.?.files.iterator();
+    while (it.next()) |source| {
+        const path = source.key_ptr.*;
+        const reason = switch (source.value_ptr.*) {
+            .text => continue,
+            .unreadable => |err| switch (err) {
+                error.FileNotFound => "not found",
+                error.AccessDenied, error.PermissionDenied => "no permission",
+                error.StreamTooLong => std.fmt.comptimePrint("larger than {d} MB", .{Sources.limit >> 20}),
+                error.NotRegularFile => "not a regular file",
+                else => @errorName(err),
+            },
+        };
+        if (!filter.accept(path)) continue;
+        const ran = if (builder.file_map.get(path)) |lines| ran: {
+            var counts = lines.valueIterator();
+            while (counts.next()) |count| if (count.* != 0) break :ran true;
+            break :ran false;
+        } else false;
+        if (!ran and !builder.unsettled_map.contains(path)) continue;
+        try missing.add(.unchecked_source, "{s}: {s}", .{ path, reason });
+        try w.print(
+            "zig-cov: warning: cannot read '{s}' ({s}); its lines that would read as run are left out as not settled, except calls that inlined code shows to have run\n",
+            .{ path, reason },
+        );
+    }
+}
+
 test "a source that does not parse is named and recorded once, if it is in the report" {
     const gpa = std.testing.allocator;
     var unparsed: std.BufSet = .init(gpa);
@@ -917,6 +949,54 @@ test "a source that does not parse is named and recorded once, if it is in the r
     try std.testing.expectEqual(1, missing.items.items.len);
     try std.testing.expectEqual(gaps.Kind.unchecked_source, missing.items.items[0].kind);
     try std.testing.expectEqualStrings("/p/src/a.zig", missing.items.items[0].detail);
+}
+
+test "a source that cannot be read is named with the reason, if the report has a line that depends on it" {
+    const gpa = std.testing.allocator;
+    var sources: Sources = .init(gpa, std.testing.io);
+    defer sources.deinit();
+    var builder: coverage.Builder = .init(gpa);
+    defer builder.deinit();
+    const Case = struct { path: []const u8, file: Sources.File, line: enum { run, missed, not_settled, none } = .not_settled, reason: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .path = "/p/src/gone.zig", .file = .{ .unreadable = error.FileNotFound }, .reason = "not found" },
+        .{ .path = "/p/src/access.zig", .file = .{ .unreadable = error.AccessDenied }, .reason = "no permission" },
+        .{ .path = "/p/src/permission.zig", .file = .{ .unreadable = error.PermissionDenied }, .reason = "no permission" },
+        .{ .path = "/p/src/large.zig", .file = .{ .unreadable = error.StreamTooLong }, .reason = "larger than 64 MB" },
+        .{ .path = "/p/src/pipe.zig", .file = .{ .unreadable = error.NotRegularFile }, .reason = "not a regular file" },
+        .{ .path = "/p/src/other.zig", .file = .{ .unreadable = error.InputOutput }, .reason = "InputOutput" },
+        // Only calls are left.
+        .{ .path = "/p/src/calls.zig", .file = .{ .unreadable = error.FileNotFound }, .line = .run, .reason = "not found" },
+        // Nothing depends on these.
+        .{ .path = "/p/src/missed.zig", .file = .{ .unreadable = error.FileNotFound }, .line = .missed },
+        .{ .path = "/p/src/none.zig", .file = .{ .unreadable = error.FileNotFound }, .line = .none },
+        .{ .path = "/p/src/read.zig", .file = .{ .text = "" } },
+        .{ .path = "/p/dep/outside.zig", .file = .{ .unreadable = error.FileNotFound }, .line = .run },
+    }) |case| {
+        try sources.files.put(sources.arena.allocator(), case.path, case.file);
+        switch (case.line) {
+            .run => try builder.recordHit(case.path, 1),
+            .missed => try builder.recordCoverable(case.path, 1),
+            .not_settled => try builder.recordUnsettled(case.path, 1),
+            .none => {},
+        }
+        var missing: gaps.List = .init(gpa);
+        defer missing.deinit();
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try noteUnreadable(&w.writer, &missing, .{ .project_prefix = null, .include = &.{"src/"}, .exclude = &.{}, .sources = &sources }, &builder);
+        if (case.reason) |reason| {
+            var buf: [256]u8 = undefined;
+            try std.testing.expect(std.mem.indexOf(u8, w.written(), try std.fmt.bufPrint(&buf, "cannot read '{s}' ({s});", .{ case.path, reason })) != null);
+            try std.testing.expectEqual(1, missing.items.items.len);
+            try std.testing.expectEqual(gaps.Kind.unchecked_source, missing.items.items[0].kind);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{s}: {s}", .{ case.path, reason }), missing.items.items[0].detail);
+        } else {
+            try std.testing.expectEqualStrings("", w.written());
+            try std.testing.expectEqual(0, missing.items.items.len);
+        }
+        _ = sources.files.remove(case.path);
+    }
 }
 
 /// Feed one capture's resolved records to `builder`, leaving out what `filter`
