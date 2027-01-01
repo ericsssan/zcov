@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request cancels the run of the one before. Other runs have a
+# group of their own, so nothing cancels them.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Test (${{ matrix.os }}, Zig ${{ matrix.zig }})
@@ -30,11 +36,7 @@ jobs:
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ matrix.zig }}
-          # Disable cross-run caching: the integration test bakes ephemeral
-          # per-run paths (e.g. the zig executable path) into a compiled binary,
-          # and restoring a stale .zig-cache across runs makes those paths point
-          # at directories that no longer exist. The project is tiny, so building
-          # fresh each run costs little and removes a class of CI heisenbugs.
+          # As in the integration job.
           use-cache: false
 
       - name: Build
@@ -54,9 +56,10 @@ jobs:
 
       # 32-bit targets: full cross-build; the runtime tests run under QEMU below.
       - name: Cross-build (32-bit)
+        # Not into zig-out, whose zig-cov the steps below run.
         run: |
-          zig build -Dtarget=x86-linux-musl
-          zig build -Dtarget=arm-linux-musleabihf
+          zig build -Dtarget=x86-linux-musl --prefix "$RUNNER_TEMP/x86"
+          zig build -Dtarget=arm-linux-musleabihf --prefix "$RUNNER_TEMP/arm"
 
       # Runs the runtime tests on 32-bit x86 and arm under qemu-user. The
       # statx-unavailable test drives the fstatat64 fallback, whose struct
@@ -70,9 +73,6 @@ jobs:
 
       - name: Bench
         run: zig build bench
-
-      - name: Integration test
-        run: zig build itest
 
       # A ReleaseSafe zig-cov, because a Debug one takes minutes here.
       - name: Check generated programs
@@ -102,6 +102,36 @@ jobs:
           # Coverage reporting must never be the reason a build goes red; the
           # upload is informational. (Also the default, set explicitly.)
           fail_ci_if_error: false
+
+  integration:
+    name: Integration (Zig ${{ matrix.zig }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # As in the test job.
+        zig: [0.17.1, 0.18.0-dev.1708+99ab0934a]
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Zig ${{ matrix.zig }}
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ matrix.zig }}
+          # Disable cross-run caching: the integration test bakes ephemeral
+          # per-run paths (e.g. the zig executable path) into a compiled binary,
+          # and restoring a stale .zig-cache across runs makes those paths point
+          # at directories that no longer exist. The project is tiny, so building
+          # fresh each run costs little and removes a class of CI heisenbugs.
+          use-cache: false
+
+      # A Debug zig-cov takes most of an hour here; integration-debug.yml runs
+      # the test with one every week.
+      - name: Integration test
+        run: zig build itest -Doptimize=ReleaseSafe
 
   nix:
     name: Nix package

@@ -440,8 +440,10 @@ fn statId(dirfd: std.c.fd_t, path: [*:0]const u8, of_fd: bool) StatResult {
 /// usable statx is unsupported and writes fail.
 fn newfstatatId(dirfd: std.c.fd_t, path: [*:0]const u8, flags: u32) StatResult {
     const Layout = struct { nr: linux.SYS, ino_off: usize };
-    const layout: Layout = comptime switch (builtin.cpu.arch) {
-        .x86_64, .aarch64, .aarch64_be, .riscv64, .loongarch64, .powerpc64, .powerpc64le, .s390x => .{
+    const arch = builtin.cpu.arch;
+    // Zig versions differ in the name of big-endian aarch64.
+    const layout: Layout = comptime switch (if (arch.family() == .aarch64) .aarch64 else arch) {
+        .x86_64, .aarch64, .riscv64, .loongarch64, .powerpc64, .powerpc64le, .s390x => .{
             .nr = if (@hasField(linux.SYS, "newfstatat")) linux.SYS.newfstatat else linux.SYS.fstatat,
             .ino_off = 8,
         },
