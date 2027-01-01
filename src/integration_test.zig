@@ -1023,6 +1023,19 @@ fn checkStaleCaptures(
     std.debug.print("PASS report leaves out captures from another build, and merges those of this one\n", .{});
 }
 
+/// The gen.zig in the cache at `dir`.
+fn findGenerated(arena: std.mem.Allocator, io: std.Io, dir: []const u8) ![]const u8 {
+    const outputs = try std.fs.path.join(arena, &.{ dir, "o" });
+    var o = try std.Io.Dir.openDirAbsolute(io, outputs, .{ .iterate = true });
+    defer o.close(io);
+    var it = o.iterate();
+    while (try it.next(io)) |entry| {
+        const path = try std.fs.path.join(arena, &.{ outputs, entry.name, "gen.zig" });
+        if (std.Io.Dir.cwd().access(io, path, .{})) return path else |_| {}
+    }
+    return error.FileNotFound;
+}
+
 /// `report` straight after the tests of a project with generated sources, with
 /// its cache inside it, then with one of the sources written again by a build.
 fn checkGeneratedSources(
@@ -1059,6 +1072,13 @@ fn checkGeneratedSources(
             check(!contains(result.stderr, "leaving out"), "generated: nothing of a fresh run may be left out");
 
             if (!std.mem.eql(u8, tag, "writing")) {
+                // Another build's file where the debug info puts gen.zig. It is
+                // not what was compiled, and has no line 5.
+                const real = try findGenerated(arena, io, try std.fs.path.join(arena, &.{ project, cache }));
+                const wrong = try std.fs.path.join(arena, &.{ project, "src", real[project.len + 1 ..] });
+                try cwd.createDirPath(io, std.fs.path.dirname(wrong).?);
+                try cwd.writeFile(io, .{ .sub_path = wrong, .data = "pub fn two() u32 {\n" });
+
                 // The debug info puts gen.zig in a cache in src/ and in lib/. Either
                 // path decides for the whole file, whichever capture is first.
                 const options = [_][]const u8{ "--exclude-tests", "--include=/src/", "--include=/lib/", "--exclude=/src/", "--exclude=/lib/" };
@@ -1067,8 +1087,13 @@ fn checkGeneratedSources(
                     const kept = !std.mem.endsWith(u8, option, "/") or contains(option, "--include");
                     if (run == options.len) std.mem.reverse([]u8, captures);
                     const report = try std.fmt.allocPrint(arena, "{s}.lcov", .{project});
-                    const lcov_argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", project_arg, "--format=lcov", option, try std.fmt.allocPrint(arena, "--output={s}", .{report}) }, captures });
+                    const status = try std.fmt.allocPrint(arena, "{s}-{d}.json", .{ project, run });
+                    // With a capture that cannot be read.
+                    const lcov_argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", project_arg, "--format=lcov", option, try std.fmt.allocPrint(arena, "--output={s}", .{report}), try std.fmt.allocPrint(arena, "--status-file={s}", .{status}), "/nonexistent.zcov" }, captures });
                     const made = try std.process.run(arena, io, .{ .argv = lcov_argv });
+                    check(std.mem.count(u8, made.stderr, "resolving") == captures.len, "generated: each capture must be named once");
+                    const gaps = try cwd.readFileAlloc(io, status, arena, .limited(1 << 20));
+                    check(std.mem.count(u8, made.stderr, "failed to process") == 1 and std.mem.count(u8, gaps, "unreadable_capture") == 1, "generated: a capture that cannot be read must be named and recorded once");
                     check(made.term == .exited and made.term.exited == 0, "generated: a report with filters must be made");
                     const text = try cwd.readFileAlloc(io, report, arena, .limited(1 << 20));
                     check(std.mem.count(u8, text, "/gen.zig\n") == @intFromBool(kept), "generated: a file of two modules must be listed once, or left out");
@@ -1079,6 +1104,28 @@ fn checkGeneratedSources(
                     check(contains(lines, "\nDA:5,") and !contains(lines, "\nDA:5,0\n"), "generated: the lines that either module ran must be run");
                     check(contains(text, try std.fmt.allocPrint(arena, "SF:{s}/o/", .{cache})), "generated: the file must have its own path");
                 }
+
+                // The capture from lib/ is stale and left out, so what it calls
+                // gen.zig is no reason to leave that out, in either order.
+                const other = try std.fs.path.join(arena, &.{ project, "lib", "other.zig" });
+                try cwd.writeFile(io, .{ .sub_path = other, .data = "test {}\n" });
+                for (0..2) |_| {
+                    std.mem.reverse([]u8, captures);
+                    for ([_][]const u8{ "--exclude=/lib/", "--include=/src/" }) |option| {
+                        const report = try std.fmt.allocPrint(arena, "{s}.lcov", .{project});
+                        const stale_argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", project_arg, "--format=lcov", option, try std.fmt.allocPrint(arena, "--output={s}", .{report}) }, captures });
+                        const made = try std.process.run(arena, io, .{ .argv = stale_argv });
+                        check(std.mem.count(u8, made.stderr, "leaving out") == 1, "generated: the capture with a changed source must be left out");
+                        const text = try cwd.readFileAlloc(io, report, arena, .limited(1 << 20));
+                        check(std.mem.count(u8, text, "/gen.zig\n") == 1, "generated: a capture that is left out must not decide the filters");
+                    }
+                }
+
+                // Without the real file, the wrong one is not read either.
+                try cwd.deleteFile(io, real);
+                const gone = try std.process.run(arena, io, .{ .argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", project_arg, "--exclude-tests" }, captures }) });
+                check(gone.term == .exited and gone.term.exited == 125, "generated: --exclude-tests must stop at a source that is gone");
+                check(contains(gone.stderr, try std.fmt.allocPrint(arena, "cannot read '{s}'", .{real})), "generated: the source that is gone must be named");
                 continue;
             }
             // The test run is cached, but the source is written again.

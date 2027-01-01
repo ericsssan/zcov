@@ -34,13 +34,20 @@ pub fn isEditable(path: []const u8) bool {
 
 /// Whether `path` goes through a hashed directory of a Zig cache.
 pub fn inCache(path: []const u8) bool {
+    return cacheOf(path) != null;
+}
+
+/// The Zig cache that `path` is in, up to the `/` before `o/<hash>` or
+/// `tmp/<hash>`. The innermost one, if a cache holds another.
+pub fn cacheOf(path: []const u8) ?[]const u8 {
+    var found: ?[]const u8 = null;
     var parent: []const u8 = "";
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| : (parent = part) {
-        if (std.mem.eql(u8, parent, "o") and isHex(part, 32)) return true;
-        if (std.mem.eql(u8, parent, "tmp") and isHex(part, 16)) return true;
+        const hashed = (std.mem.eql(u8, parent, "o") and isHex(part, 32)) or (std.mem.eql(u8, parent, "tmp") and isHex(part, 16));
+        if (hashed) found = path[0 .. parent.ptr - path.ptr];
     }
-    return false;
+    return found;
 }
 
 fn isHex(text: []const u8, len: usize) bool {

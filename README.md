@@ -492,9 +492,13 @@ included, pass `--include=.zig`.
 A source generated into a cache inside the project is reported by where it is,
 such as `.zig-cache/o/<hash>/gen.zig`. The debug info gives it a path in the
 directory of the test's root module, such as `src/.zig-cache/o/<hash>/gen.zig`.
+zig-cov takes the cache that the test binary is in. For a binary that was run from
+elsewhere, such as `zig-out/bin`, the path stays as the debug info has it.
 `--include` and `--exclude` match either path, so `--include=src/` keeps it.
-If several test roots use the file, a pattern that matches its path under any of
-them keeps or leaves out the whole file, with the lines run by all of them.
+If several test roots use the file, `--include` and `--exclude` each match its
+path under any of them, as well as where it is. The file is kept or left out as a
+whole, and a kept file counts the lines that any of them ran. A match by
+`--exclude` on any of the paths leaves the file out.
 
 `--exclude-tests` leaves out every line of a `test` declaration, from the `test`
 keyword to its closing brace, in every format and in `--fail-under`. Functions

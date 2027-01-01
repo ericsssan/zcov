@@ -146,6 +146,7 @@ pub fn analyze(
     unparsed: *std.BufSet,
 ) ResolveError!Analysis {
     const io = sources.io;
+    sources.setBinary(bin_path);
     // Executed subset, in the same address space as `block_pcs`.
     var hit_list: std.ArrayList(u64) = .empty;
     defer hit_list.deinit(allocator);
@@ -2007,7 +2008,7 @@ pub fn joinSourcePath(
     defer allocator.free(joined);
     const given = try std.fs.path.resolveAlloc(allocator, &.{joined});
     errdefer allocator.free(given);
-    const path = try sources.locate(given, comp_dir, dir, file);
+    const path = try sources.locate(given, dir, file);
     if (path.ptr == given.ptr) return given;
     const copy = try allocator.dupe(u8, path);
     allocator.free(given);
@@ -2267,6 +2268,8 @@ fn testVerdicts(
         lines: ?[rows]u32 = null,
         /// Whether the source at `file` parses, if there is one.
         parses: bool = true,
+        /// To read the source with.
+        io: ?std.Io = null,
     },
 ) ![rows]Verdict {
     const a = std.testing.allocator;
@@ -2346,7 +2349,7 @@ fn testVerdicts(
         try cu.funcs_by_pc.append(arena, .{ .low_pc = call.addr, .high_pc = call.addr + 4, .func = @fromBackingInt(0) });
     }
     var info: debug.Info = .{ .impl = .{ .elf = elf }, .coverage = undefined };
-    var sources: Sources = .init(a, std.testing.io);
+    var sources: Sources = .init(a, more.io orelse std.testing.io);
     defer sources.deinit();
     const dwarf_obj = if (info.impl.elf.dwarf) |*d| @intFromPtr(d) else 1;
     const lines = try judgeLines(a, &sources, &info, .{
@@ -2578,6 +2581,29 @@ test "a source that does not parse unsettles the lines that only it can show to 
     }
 }
 
+/// One function of `path`, declared on line 1, whose first row is on line 9.
+fn testFunction(arena: std.mem.Allocator, path: []const u8) !debug.Dwarf {
+    var dwarf: debug.Dwarf = undefined;
+    dwarf.compile_units = .empty;
+    try dwarf.compile_units.append(arena, undefined);
+    const cu = &dwarf.compile_units.items(.compile_unit)[0];
+    cu.comp_dir = null;
+    cu.src_loc_cache = .{
+        .line_table = .{},
+        .directories = &.{.{ .path = "" }},
+        .files = try arena.dupe(@TypeOf(cu.src_loc_cache.?.directories[0]), &.{.{ .path = path }}),
+        .version = 5,
+    };
+    try cu.src_loc_cache.?.line_table.put(arena, 0x10, .{ .line = 9, .column = 0, .file = 0 });
+    cu.funcs = .empty;
+    try cu.funcs.append(arena, undefined);
+    cu.funcs.items[0].decl_line = 1;
+    cu.funcs_start = @fromBackingInt(0);
+    cu.funcs_by_pc = .empty;
+    try cu.funcs_by_pc.append(arena, .{ .low_pc = 0x10, .high_pc = 0x20, .func = @fromBackingInt(0) });
+    return dwarf;
+}
+
 test "each reader of a source records one that does not parse" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2601,31 +2627,58 @@ test "each reader of a source records one that does not parse" {
     }
 
     if (!is_0_17) return; // only its line tables are repaired
-    // One function, declared on line 1, whose first row is on line 9.
-    var dwarf: debug.Dwarf = undefined;
-    dwarf.compile_units = .empty;
-    try dwarf.compile_units.append(arena, undefined);
+    var dwarf = try testFunction(arena, path);
     const cu = &dwarf.compile_units.items(.compile_unit)[0];
-    cu.comp_dir = null;
-    cu.src_loc_cache = .{
-        .line_table = .{},
-        .directories = &.{.{ .path = "" }},
-        .files = try arena.dupe(@TypeOf(cu.src_loc_cache.?.directories[0]), &.{.{ .path = path }}),
-        .version = 5,
-    };
-    try cu.src_loc_cache.?.line_table.put(arena, 0x10, .{ .line = 9, .column = 0, .file = 0 });
-    cu.funcs = .empty;
-    try cu.funcs.append(arena, undefined);
-    cu.funcs.items[0].decl_line = 1;
-    cu.funcs_start = @fromBackingInt(0);
-    cu.funcs_by_pc = .empty;
-    try cu.funcs_by_pc.append(arena, .{ .low_pc = 0x10, .high_pc = 0x20, .func = @fromBackingInt(0) });
     var unparsed: std.BufSet = .init(gpa);
     defer unparsed.deinit();
     var files: BodyLines = .empty;
     try repairDwarf(arena, gpa, &sources, &dwarf, &files, &unparsed);
     try std.testing.expect(unparsed.contains(path));
     try std.testing.expectEqual(1, cu.src_loc_cache.?.line_table.values()[0].line);
+}
+
+test "no reader of a source goes on without it when the system is short of something" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = @import("../sources.zig").testIo(error.SystemResources);
+    const path = "/p/a.zig";
+    const table = [_]TestCounter{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x10, .count = 0 },
+        .{ .pc = 0x20, .count = 1 },
+        .{ .pc = 0x30, .count = 1 },
+    };
+    const all_ran = [_]TestCounter{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x10, .count = 1 },
+        .{ .pc = 0x20, .count = 1 },
+        .{ .pc = 0x30, .count = 1 },
+        .{ .pc = 0x00, .count = 1 },
+    };
+    // Unoptimised code with a line in question, and optimised code without one.
+    try std.testing.expectError(error.SystemResources, testVerdicts(3, &two_arms, &table, .{ 0x0c, 0x1c, 0x3c }, path, .{ 1, 2, 2 }, .{ .lines = .{ 1, 2, 2 }, .io = io }));
+    try std.testing.expectError(error.SystemResources, testVerdicts(3, &two_arms, &all_ran, .{ 0x0c, 0x1c, 0x3c }, path, .{ 1, 2, 2 }, .{ .io = io }));
+
+    var sources: Sources = .init(arena, io);
+    const hits = try arena.dupe(ResolvedLocation, &.{.{ .file = path, .line = 1, .column = 1 }});
+    // The entry of a body is in another source than the hit, which was read.
+    try sources.files.put(arena, path, .{ .text = "" });
+    const entry: BodyEntry = .{ .file = "/p/b.zig", .line = 1, .column = 1, .executed = false };
+    var states = [_]RowState{.hit};
+    // For the entries of bodies, and for the bodies.
+    for ([_][]const BodyEntry{ &.{entry}, &.{} }) |entries| {
+        if (entries.len == 0) _ = sources.files.remove(path);
+        try std.testing.expectError(error.SystemResources, dropUnprovenBranches(arena, &sources, hits, &.{true}, &.{}, &.{}, entries, .{ .rows = &.{0}, .doubted = &.{false}, .states = &states }));
+    }
+    try std.testing.expectError(error.SystemResources, dropPastEof(arena, &sources, hits));
+    var unparsed: std.BufSet = .init(arena);
+    var copied: CopiedLines = .{ .sources = &sources, .arena = arena, .unparsed = &unparsed };
+    try std.testing.expectError(error.SystemResources, copied.has(path, 1));
+    if (!is_0_17) return;
+    var dwarf = try testFunction(arena, path);
+    var files: BodyLines = .empty;
+    try std.testing.expectError(error.SystemResources, repairDwarf(arena, arena, &sources, &dwarf, &files, &unparsed));
 }
 
 test "a function starts on its declaration when its source does not parse" {

@@ -559,13 +559,14 @@ fn generateReport(
 
     const check: ?SourceCheck = if (captures == .given) .{ .project = project_abs } else null;
 
-    const known_gaps = missing.items.items.len;
+    var unparsed: std.BufSet = .init(sources.arena.allocator());
+    var accepted: std.ArrayList([]const u8) = .empty;
     var again = false;
-    var next: usize = 0;
-    while (next < zcov_files.len) {
-        const zcov_path = zcov_files[next];
-        next += 1;
-        processZcovFile(gpa, &sources, zcov_path, &builder, filter, tests, missing, check) catch |err| {
+    var files = zcov_files;
+    while (files.len > 0) {
+        const zcov_path = files[0];
+        files = files[1..];
+        processZcovFile(gpa, &sources, zcov_path, &builder, filter, tests, missing, check, &unparsed, if (again) null else &accepted) catch |err| {
             // A partly filtered report would be wrong, not just incomplete.
             if (test_lines.failed) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
@@ -586,14 +587,17 @@ fn generateReport(
             }
             try missing.add(.unreadable_capture, "{s}: {t}", .{ zcov_path, err });
         };
-        if (next < zcov_files.len or again or filter.settled()) continue;
+        if (files.len > 0 or again or filter.settled()) continue;
         std.debug.print("zig-cov: reading the captures again: the filters match another path of a generated file in a later one\n", .{});
         again = true;
-        next = 0;
+        files = accepted.items;
         builder.deinit();
         builder = .init(gpa);
-        missing.items.shrinkRetainingCapacity(known_gaps);
     }
+    var warnings: std.Io.Writer.Allocating = .init(gpa);
+    defer warnings.deinit();
+    try noteUnparsed(&warnings.writer, missing, filter, &unparsed);
+    std.debug.print("{s}", .{warnings.written()});
 
     const left_out = for (missing.items.items) |gap| {
         if (gap.kind == .stale_capture) break true;
@@ -820,6 +824,10 @@ fn processZcovFile(
     missing: *gaps.List,
     /// Set to check that the capture is from the build on disk.
     check: ?SourceCheck,
+    all_unparsed: *std.BufSet,
+    /// Gets the capture if it is in the report. Null if it was read before, and
+    /// what there is to say about it was said.
+    accepted: ?*std.ArrayList([]const u8),
 ) !void {
     const io = sources.io;
     var data = try zcov_format.read(gpa, io, zcov_path);
@@ -828,7 +836,7 @@ fn processZcovFile(
     try resolver.validateBinaryPath(data.bin_path);
     if (data.pcs.len == 0) return;
 
-    std.debug.print("zig-cov: resolving {d} PCs from {s}...\n", .{ data.pcs.len, data.bin_path });
+    if (accepted != null) std.debug.print("zig-cov: resolving {d} PCs from {s}...\n", .{ data.pcs.len, data.bin_path });
 
     if (check != null and stale.binaryReplaced(io, zcov_path, data.bin_path)) {
         return leaveOut(missing, zcov_path, "its test binary was rebuilt after it was written", .{});
@@ -857,12 +865,7 @@ fn processZcovFile(
         } });
     };
 
-    var warnings: std.Io.Writer.Allocating = .init(gpa);
-    defer warnings.deinit();
-    try noteUnparsed(&warnings.writer, missing, filter, &unparsed);
-    std.debug.print("{s}", .{warnings.written()});
-
-    if (analysis.unreadable_line_tables != 0) {
+    if (analysis.unreadable_line_tables != 0 and accepted != null) {
         std.debug.print(
             "zig-cov: warning: could not read {d} line table(s) of '{s}'; their lines are not in the report\n",
             .{ analysis.unreadable_line_tables, data.bin_path },
@@ -877,18 +880,18 @@ fn processZcovFile(
         if (loc.line != 0) break;
     } else return error.NoDebugInfo;
 
+    if (accepted) |list| try list.append(sources.arena.allocator(), zcov_path);
+    try sources.keepPaths();
+    var it = unparsed.iterator();
+    while (it.next()) |path| try all_unparsed.insert(path.*);
     try recordAnalysis(builder, &data, &analysis, filter, tests);
 }
 
-/// Warn about each source in the report that does not parse, and record the gap,
-/// once however many captures it is in.
+/// Warn about each source in the report that does not parse, and record the gap.
 fn noteUnparsed(w: *std.Io.Writer, missing: *gaps.List, filter: PathFilter, unparsed: *const std.BufSet) !void {
     var it = unparsed.iterator();
-    next: while (it.next()) |path| {
+    while (it.next()) |path| {
         if (!filter.accept(path.*)) continue;
-        for (missing.items.items) |gap| {
-            if (gap.kind == .unchecked_source and std.mem.eql(u8, gap.detail, path.*)) continue :next;
-        }
         try missing.add(.unchecked_source, "{s}", .{path.*});
         try w.print(
             "zig-cov: warning: could not parse '{s}' with Zig {s}, which zig-cov was built with; lines it cannot show to have run without the source are left out as not settled\n",
@@ -908,8 +911,7 @@ test "a source that does not parse is named and recorded once, if it is in the r
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();
     const filter: PathFilter = .{ .project_prefix = null, .include = &.{"src/"}, .exclude = &.{} };
-    // As from two captures.
-    for (0..2) |_| try noteUnparsed(&w.writer, &missing, filter, &unparsed);
+    try noteUnparsed(&w.writer, &missing, filter, &unparsed);
     try std.testing.expectEqual(1, std.mem.count(u8, w.written(), "\n"));
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "could not parse '/p/src/a.zig' with Zig " ++ builtin.zig_version_string) != null);
     try std.testing.expectEqual(1, missing.items.items.len);
@@ -977,70 +979,52 @@ fn recordAnalysis(
 // Tests
 // ---------------------------------------------------------------------------
 
-test "a corrected path is kept or left out as the one it replaces" {
+test "a generated file is kept or left out by any of its paths" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tail = ".cache/o/0fd66142b7b8fdae7aeca103fecaa5b1";
-    try tmp.dir.createDirPath(io, tail);
-    try tmp.dir.writeFile(io, .{ .sub_path = tail ++ "/gen.zig", .data = "" });
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var sources: Sources = .init(gpa, io);
-    defer sources.deinit();
-    const src = try std.fs.path.join(arena, &.{ root, "src" });
-    const path = try resolver.joinSourcePath(arena, &sources, src, tail, "gen.zig");
-    try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, tail, "gen.zig" }), path);
+    const tail = ".cache/o/0fd66142b7b8fdae7aeca103fecaa5b1";
+    const binary = "/p/.cache/o/1fd66142b7b8fdae7aeca103fecaa5b1/test";
+    const path = "/p/" ++ tail ++ "/gen.zig";
 
-    const none: []const []const u8 = &.{};
-    for ([_]struct { include: []const []const u8 = none, exclude: []const []const u8 = none, project: ?[]const u8 = null, kept: bool }{
-        .{ .include = &.{"/src/"}, .kept = true },
-        .{ .include = &.{try std.fs.path.join(arena, &.{ root, ".cache" })}, .kept = true },
-        .{ .include = &.{ root, "/lib/" }, .kept = true },
-        .{ .include = &.{"/lib/"}, .kept = false },
-        .{ .exclude = &.{"/src/"}, .kept = false },
-        .{ .exclude = &.{try std.fs.path.join(arena, &.{ root, ".cache" })}, .kept = false },
-        .{ .exclude = &.{"/lib/"}, .kept = true },
-        // The cache of a project in a subdirectory can be outside it.
-        .{ .project = src, .kept = true },
-        .{ .project = try std.fs.path.join(arena, &.{ root, "lib" }), .kept = false },
-    }) |case| {
-        const filter: PathFilter = .{ .project_prefix = case.project, .include = case.include, .exclude = case.exclude, .sources = &sources };
-        try std.testing.expectEqual(case.kept, filter.accept(path));
-    }
-    // A module in lib/ has the file too, in a capture before or after.
-    const lib = try std.fs.path.join(arena, &.{ root, "lib" });
-    for ([_][2][]const u8{ .{ src, lib }, .{ lib, src } }) |order| {
-        var both: Sources = .init(gpa, io);
-        defer both.deinit();
-        for (order) |dir| _ = try resolver.joinSourcePath(arena, &both, dir, tail, "gen.zig");
-        for ([_]struct { include: []const []const u8 = none, exclude: []const []const u8 = none, project: ?[]const u8 = null, kept: bool, by: []const u8 }{
-            .{ .include = &.{"/src/"}, .kept = true, .by = src },
-            .{ .include = &.{"/lib/"}, .kept = true, .by = lib },
-            .{ .exclude = &.{"/src/"}, .kept = false, .by = src },
-            .{ .exclude = &.{"/lib/"}, .kept = false, .by = lib },
-            .{ .include = &.{"/src/"}, .exclude = &.{"/lib/"}, .kept = false, .by = lib },
-            .{ .project = lib, .kept = true, .by = lib },
-            .{ .kept = true, .by = order[0] },
+    // Test binaries with roots in src/ and lib/, in both orders.
+    for ([_][2][]const u8{ .{ "/p/src", "/p/lib" }, .{ "/p/lib", "/p/src" } }) |order| {
+        var sources: Sources = .init(gpa, std.testing.io);
+        defer sources.deinit();
+        for (order) |root| {
+            sources.setBinary(binary);
+            try std.testing.expectEqualStrings(path, try resolver.joinSourcePath(arena, &sources, root, tail, "gen.zig"));
+            try sources.keepPaths();
+        }
+        // The path of a capture that is left out does not count.
+        sources.setBinary(binary);
+        _ = try resolver.joinSourcePath(arena, &sources, "/p/old", tail, "gen.zig");
+
+        const none: []const []const u8 = &.{};
+        for ([_]struct { include: []const []const u8 = none, exclude: []const []const u8 = none, project: ?[]const u8 = null, kept: bool, by: ?[]const u8 = null }{
+            .{ .kept = true },
+            .{ .include = &.{"/src/"}, .kept = true, .by = "/src" },
+            .{ .include = &.{"/lib/"}, .kept = true, .by = "/lib" },
+            .{ .include = &.{"/p/.cache/"}, .kept = true },
+            .{ .include = &.{"/old/"}, .kept = false },
+            .{ .exclude = &.{"/src/"}, .kept = false, .by = "/src" },
+            .{ .exclude = &.{"/lib/"}, .kept = false, .by = "/lib" },
+            .{ .exclude = &.{"/p/.cache/"}, .kept = false },
+            .{ .exclude = &.{"/old/"}, .kept = true },
+            .{ .include = &.{"/src/"}, .exclude = &.{"/lib/"}, .kept = false, .by = "/lib" },
+            // The cache of a project in a subdirectory can be outside it.
+            .{ .project = "/p/src", .kept = true, .by = "/src" },
+            .{ .project = "/p/lib", .kept = true, .by = "/lib" },
+            .{ .project = "/p/old", .kept = false },
+            .{ .project = "/p/.cache", .kept = false },
         }) |case| {
-            const filter: PathFilter = .{ .project_prefix = case.project, .include = case.include, .exclude = case.exclude, .sources = &both };
+            const filter: PathFilter = .{ .project_prefix = case.project, .include = case.include, .exclude = case.exclude, .sources = &sources };
             try std.testing.expectEqual(case.kept, filter.accept(path));
             // The first capture was filtered right if its path decides.
-            try std.testing.expectEqual(case.by.ptr == order[0].ptr, filter.settled());
+            const first = case.by == null or std.mem.indexOf(u8, order[0], case.by.?) != null;
+            try std.testing.expectEqual(first, filter.settled());
         }
-    }
-
-    // A capture can also have the right path, from a cache given as absolute.
-    var absolute: Sources = .init(gpa, io);
-    defer absolute.deinit();
-    const filter: PathFilter = .{ .project_prefix = null, .include = none, .exclude = &.{"/src/"}, .sources = &absolute };
-    for ([_][]const u8{ std.fs.path.dirname(path).?, tail }, [_]bool{ true, false }) |dir, kept| {
-        try std.testing.expectEqualStrings(path, try resolver.joinSourcePath(arena, &absolute, src, dir, "gen.zig"));
-        try std.testing.expectEqual(kept, filter.accept(path));
-        try std.testing.expectEqual(kept, filter.settled());
     }
 }
 
