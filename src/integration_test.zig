@@ -98,7 +98,7 @@ pub fn main(init: std.process.Init) !void {
         defer data.deinit();
         // Use the real pipeline: analyze() expands each executed block across
         // the lines it spans, which is what the reporter consumes.
-        var analysis = try resolver.analyze(gpa, io, data.bin_path, data.slide, data.pcs, data.counts);
+        var analysis = try analyze(gpa, io, &data);
         defer analysis.deinit();
         total_pcs += analysis.hits.len;
         for (analysis.hits) |loc| {
@@ -174,7 +174,7 @@ pub fn main(init: std.process.Init) !void {
     for (all_zcov) |zcov_path| {
         var d = try zcov_format.read(gpa, io, zcov_path);
         defer d.deinit();
-        var a = try resolver.analyze(gpa, io, d.bin_path, d.slide, d.pcs, d.counts);
+        var a = try analyze(gpa, io, &d);
         defer a.deinit();
         for (a.hits) |loc| {
             if (loc.line == 0) continue;
@@ -205,7 +205,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var d = try zcov_format.read(gpa, io, all_zcov[0]);
         defer d.deinit();
-        var analysis = try resolver.analyze(gpa, io, d.bin_path, d.slide, d.pcs, d.counts);
+        var analysis = try analyze(gpa, io, &d);
         defer analysis.deinit();
         for (analysis.coverable) |loc| {
             if (loc.line == 0) continue;
@@ -261,7 +261,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var d = try zcov_format.read(gpa, io, all_zcov[0]);
         defer d.deinit();
-        var analysis = try resolver.analyze(gpa, io, d.bin_path, d.slide, d.pcs, d.counts);
+        var analysis = try analyze(gpa, io, &d);
         defer analysis.deinit();
         const sample_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, build_options.sample_dir, gpa);
         defer gpa.free(sample_abs);
@@ -914,6 +914,15 @@ fn checkReportStatus(
     fail("report: no damaged line table was reported");
 }
 
+/// The analysis of one capture, all of whose sources have to parse.
+fn analyze(gpa: std.mem.Allocator, io: std.Io, data: *const zcov_format.ZcovData) !resolver.Analysis {
+    var unparsed: std.BufSet = .init(gpa);
+    defer unparsed.deinit();
+    const analysis = try resolver.analyze(gpa, io, data.bin_path, data.slide, data.pcs, data.counts, &unparsed);
+    check(unparsed.count() == 0, "a source of a test binary does not parse");
+    return analysis;
+}
+
 fn setModified(io: std.Io, path: []const u8, time: std.Io.Timestamp) !void {
     var file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
@@ -986,7 +995,26 @@ fn checkStaleCaptures(
     const resized = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, short } });
     check(contains(resized.stderr, "blocks and its test binary"), "stale: a different block count must be noticed");
 
-    try cwd.deleteFile(io, try std.fs.path.join(arena, &.{ project, "src/math.zig" }));
+    // A source edited into one that does not parse.
+    const math = try std.fs.path.join(arena, &.{ project, "src/math.zig" });
+    const source = try cwd.readFileAlloc(io, math, arena, .limited(1 << 20));
+    try cwd.writeFile(io, .{ .sub_path = math, .data = try std.mem.concat(arena, u8, &.{ source, "fn edited(a: bool) void { if (a) fn() }\n" }) });
+    const unparsable = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, captures[2] } });
+    check(contains(unparsable.stderr, "math.zig changed after its test binary was built"), "stale: a source that no longer parses must be named");
+    // With an older time the edit is missed, and only the parser notices.
+    try setModified(io, math, .{ .nanoseconds = built.nanoseconds - std.time.ns_per_s });
+    const status_path = try std.fs.path.join(arena, &.{ temp_dir, "unparsable.status.json" });
+    const status_arg = try std.fmt.allocPrint(arena, "--status-file={s}", .{status_path});
+    const unnoticed = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", "--format=lcov", status_arg, project_arg, captures[2], captures[2] } });
+    check(unnoticed.term == .exited and unnoticed.term.exited == 0, "stale: a source that does not parse must not fail the report");
+    check(std.mem.count(u8, unnoticed.stderr, "could not parse") == 1 and contains(unnoticed.stderr, "math.zig' with Zig "), "stale: a source that does not parse must be named once");
+    const status = try readStatus(gpa, io, status_path);
+    defer status.deinit();
+    check(status.value.gaps.len == 2 and status.value.has("unchecked_source"), "stale: a source that does not parse must be in the status file once");
+    const gated = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", "--fail-under=0.1", project_arg, captures[2] } });
+    check(gated.term == .exited and gated.term.exited == 1, "stale: a source that does not parse must fail --fail-under");
+
+    try cwd.deleteFile(io, math);
     const gone = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, captures[2] } });
     check(contains(gone.stderr, "is gone or cannot be read"), "stale: a removed source must be noticed");
     std.debug.print("PASS report leaves out captures from another build, and merges those of this one\n", .{});
@@ -1563,7 +1591,7 @@ fn checkFunctionCoverage(
     check(files.len == 1, "function coverage fixture should produce one capture");
     var capture = try zcov_format.read(gpa, io, files[0]);
     defer capture.deinit();
-    var analysis = try resolver.analyze(gpa, io, capture.bin_path, capture.slide, capture.pcs, capture.counts);
+    var analysis = try analyze(gpa, io, &capture);
     defer analysis.deinit();
 
     var pair = coverage_mod.Builder.init(gpa);
@@ -1702,7 +1730,7 @@ fn checkLoopLines(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.
     check(files.len == 1, "the optimised function fixture should produce one capture");
     var capture = try zcov_format.read(gpa, io, files[0]);
     defer capture.deinit();
-    var analysis = try resolver.analyze(gpa, io, capture.bin_path, capture.slide, capture.pcs, capture.counts);
+    var analysis = try analyze(gpa, io, &capture);
     defer analysis.deinit();
 
     var split_found = false;
@@ -1756,7 +1784,7 @@ fn checkOptimised(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.
     for (files) |path| {
         var d = try zcov_format.read(gpa, io, path);
         defer d.deinit();
-        var a = try resolver.analyze(gpa, io, d.bin_path, d.slide, d.pcs, d.counts);
+        var a = try analyze(gpa, io, &d);
         defer a.deinit();
         std.debug.print("test/modes, root {s}, lib {s}: optimised {}\n", .{ mode, lib_mode, a.optimised });
         check(a.optimised == !std.mem.eql(u8, mode, "Debug"), "test/modes: the code does not tell whether the binary was optimised");
@@ -1793,7 +1821,7 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
     for (files) |path| {
         var d = try zcov_format.read(gpa, io, path);
         defer d.deinit();
-        var a = try resolver.analyze(gpa, io, d.bin_path, d.slide, d.pcs, d.counts);
+        var a = try analyze(gpa, io, &d);
         defer a.deinit();
         for (a.coverable) |loc| if (loc.line != 0) try cov.recordCoverable(loc.file, loc.line);
         for (a.hits) |loc| if (loc.line != 0) try cov.recordHit(loc.file, loc.line);

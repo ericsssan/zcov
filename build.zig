@@ -61,6 +61,7 @@ pub fn build(b: *std.Build) void {
     });
     if (coverage) instrument(unit_tests, coverage_rt);
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    run_unit_tests.setCwd(b.path(".")); // one test reads src/
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
 

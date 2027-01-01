@@ -785,6 +785,8 @@ fn processZcovFile(
         return leaveOut(missing, zcov_path, "its test binary was rebuilt after it was written", .{});
     }
 
+    var unparsed: std.BufSet = .init(gpa);
+    defer unparsed.deinit();
     var analysis = try resolver.analyze(
         gpa,
         io,
@@ -792,6 +794,7 @@ fn processZcovFile(
         data.slide,
         data.pcs,
         data.counts,
+        &unparsed,
     );
     defer analysis.deinit();
 
@@ -804,6 +807,11 @@ fn processZcovFile(
             .unreadable => "is gone or cannot be read, and its test binary was built from it",
         } });
     };
+
+    var warnings: std.Io.Writer.Allocating = .init(gpa);
+    defer warnings.deinit();
+    try noteUnparsed(&warnings.writer, missing, filter, &unparsed);
+    std.debug.print("{s}", .{warnings.written()});
 
     if (analysis.unreadable_line_tables != 0) {
         std.debug.print(
@@ -821,6 +829,43 @@ fn processZcovFile(
     } else return error.NoDebugInfo;
 
     try recordAnalysis(builder, &data, &analysis, filter, tests);
+}
+
+/// Warn about each source in the report that does not parse, and record the gap,
+/// once however many captures it is in.
+fn noteUnparsed(w: *std.Io.Writer, missing: *gaps.List, filter: PathFilter, unparsed: *const std.BufSet) !void {
+    var it = unparsed.iterator();
+    next: while (it.next()) |path| {
+        if (!filter.accept(path.*)) continue;
+        for (missing.items.items) |gap| {
+            if (gap.kind == .unchecked_source and std.mem.eql(u8, gap.detail, path.*)) continue :next;
+        }
+        try missing.add(.unchecked_source, "{s}", .{path.*});
+        try w.print(
+            "zig-cov: warning: could not parse '{s}' with Zig {s}, which zig-cov was built with; lines it cannot show to have run without the source are left out as not settled\n",
+            .{ path.*, builtin.zig_version_string },
+        );
+    }
+}
+
+test "a source that does not parse is named and recorded once, if it is in the report" {
+    const gpa = std.testing.allocator;
+    var unparsed: std.BufSet = .init(gpa);
+    defer unparsed.deinit();
+    try unparsed.insert("/p/src/a.zig");
+    try unparsed.insert("/p/dep/b.zig");
+    var missing: gaps.List = .init(gpa);
+    defer missing.deinit();
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    defer w.deinit();
+    const filter: PathFilter = .{ .project_prefix = null, .include = &.{"src/"}, .exclude = &.{} };
+    // As from two captures.
+    for (0..2) |_| try noteUnparsed(&w.writer, &missing, filter, &unparsed);
+    try std.testing.expectEqual(1, std.mem.count(u8, w.written(), "\n"));
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "could not parse '/p/src/a.zig' with Zig " ++ builtin.zig_version_string) != null);
+    try std.testing.expectEqual(1, missing.items.items.len);
+    try std.testing.expectEqual(gaps.Kind.unchecked_source, missing.items.items[0].kind);
+    try std.testing.expectEqualStrings("/p/src/a.zig", missing.items.items[0].detail);
 }
 
 /// Feed one capture's resolved records to `builder`, leaving out what `filter`
