@@ -69,7 +69,7 @@ jobs:
   # A clean runner: the checkout is for the test script, and Zig is what a user
   # already has. zig-cov comes from the archive; nothing is built from it here.
   test:
-    name: Test (${{ matrix.runner }}, Zig ${{ matrix.zig }})
+    name: Archive test (${{ matrix.runner }}, Zig ${{ matrix.zig }})
     needs: checksums
     runs-on: ${{ matrix.runner }}
     strategy:
