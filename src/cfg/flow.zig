@@ -64,7 +64,38 @@ pub const Region = struct {
     idom: ?u32 = null,
     /// Index of the function's first region, which is its entry.
     function: u32 = 0,
+    /// The regions control can go to from here (see `Result.nextOf`).
+    next: Slice = .{},
+    /// Lowest and highest address of the counters whose block the compiler's
+    /// table puts here. Only where the probes name their counters.
+    counters: ?[2]u64 = null,
+    /// For a function's first region: whether some counter of the function does
+    /// not belong to one block of its own, the one the compiler's table names,
+    /// so that blocks were copied, folded or dropped. Unoptimised code does
+    /// none of that. Only where the probes name their counters.
+    rearranged: bool = false,
+    /// For a function's first region: whether some increment does not show
+    /// which counter it adds to, as in unoptimised code without atomic adds.
+    unread: bool = false,
 };
+
+/// By which way control last left a branch, such as that of an `if`, on every
+/// path to a region. `unknown` when that differs between paths, when one has
+/// no such branch, or when the branch does not tell.
+pub const Way = enum {
+    unreached,
+    then,
+    otherwise,
+    unknown,
+
+    /// For a region that paths of both `a` and `b` lead to.
+    fn join(a: Way, b: Way) Way {
+        if (a == b or b == .unreached) return a;
+        return if (a == .unreached) b else .unknown;
+    }
+};
+
+const Slice = struct { first: u32 = 0, len: u32 = 0 };
 
 /// A set of regions, all `unknown`, at least one of which ran: the live
 /// successors of a block that ran. Indexes `Result.choice_regions`.
@@ -76,15 +107,60 @@ pub const Result = struct {
     choices: []Choice = &.{},
     /// Region indices, grouped by `choices`.
     choice_regions: []u32 = &.{},
+    /// Region indices, grouped by `Region.next`.
+    next_regions: []u32 = &.{},
     /// Some function's counters were followed to their increments, so that
     /// this differs from an analysis of the table's addresses alone.
     followed: bool = false,
+    /// Whether an optimiser went over the code: more than one in ten of the
+    /// functions with several counters are `rearranged`. Nothing in the binary
+    /// says so. The share is measured: 0 to 0.4% in Debug builds, 57 to 91% in
+    /// ReleaseSafe and ReleaseFast. The mode of the root module decides for all
+    /// modules. An optimised binary below the limit counts as unoptimised, and
+    /// then the lines of `if` bodies are judged only in `rearranged` functions.
+    optimised: bool = false,
 
     pub fn deinit(self: *Result, gpa: std.mem.Allocator) void {
         gpa.free(self.regions);
         gpa.free(self.choices);
         gpa.free(self.choice_regions);
+        gpa.free(self.next_regions);
         self.* = undefined;
+    }
+
+    /// The regions control can go to from region `r`.
+    pub fn nextOf(self: Result, r: u32) []const u32 {
+        const n = self.regions[r].next;
+        return self.next_regions[n.first..][0..n.len];
+    }
+
+    /// For each region of `function`, the way control last left one of the
+    /// branches in `left` before it got there. `left` has, for each region,
+    /// what each of its two ways stands for, or null for one that is no such
+    /// branch.
+    pub fn lastWays(self: Result, arena: std.mem.Allocator, function: u32, left: []const ?[2]Way) std.mem.Allocator.Error![]Way {
+        const ways = try arena.alloc(Way, left.len);
+        @memset(ways, .unreached);
+        ways[0] = .unknown;
+        var todo: std.ArrayList(u32) = .empty;
+        defer todo.deinit(arena);
+        try todo.append(arena, 0);
+        // A region is looked at again only when its way changes, at most twice.
+        while (todo.pop()) |r| for (self.nextOf(function + r), 0..) |next, i| {
+            const to = &ways[next - function];
+            const way = to.join(if (left[r]) |l| l[@min(i, 1)] else ways[r]);
+            if (way == to.*) continue;
+            to.* = way;
+            try todo.append(arena, next - function);
+        };
+        return ways;
+    }
+
+    /// The number of regions of the function whose first region is `function`.
+    pub fn regionCount(self: Result, function: u32) usize {
+        var end = function + 1;
+        while (end < self.regions.len and self.regions[end].function == function) end += 1;
+        return end - function;
     }
 
     /// Whether every path from its function's entry to region `b` passes
@@ -125,6 +201,10 @@ pub const Result = struct {
     }
 };
 
+fn orderU64(a: u64, b: u64) std.math.Order {
+    return std.math.order(a, b);
+}
+
 /// Analyse every function in `image` that contains at least one probe.
 /// `probes` must be sorted by address.
 pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Probe) std.mem.Allocator.Error!Result {
@@ -138,8 +218,29 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     errdefer choices.deinit(gpa);
     var choice_regions: std.ArrayList(u32) = .empty;
     errdefer choice_regions.deinit(gpa);
+    var next_regions: std.ArrayList(u32) = .empty;
+    errdefer next_regions.deinit(gpa);
+
+    // The counters of each function's entry and of blocks that are gone, sorted.
+    var entries: std.ArrayList(u64) = .empty;
+    defer entries.deinit(gpa);
+    var gone: std.ArrayList(u64) = .empty;
+    defer gone.deinit(gpa);
+    for (probes) |pr| {
+        const counter = pr.counter orelse break;
+        const f = binary.find(fns, pr.addr) orelse {
+            try gone.append(gpa, counter);
+            continue;
+        };
+        if (fns[f].addr == pr.addr) try entries.append(gpa, counter);
+    }
+    std.mem.sort(u64, entries.items, {}, std.sort.asc(u64));
+    std.mem.sort(u64, gone.items, {}, std.sort.asc(u64));
 
     var followed = false;
+    // Functions with several counters, and those of them that are rearranged.
+    var several: usize = 0;
+    var several_rearranged: usize = 0;
 
     // Graph scratch space, reused from one function to the next.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -160,7 +261,20 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
         const idom = try cfg.solve(arena, probes[p..q]);
         const base: u32 = @intCast(regions.items.len);
         followed = followed or cfg.followed;
-        for (cfg.blocks.items, cfg.status.items, idom, 0..) |b, s, d, i| {
+        // A function's counters follow that of its entry, up to the next one's.
+        const rearranged = cfg.rearranged or lost: {
+            const entry = (cfg.blocks.items[0].counters orelse break :lost false)[0];
+            const i = std.sort.upperBound(u64, gone.items, entry, orderU64);
+            const next = std.sort.upperBound(u64, entries.items, entry, orderU64);
+            break :lost i < gone.items.len and (next == entries.items.len or gone.items[i] < entries.items[next]);
+        };
+        if (q - p > 1) {
+            several += 1;
+            if (rearranged) several_rearranged += 1;
+        }
+        for (cfg.blocks.items, cfg.status.items, cfg.succs.items, idom, 0..) |b, s, succs, d, i| {
+            const next: Slice = .{ .first = @intCast(next_regions.items.len), .len = @intCast(succs.items.len) };
+            for (succs.items) |t| try next_regions.append(gpa, base + t);
             try regions.append(gpa, .{
                 .start = b.start,
                 .end = b.end,
@@ -168,6 +282,10 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
                 .counter_end = b.counter_end,
                 .idom = if (d == none or d == i) null else base + d,
                 .function = base,
+                .next = next,
+                .counters = b.counters,
+                .rearranged = rearranged and i == 0,
+                .unread = cfg.unread and i == 0,
             });
         }
         try cfg.collectChoices(gpa, base, &choices, &choice_regions);
@@ -177,11 +295,15 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
     errdefer gpa.free(owned_regions);
     const owned_choices = try choices.toOwnedSlice(gpa);
     errdefer gpa.free(owned_choices);
+    const owned_choice_regions = try choice_regions.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_choice_regions);
     return .{
         .followed = followed,
+        .optimised = several_rearranged * 10 > several,
         .regions = owned_regions,
         .choices = owned_choices,
-        .choice_regions = try choice_regions.toOwnedSlice(gpa),
+        .choice_regions = owned_choice_regions,
+        .next_regions = try next_regions.toOwnedSlice(gpa),
     };
 }
 
@@ -360,6 +482,8 @@ const Block = struct {
     indirect: bool = false,
     /// Could be reached through a jump table, so its predecessors are unknown.
     maybe_indirect: bool = false,
+    /// See `Region`.
+    counters: ?[2]u64 = null,
 };
 
 const Cfg = struct {
@@ -368,9 +492,12 @@ const Cfg = struct {
     preds: std.ArrayList(std.ArrayList(u32)) = .empty,
     status: std.ArrayList(Status) = .empty,
     increments: []const counters.Increment = &.{},
+    unread: bool = false,
     /// Counters are applied to the code that increments them, and not to the
     /// address the table names.
     followed: bool = false,
+    /// See `Region`, but for blocks that are gone.
+    rearranged: bool = false,
     /// The block at each probe's address.
     probe_blocks: []u32 = &.{},
 
@@ -518,7 +645,16 @@ const Cfg = struct {
             self.increments = try counters.find(gpa, arch, f, addrs.items, insns.items, block_of, self.preds.items, self.succs.items, unknown_entry);
         }
         self.probe_blocks = try gpa.alloc(u32, probes.len);
-        for (probes, self.probe_blocks) |pr, *b| b.* = block_of[indexOf(addrs.items, pr.addr).?];
+        for (probes, self.probe_blocks) |pr, *b| {
+            b.* = block_of[indexOf(addrs.items, pr.addr).?];
+            const counter = pr.counter orelse continue;
+            const range = &self.blocks.items[b.*].counters;
+            range.* = if (range.*) |c| .{ @min(c[0], counter), @max(c[1], counter) } else .{ counter, counter };
+        }
+        for (self.increments) |inc| {
+            if (inc.target == null) self.unread = true;
+        }
+        self.rearranged = try self.isRearranged(gpa, probes);
         self.followed = try self.tableIsWrong(gpa, probes);
         if (!self.followed) self.increments = &.{};
 
@@ -555,6 +691,26 @@ const Cfg = struct {
             }
         }
         return self;
+    }
+
+    /// Whether some counter is not added to by exactly one block, always, and
+    /// that the one the table names for it alone. An increment whose counter
+    /// cannot be read, as with those of unoptimised code without atomic adds,
+    /// is taken for that of a counter that has none.
+    fn isRearranged(self: *const Cfg, gpa: std.mem.Allocator, probes: []const Probe) std.mem.Allocator.Error!bool {
+        if (probes[0].counter == null) return false;
+        if (self.increments.len != probes.len) return true;
+        for (probes[1..], probes[0 .. probes.len - 1]) |a, b| if (a.addr == b.addr) return true;
+        var named: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        defer named.deinit(gpa);
+        for (probes, self.probe_blocks) |pr, b| try named.put(gpa, pr.counter.?, b);
+        for (self.increments) |inc| {
+            // Taken out, so that a second increment of it does not find it.
+            const b = (named.fetchRemove(inc.target orelse continue) orelse return true).value;
+            // The entry's comes after the check of the stack's depth.
+            if (!inc.always or inc.merged or (inc.block != b and b != 0)) return true;
+        }
+        return false;
     }
 
     /// Whether some counter is added to by code the table's address does not
@@ -1179,6 +1335,42 @@ test "code a zero counter dominates never ran, and a merge after both arms did" 
     try testing.expectEqual(@as(?Status, .not_executed), got[0]);
     try testing.expectEqual(@as(?Status, .executed), got[1]);
     try testing.expectEqual(@as(?Status, .executed), got[2]); // the only arm left
+}
+
+test "the way control last left a condition" {
+    // A condition that is in the code twice, in 0x04 and in 0x10.
+    const code = comptime a64.bytes(&.{
+        a64.cbz(0x00, 0x10), // 0x00 neither copy yet
+        a64.cbz(0x04, 0x18), // 0x04
+        a64.nop, //             0x08 passed
+        a64.b(0x0c, 0x20), //   0x0c
+        a64.cbz(0x10, 0x18), // 0x10
+        a64.b(0x14, 0x20), //   0x14 passed
+        a64.cbz(0x18, 0x00), // 0x18 taken from both, and can go round again
+        a64.nop, //             0x1c
+        a64.ret, //             0x20 every way
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const image: binary.Image = .{ .arch = .aarch64, .functions = &fns };
+    var result = try analyze(testing.allocator, image, &.{.{ .addr = 0x0, .executed = true }});
+    defer result.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const left = try arena.allocator().alloc(?[2]Way, result.regionCount(0));
+    @memset(left, null);
+    for ([_]u64{ 0x04, 0x10 }) |addr| {
+        const r = result.regionAt(addr).?;
+        const first_taken = result.regions[result.nextOf(@intCast(r))[0]].start == 0x18;
+        left[r] = if (first_taken) .{ .then, .otherwise } else .{ .otherwise, .then };
+    }
+    const ways = try result.lastWays(arena.allocator(), 0, left);
+    try testing.expectEqual(.then, ways[result.regionAt(0x18).?]);
+    try testing.expectEqual(.then, ways[result.regionAt(0x1c).?]);
+    try testing.expectEqual(.otherwise, ways[result.regionAt(0x08).?]);
+    try testing.expectEqual(.otherwise, ways[result.regionAt(0x14).?]);
+    try testing.expectEqual(.unknown, ways[result.regionAt(0x20).?]);
+    // Round again from 0x18, or from the entry.
+    try testing.expectEqual(.unknown, ways[result.regionAt(0x04).?]);
 }
 
 test "arms without counters stay unknown" {

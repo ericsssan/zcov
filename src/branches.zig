@@ -393,6 +393,111 @@ pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Auto
     return l.out;
 }
 
+/// The lines of the bodies of every `if` and its `else`. Left out is a line a
+/// body shares with what comes before it, or, in braces, with the `else` that
+/// follows, and an `else if` as a whole: its own bodies are listed for it.
+pub const IfBodies = struct {
+    arms: []const Arm = &.{},
+    /// The arm each line is in, that of the innermost `if`.
+    lines: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    pub const Arm = struct {
+        /// First and last line of the condition.
+        first: u32,
+        last: u32,
+        /// Whether this is the `else`.
+        otherwise: bool,
+        /// Where the condition's first and last token start.
+        condition: [2]Pos,
+        parts: Parts,
+        /// First and last line of the body itself.
+        body: [2]u32,
+        /// The line that has only the closing brace, if there is one.
+        brace: ?u32 = null,
+        /// The arm around this one.
+        outer: ?u32 = null,
+    };
+
+    /// The parts of a condition that run or not and so have counters too:
+    /// `none`, the operands of `and` and `or` that are not negated or compared
+    /// (`plain`), or anything else, such as `!(a or b)` or a `catch`.
+    pub const Parts = enum { none, plain, other };
+
+    fn partsOf(tree: *const std.zig.Ast, condition: std.zig.Ast.Node.Index) Parts {
+        // Down the left of `a and b and c`, which nests as deep as it is long.
+        // The right nests only in parentheses.
+        var parts: Parts = .none;
+        var node = condition;
+        while (true) switch (tree.nodeTag(node)) {
+            .grouped_expression => node = tree.nodeData(node).node_and_token[0],
+            .bool_and, .bool_or => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                if (partsOf(tree, rhs) == .other) return .other;
+                parts = .plain;
+                node = lhs;
+            },
+            else => break,
+        };
+        for (tree.firstToken(node)..tree.lastToken(node) + 1) |t| switch (tree.tokenTag(@intCast(t))) {
+            .keyword_and, .keyword_or, .keyword_orelse, .keyword_catch, .keyword_try, .keyword_if, .keyword_switch, .keyword_while, .keyword_for => return .other,
+            else => {},
+        };
+        return parts;
+    }
+
+    /// Allocates the result and the parse tree with `arena`.
+    pub fn parse(arena: std.mem.Allocator, source: [:0]const u8) !IfBodies {
+        var arms: std.ArrayList(Arm) = .empty;
+        var newlines: std.ArrayList(usize) = .empty;
+        for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
+        const tree = try std.zig.Ast.parse(arena, source, .{});
+        // A file edited into something that does not parse has no bodies.
+        if (tree.errors.len != 0) return .{};
+        for (0..tree.nodes.len) |i| {
+            const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
+            const full = tree.fullIf(node) orelse continue;
+            for ([_]?std.zig.Ast.Node.Index{ full.ast.then_expr, full.ast.else_expr.unwrap() }, [_]bool{ false, true }) |arm, otherwise| {
+                const body = arm orelse continue;
+                if (otherwise and tree.fullIf(body) != null) continue;
+                const start = tree.firstToken(body);
+                var first = lineOf(newlines.items, tree.tokenStart(start));
+                if (first == lineOf(newlines.items, tree.tokenStart(start - 1))) first += 1;
+                const end = tree.lastToken(body);
+                var last = lineOf(newlines.items, tree.tokenStart(end));
+                if (tree.tokenTag(end) == .r_brace and tree.tokenTag(end + 1) == .keyword_else and
+                    lineOf(newlines.items, tree.tokenStart(end - 1)) < last) last -= 1;
+                if (first <= last) try arms.append(arena, .{
+                    .first = lineOf(newlines.items, tree.tokenStart(full.ast.if_token)),
+                    .last = lineOf(newlines.items, tree.tokenStart(tree.firstToken(full.ast.then_expr) - 1)),
+                    .otherwise = otherwise,
+                    .condition = .{
+                        posOf(newlines.items, tree.tokenStart(tree.firstToken(full.ast.cond_expr))),
+                        posOf(newlines.items, tree.tokenStart(tree.lastToken(full.ast.cond_expr))),
+                    },
+                    .parts = partsOf(&tree, full.ast.cond_expr),
+                    .body = .{ first, last },
+                    .brace = switch (tree.nodeTag(body)) {
+                        .block, .block_semicolon, .block_two, .block_two_semicolon => if (lineOf(newlines.items, tree.tokenStart(end - 1)) < last) last else null,
+                        else => null,
+                    },
+                });
+            }
+        }
+        // From the outside in.
+        std.mem.sort(Arm, arms.items, {}, struct {
+            fn lt(_: void, a: Arm, b: Arm) bool {
+                return if (a.body[0] != b.body[0]) a.body[0] < b.body[0] else a.body[1] > b.body[1];
+            }
+        }.lt);
+        var lines: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        for (arms.items, 0..) |*arm, i| {
+            arm.outer = lines.get(arm.body[0]);
+            for (arm.body[0]..arm.body[1] + 1) |line| try lines.put(arena, @intCast(line), @intCast(i));
+        }
+        return .{ .arms = arms.items, .lines = lines };
+    }
+};
+
 /// The 1-based line of `offset`, given the offsets of the newlines.
 fn lineOf(newlines: []const usize, offset: usize) u32 {
     return @intCast(std.sort.lowerBound(usize, newlines, offset, struct {
@@ -400,6 +505,12 @@ fn lineOf(newlines: []const usize, offset: usize) u32 {
             return std.math.order(a, b);
         }
     }.order) + 1);
+}
+
+fn posOf(newlines: []const usize, offset: usize) Pos {
+    const line = lineOf(newlines, offset);
+    const start = if (line == 1) 0 else newlines[line - 2] + 1;
+    return .{ .line = line, .column = @intCast(offset - start + 1) };
 }
 
 /// A 1-based source position, as DWARF line tables give it.
@@ -1176,6 +1287,101 @@ test "sharedCodeLines: bodies without braces, not else if or labelled blocks" {
         \\    if (a) g();
         \\}
     );
+}
+
+test "IfBodies: the lines of each arm, with the innermost condition" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const bodies = try IfBodies.parse(arena.allocator(),
+        \\fn f(a: bool, b: bool, x: *u8) void {
+        \\    if (a)
+        \\        x.* = 1;
+        \\    if (a and
+        \\        b)
+        \\    {
+        \\        g();
+        \\        if (b) {
+        \\            x.* = 2;
+        \\        }
+        \\    } else if (b) {
+        \\        g();
+        \\    } else {
+        \\        x.* = if (a)
+        \\            3
+        \\        else
+        \\            4;
+        \\    }
+        \\    if (a) x.* = 5;
+        \\    while (a)
+        \\        x.* = 6;
+        \\    if (a) {}
+        \\    x.* = 7;
+        \\}
+    );
+    // Per line: the condition's first and last, whether it is the `else`, and
+    // the line of the condition around it.
+    const Want = struct { u32, u32, u32, bool, ?u32 };
+    const want = [_]Want{
+        .{ 3, 2, 2, false, null },
+        .{ 6, 4, 5, false, null },
+        .{ 7, 4, 5, false, null },
+        .{ 8, 4, 5, false, null },
+        .{ 9, 8, 8, false, 4 },
+        .{ 10, 8, 8, false, 4 },
+        .{ 12, 11, 11, false, null },
+        .{ 14, 11, 11, true, null },
+        .{ 15, 14, 14, false, 11 },
+        .{ 16, 11, 11, true, null },
+        .{ 17, 14, 14, true, 11 },
+        .{ 18, 11, 11, true, null },
+    };
+    for (want) |w| {
+        const line, const first, const last, const otherwise, const outer = w;
+        const arm = bodies.arms[bodies.lines.get(line).?];
+        try std.testing.expectEqual(.{ first, last, otherwise }, .{ arm.first, arm.last, arm.otherwise });
+        try std.testing.expectEqual(outer, if (arm.outer) |o| bodies.arms[o].first else null);
+    }
+    try std.testing.expectEqual(want.len, bodies.lines.count());
+    for (want) |w| {
+        const arm = bodies.arms[bodies.lines.get(w[0]).?];
+        try std.testing.expectEqual(w[0] == 10 or w[0] == 18, arm.brace == w[0]);
+    }
+}
+
+test "IfBodies: a source that does not parse has no bodies" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][:0]const u8{ "fn f() void { if (a) fn() }", "fn f() void {\n if (a)\n g();" }) |source| {
+        const bodies = try IfBodies.parse(arena.allocator(), source);
+        try std.testing.expectEqual(0, bodies.arms.len);
+    }
+}
+
+test "IfBodies: which conditions have parts with counters" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { [:0]const u8, IfBodies.Parts }{
+        .{ "a", .none },
+        .{ "!(a == b)", .none },
+        .{ "a and (b or c)", .plain },
+        .{ "!(a or b)", .other },
+        .{ "a and !(b or c)", .other },
+        .{ "(a and b) == c", .other },
+        .{ "f() catch false", .other },
+        .{ "a orelse b", .other },
+    }) |case| {
+        const cond, const want = case;
+        const src = try std.fmt.allocPrintSentinel(arena.allocator(), "fn f() void {{\n if ({s})\n g();\n}}", .{cond}, 0);
+        const bodies = try IfBodies.parse(arena.allocator(), src);
+        try std.testing.expectEqual(want, bodies.arms[0].parts);
+    }
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(arena.allocator(), "fn f() void {\n if (a");
+    for (0..60_000) |_| try source.appendSlice(arena.allocator(), " and a");
+    try source.appendSlice(arena.allocator(), ")\n g();\n}");
+    const long = try arena.allocator().dupeSentinel(u8, source.items, 0);
+    const bodies = try IfBodies.parse(arena.allocator(), long);
+    try std.testing.expectEqual(.plain, bodies.arms[0].parts);
 }
 
 fn expectSharedLines(want: []const u32, source: [:0]const u8) !void {

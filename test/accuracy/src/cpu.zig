@@ -9,9 +9,8 @@ pub fn classify(n: u32) u32 {
     } else {
         r += 2; //@X
     }
-    // Without LSE this body can read as run, so it has no marker (#70).
     if (n > 1000) {
-        r += 100;
+        r += 100; //@M
     }
     return r;
 }

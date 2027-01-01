@@ -128,6 +128,7 @@ pub fn build(b: *std.Build) void {
     itest_options.addOptionPathUntracked("zero_setup_dir", b.path("test/zero-setup"));
     // No setup either, one failing and one passing test binary.
     itest_options.addOptionPathUntracked("mixed_dir", b.path("test/mixed"));
+    itest_options.addOptionPathUntracked("modes_dir", b.path("test/modes"));
     itest_options.addOptionPathUntracked("two_binaries_dir", b.path("test/two-binaries"));
     // Shaped like `zig init`: a module shared by an exe, its tests and a library's tests.
     itest_options.addOptionPathUntracked("shared_module_dir", b.path("test/shared-module"));

@@ -99,6 +99,8 @@ pub const Analysis = struct {
     /// Line tables that could not be read, so their lines are missing from all
     /// of the above.
     unreadable_line_tables: usize = 0,
+    /// See `flow.Result.optimised`.
+    optimised: bool = false,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *Analysis) void {
@@ -301,7 +303,7 @@ pub fn analyze(
     hits = try dropPastEof(allocator, io, hits);
     coverable = try dropPastEof(allocator, io, coverable);
     left_out = try dropPastEof(allocator, io, left_out);
-    return .{ .counters_len = countersLen(image), .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
+    return .{ .counters_len = countersLen(image), .hits = hits, .coverable = coverable, .blocks = blocks, .unsettled = left_out, .functions = functions, .unreadable_line_tables = unreadable, .optimised = lines.optimised, .allocator = allocator };
 }
 
 /// A runtime address in the binary's own address space.
@@ -333,8 +335,6 @@ const AttributionInput = struct {
     counts: []const u8,
     blocks: []const ResolvedLocation,
     slide: i64,
-    /// The lines found are not reported as run, they only unsettle misses.
-    only_unsettles: bool = false,
 };
 
 /// The lines that ran, and the rows of every line that has a verdict. Each line
@@ -347,27 +347,43 @@ fn judgeLines(
     in: AttributionInput,
     flow_result: ?flow.Result,
     unsettled: *std.ArrayList(ResolvedLocation),
-) ResolveError!struct { coverable: []ResolvedLocation, hits: []ResolvedLocation } {
-    const by_table = try attribute(allocator, io, info, in, flow_result);
-    defer allocator.free(by_table.states);
-    errdefer freeLocations(allocator, by_table.hits);
-
+) ResolveError!struct { coverable: []ResolvedLocation, hits: []ResolvedLocation, optimised: bool } {
     // The optimiser can merge the increments of several paths into one, or
     // leave the table naming other code than the increment's, and then lines
     // that ran come out missed. Read the counters a second time, from the code
     // that increments them, and leave out the missed lines which that finds to
     // have run. It is no proof that they ran: where a jump table's edge is not
     // known, an increment can be taken for another counter's.
-    const followed_hits = if (in.image) |im|
-        try hitsByIncrement(allocator, io, info, im, in)
-    else
-        try allocator.alloc(ResolvedLocation, 0);
+    var by_increment: ?flow.Result = if (in.image) |im| try followIncrements(allocator, im, in) else null;
+    defer if (by_increment) |*result| result.deinit(allocator);
+
+    const by_table = try attribute(allocator, io, info, in, flow_result, .{ .table = if (by_increment) |*result| result else null });
+    defer allocator.free(by_table.states);
+    errdefer freeLocations(allocator, by_table.hits);
+
+    const followed_hits = hits: {
+        const result = by_increment orelse break :hits try allocator.alloc(ResolvedLocation, 0);
+        if (!result.followed) break :hits try allocator.alloc(ResolvedLocation, 0);
+        const attributed = try attribute(allocator, io, info, in, result, .increments);
+        allocator.free(attributed.states);
+        break :hits attributed.hits;
+    };
     defer freeLocations(allocator, followed_hits);
     try doubtMissed(allocator, in.coverable, by_table.states, followed_hits);
 
     const coverable = try dropUnsettledRows(allocator, in.coverable, by_table.states, by_table.hits, unsettled);
-    return .{ .coverable = coverable, .hits = by_table.hits };
+    return .{ .coverable = coverable, .hits = by_table.hits, .optimised = if (by_increment) |r| r.optimised else false };
 }
+
+/// How `attribute` reads the counters.
+const Reading = union(enum) {
+    /// From the addresses in the compiler's table. Holds the other reading,
+    /// where there is one, to check this one against.
+    table: ?*const flow.Result,
+    /// From the code that increments them. The lines it finds are not reported
+    /// as run, they only unsettle misses.
+    increments,
+};
 
 /// The lines that ran, and each line-table row's state, under one reading of
 /// the counters. The caller owns both.
@@ -377,6 +393,7 @@ fn attribute(
     info: *debug.Info,
     in: AttributionInput,
     flow_result: ?flow.Result,
+    reading: Reading,
 ) ResolveError!struct { states: []RowState, hits: []ResolvedLocation } {
     const flow_input: ?FlowInput = if (flow_result) |r| .{ .result = r, .spans = in.spans } else null;
     const row_regions = try allocator.alloc(u32, in.coverable.len);
@@ -388,7 +405,18 @@ fn attribute(
     const doubted = try allocator.alloc(bool, in.coverable.len);
     defer allocator.free(doubted);
     @memset(doubted, false);
-    if (flow_input) |fl| try doubtSharedRows(allocator, io, fl.result, in.coverable, states, row_regions, doubted);
+    var bodies: ?Bodies = null;
+    defer if (bodies) |*b| b.deinit();
+    if (flow_input) |fl| {
+        try doubtSharedRows(allocator, io, fl.result, in.coverable, states, row_regions, doubted);
+        switch (reading) {
+            .table => |by_increment| {
+                bodies = try .init(allocator, io, fl.result, by_increment, in.coverable, states, row_regions);
+                try doubtBodyRows(&bodies.?, states, doubted);
+            },
+            .increments => {},
+        }
+    }
     if (flow_input) |fl| try settleChoices(allocator, fl.result, in.coverable, states, row_regions);
 
     // The first line each counter block really executes, which tells which
@@ -417,7 +445,7 @@ fn attribute(
             try hit_rows.append(allocator, @intCast(i));
         }
         const owned = try list.toOwnedSlice(allocator);
-        const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states, .only_unsettles = in.only_unsettles };
+        const doubt: Doubt = .{ .rows = hit_rows.items, .doubted = doubted, .states = states, .only_unsettles = reading == .increments };
         break :hits try dropUnprovenBranches(allocator, io, owned, from_flow.items, in.blocks, in.counts, entries.items, doubt);
     };
     errdefer freeLocations(allocator, hits);
@@ -426,25 +454,23 @@ fn attribute(
     if (flow_input) |fl| {
         const calls = try flow.runCalls(allocator, in.image.?, fl.result, in.flow_fns);
         defer allocator.free(calls);
-        hits = try addInlinedCallHits(allocator, info, fl.spans, calls, hits);
+        var unproven: std.ArrayList(ResolvedLocation) = .empty;
+        defer {
+            for (unproven.items) |loc| allocator.free(loc.file);
+            unproven.deinit(allocator);
+        }
+        hits = try addInlinedCallHits(allocator, info, fl, calls, if (bodies) |*b| b else null, hits, &unproven);
+        try doubtMissed(allocator, in.coverable, states, unproven.items);
     }
     return .{ .states = states, .hits = hits };
 }
 
-/// The lines that ran when each counter is applied to the code that increments
-/// it. None where the binary has no function in which that differs.
-fn hitsByIncrement(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    info: *debug.Info,
-    image: cfg_binary.Image,
-    in: AttributionInput,
-) ResolveError![]ResolvedLocation {
-    const c = image.counters orelse return allocator.alloc(ResolvedLocation, 0);
+/// The control flow with each counter applied to the code that increments it,
+/// or null when the binary does not say where the counters are.
+fn followIncrements(allocator: std.mem.Allocator, image: cfg_binary.Image, in: AttributionInput) ResolveError!?flow.Result {
+    const c = image.counters orelse return null;
     // A table that does not match, or wraps the address space, is damaged.
-    if (c.len != in.block_pcs.len or c.len > std.math.maxInt(u64) - c.addr) {
-        return allocator.alloc(ResolvedLocation, 0);
-    }
+    if (c.len != in.block_pcs.len or c.len > std.math.maxInt(u64) - c.addr) return null;
     const probes = try allocator.alloc(flow.Probe, in.block_pcs.len);
     defer allocator.free(probes);
     // The table lists the blocks in the order of their counters.
@@ -454,14 +480,7 @@ fn hitsByIncrement(
         .counter = c.addr + i,
     };
     std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
-    var result = try flow.analyze(allocator, image, probes);
-    defer result.deinit(allocator);
-    if (!result.followed) return allocator.alloc(ResolvedLocation, 0);
-    var second = in;
-    second.only_unsettles = true;
-    const attributed = try attribute(allocator, io, info, second, result);
-    allocator.free(attributed.states);
-    return attributed.hits;
+    return try flow.analyze(allocator, image, probes);
 }
 
 /// Marks as unknown the rows of the lines in `found`, so that such a line is
@@ -702,13 +721,19 @@ const FlowInput = struct { result: flow.Result, spans: []const Span };
 /// `flow.runCalls`). The range having run is not enough: it may hold only code
 /// moved out of a branch that was not taken.
 ///
+/// With `bodies`, the call has to prove its line (`Bodies.proves`): calls of
+/// two paths can be merged into one that keeps the record of either. The lines
+/// where none does are appended to `unproven`.
+///
 /// Takes ownership of `hits` on success.
 fn addInlinedCallHits(
     allocator: std.mem.Allocator,
     info: *debug.Info,
-    spans: []const Span,
+    flow_input: FlowInput,
     calls: []const u64,
+    bodies: ?*Bodies,
     hits: []ResolvedLocation,
+    unproven: *std.ArrayList(ResolvedLocation),
 ) error{OutOfMemory}![]ResolvedLocation {
     var seen: std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80) = .empty;
     defer seen.deinit(allocator);
@@ -718,10 +743,10 @@ fn addInlinedCallHits(
     defer list.deinit(allocator);
     errdefer for (list.items) |loc| allocator.free(loc.file);
     switch (info.impl) {
-        .elf => |*ef| if (ef.dwarf) |*d| try inlinedCalls(allocator, d, spans, calls, &seen, &list),
+        .elf => |*ef| if (ef.dwarf) |*d| try inlinedCalls(allocator, d, flow_input, calls, bodies, &seen, &list, unproven),
         .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
             const of = &(maybe_of.* catch continue);
-            try inlinedCalls(allocator, &of.dwarf, spans, calls, &seen, &list);
+            try inlinedCalls(allocator, &of.dwarf, flow_input, calls, bodies, &seen, &list, unproven);
         },
     }
     if (list.items.len == 0) return hits;
@@ -733,10 +758,12 @@ fn addInlinedCallHits(
 fn inlinedCalls(
     allocator: std.mem.Allocator,
     d: *const debug.Dwarf,
-    spans: []const Span,
+    flow_input: FlowInput,
     calls: []const u64,
+    bodies: ?*Bodies,
     seen: *std.HashMapUnmanaged(LineKey, void, LineKey.Context, 80),
     out: *std.ArrayList(ResolvedLocation),
+    unproven: *std.ArrayList(ResolvedLocation),
 ) error{OutOfMemory}!void {
     for (d.compile_units.items(.compile_unit)) |*cu| {
         // The line enumeration has already populated these caches.
@@ -747,11 +774,19 @@ fn inlinedCalls(
             // calls from different lines are left with.
             const call = cu.funcs.items[@backingInt(fi)].call_loc orelse continue;
             if (call.line == 0) continue;
-            const start = Span.vaddrOf(spans, .{ .obj = @intFromPtr(d), .addr = low }) orelse continue;
-            const n = std.sort.lowerBound(u64, calls, start, debug.Dwarf.order_u64);
+            const start = Span.vaddrOf(flow_input.spans, .{ .obj = @intFromPtr(d), .addr = low }) orelse continue;
+            var n = std.sort.lowerBound(u64, calls, start, debug.Dwarf.order_u64);
             if (n == calls.len or calls[n] - start >= high - low) continue;
             const file = try sourcePath(allocator, cu, slc, call.file) orelse continue;
             errdefer allocator.free(file);
+            if (bodies) |b| {
+                while (n < calls.len and calls[n] - start < high - low) : (n += 1) {
+                    if (try b.proves(@intCast(flow_input.result.regionAt(calls[n]).?), file, call.line)) break;
+                } else {
+                    try unproven.append(allocator, .{ .file = file, .line = call.line, .column = call.column });
+                    continue;
+                }
+            }
             const gop = try seen.getOrPut(allocator, .{ .file = file, .line = call.line });
             if (gop.found_existing) {
                 allocator.free(file);
@@ -788,39 +823,9 @@ fn doubtSharedRows(
     const arena = arena_state.allocator();
     var files: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, void)) = .empty;
 
-    // Rows of one line in one function, next to each other.
-    var order: std.ArrayList(u32) = .empty;
-    defer order.deinit(allocator);
-    for (row_regions, coverable, 0..) |region, row, i| {
-        if (region != no_region and row.line != 0 and states[i] != .inherited) try order.append(allocator, @intCast(i));
-    }
-    const Ctx = struct {
-        result: flow.Result,
-        coverable: []const ResolvedLocation,
-        row_regions: []const u32,
-
-        fn compare(c: @This(), a: u32, b: u32) std.math.Order {
-            const fa = c.result.regions[c.row_regions[a]].function;
-            const fb = c.result.regions[c.row_regions[b]].function;
-            if (fa != fb) return std.math.order(fa, fb);
-            if (c.coverable[a].line != c.coverable[b].line) return std.math.order(c.coverable[a].line, c.coverable[b].line);
-            return std.mem.order(u8, c.coverable[a].file, c.coverable[b].file);
-        }
-
-        fn lessThan(c: @This(), a: u32, b: u32) bool {
-            return c.compare(a, b) == .lt;
-        }
-    };
-    const ctx: Ctx = .{ .result = result, .coverable = coverable, .row_regions = row_regions };
-    std.mem.sort(u32, order.items, ctx, Ctx.lessThan);
-
-    var start: usize = 0;
-    while (start < order.items.len) {
-        var end = start + 1;
-        while (end < order.items.len and ctx.compare(order.items[start], order.items[end]) == .eq) end += 1;
-        const rows = order.items[start..end];
-        start = end;
-
+    var lines: LineRows = try .init(allocator, result, coverable, states, row_regions);
+    defer lines.deinit(allocator);
+    while (lines.next()) |rows| {
         const led_to = for (rows) |row| {
             const region = row_regions[row];
             if (states[row] == .hit or !result.reachable(region)) continue;
@@ -847,6 +852,315 @@ fn doubtSharedRows(
             if (states[row] == .hit) doubted[row] = true;
         }
     }
+}
+
+/// The rows of each line in each function.
+const LineRows = struct {
+    result: flow.Result,
+    coverable: []const ResolvedLocation,
+    row_regions: []const u32,
+    order: []u32,
+    at: usize = 0,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        result: flow.Result,
+        coverable: []const ResolvedLocation,
+        /// Leaves out the rows that say nothing about their line, unless null.
+        states: ?[]const RowState,
+        row_regions: []const u32,
+    ) !LineRows {
+        var order: std.ArrayList(u32) = .empty;
+        errdefer order.deinit(allocator);
+        for (row_regions, coverable, 0..) |region, row, i| {
+            if (region == no_region or row.line == 0) continue;
+            if (states == null or states.?[i] != .inherited) try order.append(allocator, @intCast(i));
+        }
+        const self: LineRows = .{
+            .result = result,
+            .coverable = coverable,
+            .row_regions = row_regions,
+            .order = try order.toOwnedSlice(allocator),
+        };
+        std.mem.sort(u32, self.order, self, lessThan);
+        return self;
+    }
+
+    fn deinit(self: *LineRows, allocator: std.mem.Allocator) void {
+        allocator.free(self.order);
+        self.* = undefined;
+    }
+
+    fn next(self: *LineRows) ?[]const u32 {
+        const start = self.at;
+        if (start == self.order.len) return null;
+        self.at += 1;
+        while (self.at < self.order.len and self.compare(self.order[start], self.order[self.at]) == .eq) self.at += 1;
+        return self.order[start..self.at];
+    }
+
+    /// The rows of line `line` of file `path` in the function whose first
+    /// region is `function`.
+    fn ofLine(self: LineRows, function: u32, path: []const u8, line: u32) []const u32 {
+        const Key = struct {
+            rows: LineRows,
+            function: u32,
+            path: []const u8,
+            line: u32,
+
+            fn order(k: @This(), other: u32) std.math.Order {
+                const theirs = k.rows.result.regions[k.rows.row_regions[other]].function;
+                if (k.function != theirs) return std.math.order(k.function, theirs);
+                if (k.line != k.rows.coverable[other].line) return std.math.order(k.line, k.rows.coverable[other].line);
+                return std.mem.order(u8, k.path, k.rows.coverable[other].file);
+            }
+        };
+        const first, const end = std.sort.equalRange(u32, self.order, Key{ .rows = self, .function = function, .path = path, .line = line }, Key.order);
+        return self.order[first..end];
+    }
+
+    fn compare(self: LineRows, a: u32, b: u32) std.math.Order {
+        const fa = self.result.regions[self.row_regions[a]].function;
+        const fb = self.result.regions[self.row_regions[b]].function;
+        if (fa != fb) return std.math.order(fa, fb);
+        if (self.coverable[a].line != self.coverable[b].line) return std.math.order(self.coverable[a].line, self.coverable[b].line);
+        return std.mem.order(u8, self.coverable[a].file, self.coverable[b].file);
+    }
+
+    fn lessThan(self: LineRows, a: u32, b: u32) bool {
+        return self.compare(a, b) == .lt;
+    }
+};
+
+/// An optimised build can move the code of an `if` body to where the paths
+/// join, or give its line to the path around the body, on that path's counter
+/// for one, so that code of the line runs when the body did not. What the code
+/// does tells little: any instruction can be moved. So a line of a body
+/// (`branches.IfBodies`) counts as run only when some of its code that ran
+/// is in a block only that body leads to (`Bodies.wayTo`), and both readings of
+/// the counters show that block to have run. The table alone does not: it names
+/// one copy of a block for a counter that every copy adds to, and one address
+/// for blocks folded into one.
+///
+/// Where no code of a line proves it, its rows are marked in `doubted`. Where
+/// all of them are on the other arm's path, those that did not run say as
+/// little, and become `unknown` unless the condition did not run either.
+fn doubtBodyRows(bodies: *Bodies, states: []RowState, doubted: []bool) !void {
+    while (bodies.lines.next()) |rows| {
+        const row_regions = bodies.lines.row_regions;
+        if (!bodies.judged(row_regions[rows[0]])) continue;
+        const at = bodies.lines.coverable[rows[0]];
+        const arm = try bodies.armAt(row_regions[rows[0]], at.file, at.line) orelse continue;
+        var elsewhere = true;
+        const unproven = for (rows) |row| {
+            const way = try bodies.wayTo(row_regions[row], arm, at.file);
+            if (way == .other) continue;
+            elsewhere = false;
+            if (states[row] == .hit and way == .body and bodies.agrees(row_regions[row])) break false;
+        } else true;
+        if (!unproven) continue;
+        for (rows) |row| {
+            doubted[row] = true;
+            if (elsewhere and states[row] == .missed and !neverRan(bodies.lines, states, row, arm)) states[row] = .unknown;
+        }
+    }
+}
+
+/// What code shows about the lines of `if` bodies.
+const Bodies = struct {
+    /// For what is kept of each source file.
+    arena: std.heap.ArenaAllocator,
+    io: std.Io,
+    lines: LineRows,
+    /// With the rows that say nothing about their line.
+    all: LineRows,
+    /// The reading from the increments, which has the same regions. Null where
+    /// there is none, and then nothing is proved.
+    increments: ?*const flow.Result,
+    files: std.StringHashMapUnmanaged(branches.IfBodies) = .empty,
+    /// What `waysOf` found last. Lines come in order, so an arm is seldom asked
+    /// for again after another, and to keep them all takes too much memory.
+    ways: struct { function: u32 = no_region, arm: *const Arm = undefined, found: []const flow.Way = &.{} } = .{},
+    ways_arena: std.heap.ArenaAllocator,
+
+    const Arm = branches.IfBodies.Arm;
+
+    fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        result: flow.Result,
+        by_increment: ?*const flow.Result,
+        coverable: []const ResolvedLocation,
+        states: []const RowState,
+        row_regions: []const u32,
+    ) !Bodies {
+        var lines: LineRows = try .init(allocator, result, coverable, states, row_regions);
+        errdefer lines.deinit(allocator);
+        var all: LineRows = try .init(allocator, result, coverable, null, row_regions);
+        errdefer all.deinit(allocator);
+        return .{
+            .arena = .init(allocator),
+            .io = io,
+            .lines = lines,
+            .all = all,
+            .increments = by_increment,
+            .ways_arena = .init(allocator),
+        };
+    }
+
+    fn deinit(self: *Bodies) void {
+        self.lines.deinit(self.arena.child_allocator);
+        self.all.deinit(self.arena.child_allocator);
+        self.ways_arena.deinit();
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Whether the lines of `if` bodies in the function of region `r` have to be
+    /// proved: in optimised code, and where the increments cannot be read, as in
+    /// Debug builds for a CPU without atomic adds. Other Debug code stays where
+    /// its counters are.
+    fn judged(self: *const Bodies, r: u32) bool {
+        const by_increment = self.increments orelse return true;
+        const entry = by_increment.regions[by_increment.regions[r].function];
+        return by_increment.optimised or entry.rearranged or entry.unread;
+    }
+
+    /// The innermost arm that `line` is in the body of, among those whose
+    /// condition has code in the function of region `r`. A condition known at
+    /// compile time has none, nor has one around the function's declaration.
+    /// One that an optimised build reduced to a choice of values can have none
+    /// either, so where blocks are not as generated every arm counts.
+    fn armAt(self: *Bodies, r: u32, path: []const u8, line: u32) !?*const Arm {
+        const arena = self.arena.allocator();
+        const file = try self.files.getOrPut(arena, path);
+        if (!file.found_existing) {
+            file.key_ptr.* = try arena.dupe(u8, path);
+            // A source that cannot be read or parsed has no bodies.
+            file.value_ptr.* = if (std.Io.Dir.cwd().readFileAllocOptions(self.io, path, arena, .limited(8 * 1024 * 1024), .of(u8), 0)) |src|
+                try branches.IfBodies.parse(arena, src)
+            else |_|
+                .{};
+        }
+        const function = self.lines.result.regions[r].function;
+        const as_generated = if (self.increments) |i| !i.regions[function].rearranged else false;
+        var next = file.value_ptr.lines.get(line);
+        while (next) |i| {
+            const arm = &file.value_ptr.arms[i];
+            if (!as_generated) return arm;
+            next = arm.outer;
+            // The code of a line that only closes the body is that of what
+            // follows, such as the next round of a loop.
+            if (arm.brace == line) continue;
+            for (arm.first..arm.last + 1) |l| for (self.all.ofLine(function, path, @intCast(l))) |row| {
+                if (inCondition(arm, self.all.coverable[row])) return arm;
+            };
+        }
+        return null;
+    }
+
+    /// Whether a call of `line` in region `r`, which the table says ran, shows
+    /// that the line did.
+    fn proves(self: *Bodies, r: u32, path: []const u8, line: u32) !bool {
+        if (!self.judged(r)) return true;
+        const arm = try self.armAt(r, path, line) orelse return true;
+        return try self.wayTo(r, arm, path) == .body and self.agrees(r);
+    }
+
+    /// Whether the increments show region `r` to have run too.
+    fn agrees(self: Bodies, r: u32) bool {
+        return if (self.increments) |i| i.regions[r].status == .executed else false;
+    }
+
+    const Way = enum { unknown, body, other };
+
+    /// Whether control always gets to region `r` from the condition of `arm` by
+    /// the way to the body, or always by the way to the other arm: on every
+    /// path, the last branch of the condition left it that way. The compiler
+    /// can copy the condition, and then the copies have to agree. `unknown`
+    /// where a path has no such branch, as when its code lost its line.
+    fn wayTo(self: *Bodies, r: u32, arm: *const Arm, path: []const u8) !Way {
+        const by_increment = self.increments orelse return .unknown;
+        const function = by_increment.regions[r].function;
+        if (self.ways.function != function or self.ways.arm != arm) {
+            _ = self.ways_arena.reset(.retain_capacity);
+            self.ways = .{ .function = function, .arm = arm, .found = try self.waysOf(by_increment, function, arm, path) };
+        }
+        return switch (self.ways.found[r - function]) {
+            .then => if (arm.otherwise) .other else .body,
+            .otherwise => if (arm.otherwise) .body else .other,
+            .unreached, .unknown => .unknown,
+        };
+    }
+
+    /// Per region of `function`, the way control last left the condition of
+    /// `arm`. A branch is one of the condition if it has code between its first
+    /// and last token: others can share its line.
+    ///
+    /// Which way is which comes from the order of the counters. This relies on
+    /// Zig numbering them as it generates the blocks, and generating the `then`
+    /// arm before the `else` arm. Nothing in the binary says so. Counters that
+    /// are not all before or all after those of the other way tell nothing.
+    /// If Zig swapped the arms, code of a body would be taken for the other
+    /// arm's, and the lines that ran would be left out. On AArch64 the
+    /// integration test fails then: it wants such lines of `cpu.zig` run in a
+    /// Debug build without atomic adds.
+    ///
+    /// The operands of `and` and `or` have counters too, in the same order as
+    /// long as none is negated: that of the way on which more is true is lower.
+    /// They matter only in optimised code, where an operand can lead straight to
+    /// an arm. Elsewhere the operands meet before the arms part.
+    fn waysOf(self: *Bodies, by_increment: *const flow.Result, function: u32, arm: *const Arm, path: []const u8) ![]const flow.Way {
+        const arena = self.ways_arena.allocator();
+        const left = try arena.alloc(?[2]flow.Way, by_increment.regionCount(function));
+        const operands = arm.parts != .none and (by_increment.optimised or by_increment.regions[function].rearranged);
+        // A branch without code of the condition or body may be the rest of the
+        // condition, without its line. One of the condition is looked at below.
+        for (left, function..) |*l, r| l.* = if (operands and by_increment.nextOf(@intCast(r)).len > 1) @splat(.unknown) else null;
+        if (operands and arm.parts == .other) return by_increment.lastWays(arena, function, left);
+        for (arm.body[0]..arm.body[1] + 1) |line| for (self.lines.ofLine(function, path, @intCast(line))) |row| {
+            left[self.lines.row_regions[row] - function] = null;
+        };
+        for (arm.first..arm.last + 1) |line| for (self.lines.ofLine(function, path, @intCast(line))) |row| {
+            if (!inCondition(arm, self.lines.coverable[row])) continue;
+            const r = self.lines.row_regions[row];
+            left[r - function] = null;
+            const next = by_increment.nextOf(r);
+            if (next.len != 2) continue;
+            // Without counters, as at a bounds check, it tells no arm.
+            const a = firstCounters(by_increment, next[0]) orelse continue;
+            const b = firstCounters(by_increment, next[1]) orelse continue;
+            left[r - function] = if (a[1] < b[0]) .{ .then, .otherwise } else if (b[1] < a[0]) .{ .otherwise, .then } else @splat(.unknown);
+        };
+        return by_increment.lastWays(arena, function, left);
+    }
+
+    fn inCondition(arm: *const Arm, row: ResolvedLocation) bool {
+        const at: branches.Pos = .{ .line = row.line, .column = @intCast(row.column) };
+        return !branches.Pos.lessThan({}, at, arm.condition[0]) and !branches.Pos.lessThan({}, arm.condition[1], at);
+    }
+
+    /// The counters of region `r`, or of the one it jumps to: unoptimised code
+    /// branches to a jump of its own for each arm.
+    fn firstCounters(result: *const flow.Result, r: u32) ?[2]u64 {
+        if (result.regions[r].counters) |c| return c;
+        const next = result.nextOf(r);
+        return if (next.len == 1) result.regions[next[0]].counters else null;
+    }
+};
+
+/// Whether `lines` has rows, in the function and file of `row`, that all did
+/// not run.
+fn neverRan(rows: LineRows, states: []const RowState, row: u32, lines: *const branches.IfBodies.Arm) bool {
+    var any = false;
+    var line = lines.first;
+    while (line <= lines.last) : (line += 1) {
+        for (rows.ofLine(rows.result.regions[rows.row_regions[row]].function, rows.coverable[row].file, line)) |other| {
+            if (states[other] != .missed) return false;
+            any = true;
+        }
+    }
+    return any;
 }
 
 /// Marks as hit the lines that certainly ran although no single block of
@@ -1098,7 +1412,7 @@ const Doubt = struct {
     rows: []const u32,
     doubted: []const bool,
     states: []RowState,
-    /// See `AttributionInput`. A row that nothing shows to have run or not is
+    /// As in `Reading.increments`. A row that nothing shows to have run or not is
     /// kept then, or its line would stay missed.
     only_unsettles: bool = false,
 };
@@ -1887,6 +2201,12 @@ test "repairRows leaves a function that starts with code alone" {
 const Verdict = enum { run, missed, not_settled };
 const TestCounter = struct { pc: u64, count: u8 };
 
+fn testCode(arena: std.mem.Allocator, words: []const u32) ![]const u8 {
+    const code = try arena.alloc(u8, words.len * 4);
+    for (words, 0..) |w, i| std.mem.writeInt(u32, code[i * 4 ..][0..4], w, .little);
+    return code;
+}
+
 /// Runs `judgeLines` over one AArch64 function at address 0 whose counters
 /// start at 0x1000, and returns the verdict on each row's line. Row `i` is
 /// line `i + 1` of `file`.
@@ -1898,27 +2218,46 @@ fn testVerdicts(
     row_addrs: [rows]u64,
     file: []const u8,
     columns: [rows]u32,
+    more: struct {
+        /// How many functions of unoptimised code the binary has besides.
+        plain: u32 = 0,
+        /// An inlined range of one call instruction, and the line of `file`
+        /// that the inlined function was called from.
+        inlined: ?struct { addr: u64, line: u32 } = null,
+    },
 ) ![rows]Verdict {
     const a = std.testing.allocator;
-    const code = try a.alloc(u8, words.len * 4);
-    defer a.free(code);
-    for (words, 0..) |w, i| std.mem.writeInt(u32, code[i * 4 ..][0..4], w, .little);
-    var functions = [_]cfg_binary.Function{.{ .addr = 0, .code = code }};
-    const image: cfg_binary.Image = .{ .arch = .aarch64, .functions = &functions, .counters = .{ .addr = 0x1000, .len = table.len } };
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const functions = try arena.alloc(cfg_binary.Function, 1 + more.plain);
+    functions[0] = .{ .addr = 0, .code = try testCode(arena, words) };
+    var all: std.ArrayList(TestCounter) = .empty;
+    try all.appendSlice(arena, table);
+    for (functions[1..], 0..) |*f, i| {
+        const counter: u32 = @intCast(all.items.len);
+        f.* = .{
+            .addr = words.len * 4 + i * 0x20,
+            .code = try testCode(arena, &.{
+                0xB000_0008, 0x9100_0108 | (counter << 10), 0x3829_0109, //       entry: its first counter
+                0x3400_0088, //                                                 cbz w8, to the ret
+                0xB000_0008, 0x9100_0108 | ((counter + 1) << 10), 0x3829_0109, // its second
+                0xD65F_03C0, //                                                 ret
+            }),
+        };
+        try all.appendSlice(arena, &.{ .{ .pc = f.addr, .count = 1 }, .{ .pc = f.addr + 0x10, .count = 1 } });
+    }
+    const image: cfg_binary.Image = .{ .arch = .aarch64, .functions = functions, .counters = .{ .addr = 0x1000, .len = all.items.len } };
 
-    const pcs = try a.alloc(u64, table.len);
-    defer a.free(pcs);
-    const counts = try a.alloc(u8, table.len);
-    defer a.free(counts);
-    const probes = try a.alloc(flow.Probe, table.len);
-    defer a.free(probes);
-    for (table, pcs, counts, probes) |t, *pc, *count, *pr| {
+    const pcs = try arena.alloc(u64, all.items.len);
+    const counts = try arena.alloc(u8, all.items.len);
+    const probes = try arena.alloc(flow.Probe, all.items.len);
+    for (all.items, pcs, counts, probes) |t, *pc, *count, *pr| {
         pc.* = t.pc;
         count.* = t.count;
         pr.* = .{ .addr = t.pc, .executed = t.count != 0 };
     }
-    const blocks = try a.alloc(ResolvedLocation, table.len); // no lines known
-    defer a.free(blocks);
+    const blocks = try arena.alloc(ResolvedLocation, all.items.len); // no lines known
     @memset(blocks, .{ .file = "", .line = 0, .column = 0 });
     std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
     var by_table = try flow.analyze(a, image, probes);
@@ -1935,14 +2274,34 @@ fn testVerdicts(
         unsettled.deinit(a);
     }
 
-    // No debug info: only inlined calls are looked up in it.
+    // Only inlined calls are looked up in the debug info.
     var elf: debug.ElfFile = undefined;
     elf.dwarf = null;
+    if (more.inlined) |call| {
+        elf.dwarf = @as(debug.Dwarf, undefined);
+        const units = &elf.dwarf.?.compile_units;
+        units.* = .empty;
+        try units.append(arena, undefined);
+        const cu = &units.items(.compile_unit)[0];
+        cu.comp_dir = null;
+        cu.src_loc_cache = .{
+            .line_table = .{},
+            .directories = &.{.{ .path = "" }},
+            .files = try arena.dupe(@TypeOf(cu.src_loc_cache.?.directories[0]), &.{.{ .path = file }}),
+            .version = 5,
+        };
+        cu.funcs = .empty;
+        try cu.funcs.append(arena, undefined);
+        cu.funcs.items[0].call_loc = .{ .line = call.line, .column = 9, .file = 0 };
+        cu.funcs_by_pc = .empty;
+        try cu.funcs_by_pc.append(arena, .{ .low_pc = call.addr, .high_pc = call.addr + 4, .func = @fromBackingInt(0) });
+    }
     var info: debug.Info = .{ .impl = .{ .elf = elf }, .coverage = undefined };
+    const dwarf_obj = if (info.impl.elf.dwarf) |*d| @intFromPtr(d) else 1;
     const lines = try judgeLines(a, std.testing.io, &info, .{
         .image = image,
         .flow_fns = &.{0},
-        .spans = &.{.{ .obj = 0, .addr = 0, .len = code.len, .vaddr = 0 }},
+        .spans = &.{ .{ .obj = 0, .addr = 0, .len = words.len * 4, .vaddr = 0 }, .{ .obj = dwarf_obj, .addr = 0, .len = words.len * 4, .vaddr = 0 } },
         .exec_keys = &.{},
         .block_keys = &.{},
         .coverable = coverable,
@@ -1989,7 +2348,7 @@ const misplaced_exit = struct {
 };
 
 test "a missed line that an increment shows was reached is not settled" {
-    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x20, 0x40 }, "", .{ 1, 1, 1 });
+    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x20, 0x40 }, "", .{ 1, 1, 1 }, .{});
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expectEqual(Verdict.not_settled, got[1]);
     try std.testing.expectEqual(Verdict.missed, got[2]);
@@ -2008,7 +2367,7 @@ test "a missed line stays not settled in a body with only a skipped operand for 
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
     defer a.free(path);
     // The success path is the body, the second exit the right side of the `or`.
-    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x40, 0x20 }, path, .{ 22, 14, 5 });
+    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x40, 0x20 }, path, .{ 22, 14, 5 }, .{});
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expectEqual(Verdict.missed, got[1]);
     try std.testing.expectEqual(Verdict.not_settled, got[2]);
@@ -2035,9 +2394,168 @@ test "a line that never ran is not run where a jump table's edge is unknown" {
         .{ .pc = 0x20, .count = 0 },
         .{ .pc = 0x2c, .count = 1 },
         .{ .pc = 0x40, .count = 0 },
-    }, .{ 0x0c, 0x34 }, "", .{ 1, 1 });
+    }, .{ 0x0c, 0x34 }, "", .{ 1, 1 }, .{});
     try std.testing.expectEqual(Verdict.run, got[0]);
-    try std.testing.expect(got[1] != .run);
+    try std.testing.expectEqual(Verdict.not_settled, got[1]);
+}
+
+test "a line of an if body is run only for code that the body's way alone leads to" {
+    const source =
+        \\fn f(c: bool, r: *u8) void { if (c)
+        \\        r.* = 1 else
+        \\        r.* = 2;
+        \\}
+    ;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = source });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    const words = [_]u32{
+        0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
+        0x3400_00A8, //                           0x0c cbz w8, 0x20
+        0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x10 `then`: counter 1
+        0x1400_0005, //                           0x1c b 0x30
+        0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x20 `else`: counter 2
+        0x9400_4000, //                           0x2c a call
+        0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x30 both: counter 3
+        0x9400_4000, //                           0x3c a call
+        0xD65F_03C0, //                           0x40 ret
+    };
+    const Case = struct {
+        counts: [4]u8 = .{ 1, 1, 0, 1 },
+        pcs: [4]u64 = .{ 0x00, 0x10, 0x20, 0x30 },
+        /// A counter that nothing adds to, as where a block was folded into the
+        /// entry: only optimised code has one.
+        optimised: bool = true,
+        /// See `testVerdicts`.
+        plain: u32 = 0,
+        call: ?struct { addr: u64, line: u32 } = null,
+        then_row: u64,
+        else_row: u64,
+        condition: Verdict = .run,
+        want: [2]Verdict,
+    };
+    for ([_]Case{
+        .{ .then_row = 0x1c, .else_row = 0x2c, .want = .{ .run, .missed } },
+        .{ .counts = .{ 1, 0, 1, 1 }, .then_row = 0x1c, .else_row = 0x2c, .want = .{ .missed, .run } },
+        // The row of a body is on the counter of the other arm.
+        .{ .counts = .{ 1, 0, 1, 1 }, .then_row = 0x2c, .else_row = 0x2c, .want = .{ .not_settled, .run } },
+        // So it is where the body did run. The other arm's code says nothing.
+        .{ .then_row = 0x2c, .else_row = 0x2c, .want = .{ .not_settled, .missed } },
+        // Nothing ran, the condition neither.
+        .{ .counts = .{ 0, 0, 0, 0 }, .then_row = 0x2c, .else_row = 0x2c, .condition = .missed, .want = .{ .missed, .missed } },
+        // An inlined call shows its line to have run, unless the other way
+        // leads to it too.
+        .{ .counts = .{ 1, 0, 1, 1 }, .call = .{ .addr = 0x2c, .line = 3 }, .then_row = 0x1c, .else_row = 0x3c, .want = .{ .missed, .run } },
+        .{ .counts = .{ 1, 0, 1, 1 }, .call = .{ .addr = 0x3c, .line = 2 }, .then_row = 0x1c, .else_row = 0x2c, .want = .{ .not_settled, .run } },
+        // A rearranged function in a binary that has too few of them to count
+        // as optimised.
+        .{ .plain = 10, .counts = .{ 1, 0, 1, 1 }, .then_row = 0x2c, .else_row = 0x2c, .want = .{ .not_settled, .run } },
+        // Unoptimised code stays where its counters are, so it is not judged.
+        .{ .optimised = false, .counts = .{ 1, 0, 1, 1 }, .then_row = 0x2c, .else_row = 0x2c, .want = .{ .run, .run } },
+        // Code of both bodies was folded into what follows them.
+        .{ .then_row = 0x3c, .else_row = 0x3c, .want = .{ .not_settled, .not_settled } },
+        // The table puts counters 1 and 3 on one way and counter 2 on the
+        // other, so the order tells no arm.
+        .{ .pcs = .{ 0x00, 0x10, 0x20, 0x1c }, .then_row = 0x1c, .else_row = 0x2c, .want = .{ .not_settled, .missed } },
+        // It puts none on the way of the `else`.
+        .{ .pcs = .{ 0x00, 0x10, 0x1c, 0x30 }, .counts = .{ 1, 1, 1, 1 }, .then_row = 0x1c, .else_row = 0x2c, .want = .{ .not_settled, .not_settled } },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const table = [_]TestCounter{
+            .{ .pc = case.pcs[0], .count = case.counts[0] },
+            .{ .pc = case.pcs[1], .count = case.counts[1] },
+            .{ .pc = case.pcs[2], .count = case.counts[2] },
+            .{ .pc = case.pcs[3], .count = case.counts[3] },
+            .{ .pc = case.pcs[0], .count = case.counts[0] },
+        };
+        const got = try testVerdicts(3, &words, table[0..if (case.optimised) 5 else 4], .{ 0x0c, case.then_row, case.else_row }, path, .{ 34, 9, 9 }, .{
+            .plain = case.plain,
+            .inlined = if (case.call) |c| .{ .addr = c.addr, .line = c.line } else null,
+        });
+        try std.testing.expectEqual(case.condition, got[0]);
+        try std.testing.expectEqual(case.want, got[1..3].*);
+    }
+}
+
+test "a condition's branch whose counters are out of order hides the one before it" {
+    const source =
+        \\fn f(a: bool, b: bool, r: *u8) void { if (a and
+        \\        b)
+        \\        r.* = 1 else
+        \\        r.* = 2;
+        \\}
+    ;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = source });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    const words = [_]u32{
+        0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
+        0x3400_0148, //                           0x0c a: cbz w8, 0x34
+        0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x10 right side: counter 1
+        0x3400_00C8, //                           0x1c b: cbz w8, 0x34
+        0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x20 `then`: counter 2
+        0xD503_201F, 0x1400_0005, //              0x2c nop, b 0x44
+        0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x34 `else`: counter 3
+        0xD503_201F, //                           0x40 nop
+        0xB000_0008, 0x9100_1108, 0x3829_0109, // 0x44 both: counter 4
+        0xD65F_03C0, //                           0x50 ret
+    };
+    // The table puts counter 4 on the block of counter 2 in the second case.
+    for ([_]u64{ 0x44, 0x20 }, [_]Verdict{ .run, .not_settled }) |last, want| {
+        const got = try testVerdicts(4, &words, &.{
+            .{ .pc = 0x00, .count = 1 },
+            .{ .pc = 0x10, .count = 1 },
+            .{ .pc = 0x20, .count = 1 },
+            .{ .pc = 0x34, .count = 0 },
+            .{ .pc = last, .count = 1 },
+            .{ .pc = 0x00, .count = 1 },
+        }, .{ 0x0c, 0x1c, 0x2c, 0x40 }, path, .{ 43, 9, 9, 9 }, .{});
+        try std.testing.expectEqual(want, got[2]);
+        try std.testing.expectEqual(Verdict.missed, got[3]);
+    }
+}
+
+test "a bounds check in a condition or body does not hide the way to what follows" {
+    const source =
+        \\fn f(a: bool, x: []u8, i: usize) void { if (a and
+        \\        x[0] > 0) {
+        \\        x[i] = 1;
+        \\        x[0] = 2;
+        \\} }
+    ;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = source });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    // Both stores were made without a branch on `x[0] > 0`, so the bounds
+    // check is the last branch of the condition.
+    const got = try testVerdicts(4, &.{
+        0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
+        0x3400_0188, //                           0x0c a: cbz w8, 0x3c
+        0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x10 right side: counter 1
+        0x3400_0188, //                           0x1c bounds check: cbz w8, 0x4c
+        0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x20 body: counter 2
+        0x3400_0108, //                           0x2c bounds check: cbz w8, 0x4c
+        0xD503_201F, 0xD503_201F, 0xD65F_03C0, // 0x30 nop, nop, ret
+        0xB000_0008, 0x9100_0D08, 0x3829_0109, // 0x3c past the body: counter 3
+        0xD65F_03C0, //                           0x48 ret
+        0xD420_0020, //                           0x4c brk
+    }, &.{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x10, .count = 1 },
+        .{ .pc = 0x20, .count = 1 },
+        .{ .pc = 0x3c, .count = 0 },
+        .{ .pc = 0x00, .count = 1 },
+    }, .{ 0x0c, 0x1c, 0x2c, 0x30 }, path, .{ 45, 9, 9, 9 }, .{});
+    try std.testing.expectEqual(@as([4]Verdict, @splat(.run)), got);
 }
 
 /// What `dropUnprovenBranches` makes of a row at `line` and `column` of
