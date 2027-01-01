@@ -27,18 +27,20 @@ pub fn binaryReplaced(io: std.Io, zcov_path: []const u8, bin_path: []const u8) b
 /// into a cache, which is never changed in place and may since be deleted.
 ///
 /// A cache may have any name, so its `o/<hash>` and `tmp/<hash>` directories
-/// are told by their hashes. The path the debug info gives for a generated
-/// source need not exist: a cache inside the project is repeated after the
-/// source's directory.
+/// are told by their hashes.
 pub fn isEditable(path: []const u8) bool {
-    if (!std.fs.path.isAbsolute(path)) return false;
+    return std.fs.path.isAbsolute(path) and !inCache(path);
+}
+
+/// Whether `path` goes through a hashed directory of a Zig cache.
+pub fn inCache(path: []const u8) bool {
     var parent: []const u8 = "";
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| : (parent = part) {
-        if (std.mem.eql(u8, parent, "o") and isHex(part, 32)) return false;
-        if (std.mem.eql(u8, parent, "tmp") and isHex(part, 16)) return false;
+        if (std.mem.eql(u8, parent, "o") and isHex(part, 32)) return true;
+        if (std.mem.eql(u8, parent, "tmp") and isHex(part, 16)) return true;
     }
-    return true;
+    return false;
 }
 
 fn isHex(text: []const u8, len: usize) bool {

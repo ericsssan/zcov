@@ -1043,14 +1043,14 @@ fn checkGeneratedSources(
         const writing: []const []const u8 = &.{ "--cache-dir", cache, "-Dupdate-source=true" };
         for ([_][]const []const u8{ plain, writing }, [_][]const u8{ "plain", "writing" }) |extra, tag| {
             const project = try std.fs.path.join(arena, &.{ temp_dir, try std.fmt.allocPrint(arena, "generated-{s}{s}", .{ tag, cache }) });
-            try copyProject(gpa, io, build_options.generated_dir, project, &.{ "build.zig", "src/root.zig", "src/gen.in", "src/written.zig" });
+            try copyProject(gpa, io, build_options.generated_dir, project, &.{ "build.zig", "src/root.zig", "src/gen.in", "src/written.zig", "lib/other.zig" });
             const project_arg = try std.fmt.allocPrint(arena, "--project={s}", .{project});
 
             const out = try std.fmt.allocPrint(arena, "{s}-{s}", .{ project, tag });
             try cwd.createDirPath(io, out);
             try runWithCoverage(gpa, io, parent_env, project, out, tag, extra);
             const captures = try collectZcovFiles(arena, io, out);
-            const binaries: usize = if (std.mem.eql(u8, tag, "writing")) 1 else 2;
+            const binaries: usize = if (std.mem.eql(u8, tag, "writing")) 1 else 3;
             check(captures.len == binaries, "generated: expected a capture from each test binary");
             const argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", "--fail-under=1", project_arg }, captures });
             const result = try std.process.run(arena, io, .{ .argv = argv });
@@ -1058,7 +1058,19 @@ fn checkGeneratedSources(
             check(result.term == .exited and result.term.exited == 0, "generated: a fresh run must be reported");
             check(!contains(result.stderr, "leaving out"), "generated: nothing of a fresh run may be left out");
 
-            if (!std.mem.eql(u8, tag, "writing")) continue;
+            if (!std.mem.eql(u8, tag, "writing")) {
+                // The debug info puts gen.zig in a cache in src/ and in lib/.
+                for ([_][]const u8{ "--exclude-tests", "--include=/src/", "--exclude=/src/", "--exclude=/lib/" }) |option| {
+                    const report = try std.fmt.allocPrint(arena, "{s}.lcov", .{project});
+                    const lcov_argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", project_arg, "--format=lcov", option, try std.fmt.allocPrint(arena, "--output={s}", .{report}) }, captures });
+                    const made = try std.process.run(arena, io, .{ .argv = lcov_argv });
+                    check(made.term == .exited and made.term.exited == 0, "generated: a report with filters must be made");
+                    const text = try cwd.readFileAlloc(io, report, arena, .limited(1 << 20));
+                    check(std.mem.count(u8, text, "/gen.zig\n") == 1, "generated: a file of two modules must be listed once");
+                    check(contains(text, try std.fmt.allocPrint(arena, "SF:{s}/o/", .{cache})), "generated: the file must have its own path");
+                }
+                continue;
+            }
             // The test run is cached, but the source is written again.
             const again = try std.fmt.allocPrint(arena, "{s}-again", .{project});
             try cwd.createDirPath(io, again);

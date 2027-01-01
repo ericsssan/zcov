@@ -489,6 +489,11 @@ Any `--include` replaces both rules, so it has to name your own files too:
 other path containing those substrings. To report everything, the std library
 included, pass `--include=.zig`.
 
+A source generated into a cache inside the project is reported by where it is,
+such as `.zig-cache/o/<hash>/gen.zig`. The debug info gives it a path in the
+directory of the test's root module, such as `src/.zig-cache/o/<hash>/gen.zig`.
+`--include` and `--exclude` match either path, so `--include=src/` keeps it.
+
 `--exclude-tests` leaves out every line of a `test` declaration, from the `test`
 keyword to its closing brace, in every format and in `--fail-under`. Functions
 and blocks located there are left out too. It works by line, so code on the same

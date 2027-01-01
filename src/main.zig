@@ -205,14 +205,31 @@ const PathFilter = struct {
     project_prefix: ?[]const u8,
     include: []const []const u8,
     exclude: []const []const u8,
+    /// Where the paths are from, to know those corrected by it.
+    sources: ?*const Sources = null,
 
     fn accept(self: PathFilter, path: []const u8) bool {
+        var corrected = false;
+        if (self.sources) |sources| if (stale.inCache(path)) {
+            var it = sources.cached.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.capture != sources.capture or !std.mem.eql(u8, entry.value_ptr.path, path)) continue;
+                if (self.acceptEither(path, entry.key_ptr.*)) return true;
+                corrected = true;
+            }
+        };
+        return !corrected and self.acceptEither(path, path);
+    }
+
+    /// Whether to keep what the debug info puts at `given` and is at `real`. A
+    /// pattern can be for either. The project is that of the code at `given`.
+    fn acceptEither(self: PathFilter, real: []const u8, given: []const u8) bool {
         for (self.exclude) |pat| {
-            if (std.mem.indexOf(u8, path, pat) != null) return false;
+            if (std.mem.indexOf(u8, real, pat) != null or std.mem.indexOf(u8, given, pat) != null) return false;
         }
         if (self.include.len > 0) {
             for (self.include) |pat| {
-                if (std.mem.indexOf(u8, path, pat) != null) return true;
+                if (std.mem.indexOf(u8, real, pat) != null or std.mem.indexOf(u8, given, pat) != null) return true;
             }
             return false;
         }
@@ -221,12 +238,12 @@ const PathFilter = struct {
             // directory, so a path that is still relative has no known root
             // and cannot be shown to be under the project. Keeping such paths
             // used to let ~140 std and compiler_rt files into Linux reports.
-            if (!std.fs.path.isAbsolute(path)) return false;
+            if (!std.fs.path.isAbsolute(given)) return false;
             // Compare the resolved path: `<project>/../x` starts with the
             // project prefix but is not in the project.
             var buf: [2 * std.fs.max_path_bytes]u8 = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&buf);
-            const clean = std.fs.path.resolveAlloc(fba.allocator(), &.{path}) catch return false;
+            const clean = std.fs.path.resolveAlloc(fba.allocator(), &.{given}) catch return false;
             if (!std.mem.startsWith(u8, clean, prefix)) return false;
             // Match a directory boundary so /a/proj does not match /a/project2.
             if (clean.len == prefix.len) return true;
@@ -520,6 +537,7 @@ fn generateReport(
         .project_prefix = project_prefix,
         .include = opts.include.items,
         .exclude = opts.exclude.items,
+        .sources = &sources,
     };
 
     var test_lines: test_blocks.Lines = .{ .gpa = gpa, .sources = &sources };
@@ -779,6 +797,7 @@ fn processZcovFile(
     check: ?SourceCheck,
 ) !void {
     const io = sources.io;
+    sources.capture += 1;
     var data = try zcov_format.read(gpa, io, zcov_path);
     defer data.deinit();
 
@@ -933,6 +952,47 @@ fn recordAnalysis(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "a corrected path is kept or left out as the one it replaces" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tail = ".cache/o/0fd66142b7b8fdae7aeca103fecaa5b1";
+    try tmp.dir.createDirPath(io, tail);
+    try tmp.dir.writeFile(io, .{ .sub_path = tail ++ "/gen.zig", .data = "" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var sources: Sources = .init(gpa, io);
+    defer sources.deinit();
+    const src = try std.fs.path.join(arena, &.{ root, "src" });
+    const path = try resolver.joinSourcePath(arena, &sources, src, tail, "gen.zig");
+    try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, tail, "gen.zig" }), path);
+
+    const none: []const []const u8 = &.{};
+    for ([_]struct { include: []const []const u8 = none, exclude: []const []const u8 = none, project: ?[]const u8 = null, kept: bool }{
+        .{ .include = &.{"/src/"}, .kept = true },
+        .{ .include = &.{try std.fs.path.join(arena, &.{ root, ".cache" })}, .kept = true },
+        .{ .include = &.{ root, "/lib/" }, .kept = true },
+        .{ .include = &.{"/lib/"}, .kept = false },
+        .{ .exclude = &.{"/src/"}, .kept = false },
+        .{ .exclude = &.{try std.fs.path.join(arena, &.{ root, ".cache" })}, .kept = false },
+        .{ .exclude = &.{"/lib/"}, .kept = true },
+        // The cache of a project in a subdirectory can be outside it.
+        .{ .project = src, .kept = true },
+        .{ .project = try std.fs.path.join(arena, &.{ root, "lib" }), .kept = false },
+    }) |case| {
+        const filter: PathFilter = .{ .project_prefix = case.project, .include = case.include, .exclude = case.exclude, .sources = &sources };
+        try std.testing.expectEqual(case.kept, filter.accept(path));
+    }
+    // In the next capture a module in lib/ has the file.
+    sources.capture += 1;
+    _ = try resolver.joinSourcePath(arena, &sources, try std.fs.path.join(arena, &.{ root, "lib" }), tail, "gen.zig");
+    const filter: PathFilter = .{ .project_prefix = null, .include = &.{"/src/"}, .exclude = none, .sources = &sources };
+    try std.testing.expect(!filter.accept(path));
+}
 
 test "--exclude-tests leaves test lines out of blocks and unsettled lines" {
     const gpa = std.testing.allocator;

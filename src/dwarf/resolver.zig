@@ -59,12 +59,13 @@ pub const ResolveError = debug.Info.LoadError || debug.Info.ResolveAddressesErro
 /// `.file`).
 pub fn resolveAddresses(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     bin_path: []const u8,
     slide: i64,
     pcs: []const u64,
 ) ResolveError![]ResolvedLocation {
     if (pcs.len == 0) return &.{};
+    const io = sources.io;
 
     // coverage and info must live in this frame: info.coverage points at coverage.
     var coverage: debug.Coverage = .init;
@@ -74,7 +75,7 @@ pub fn resolveAddresses(
     var info = try loadInfo(allocator, io, handle.path, &coverage);
     defer deinitDebugFile(&info, allocator, io);
 
-    return resolvePcs(allocator, io, &info, slide, pcs);
+    return resolvePcs(allocator, sources, &info, slide, pcs);
 }
 
 /// Line, block, and function records resolved from one coverage capture.
@@ -172,7 +173,7 @@ pub fn analyze(
     const hit_starts = if (pcs.len == 0)
         try allocator.alloc(ResolvedLocation, 0)
     else
-        try resolvePcs(allocator, io, &info, slide, pcs);
+        try resolvePcs(allocator, sources, &info, slide, pcs);
     defer freeLocations(allocator, hit_starts);
 
     // Control flow of the instrumented functions, decoded from the machine
@@ -214,14 +215,14 @@ pub fn analyze(
     var coverable_keys: std.ArrayList(AddrKey) = .empty;
     defer coverable_keys.deinit(allocator);
     var unreadable: usize = 0;
-    var coverable = try enumerateCoverable(allocator, &info, &coverable_keys, &unreadable);
+    var coverable = try enumerateCoverable(allocator, sources, &info, &coverable_keys, &unreadable);
     errdefer freeLocations(allocator, coverable);
 
     // Location of every block, in the order they were passed in.
     const blocks = if (block_pcs.len == 0)
         try allocator.alloc(ResolvedLocation, 0)
     else
-        try resolvePcs(allocator, io, &info, slide, block_pcs);
+        try resolvePcs(allocator, sources, &info, slide, block_pcs);
     errdefer freeLocations(allocator, blocks);
 
     // Record only probes at the linked function entry. A counter inside the
@@ -466,7 +467,7 @@ fn attribute(
             for (unproven.items) |loc| allocator.free(loc.file);
             unproven.deinit(allocator);
         }
-        hits = try addInlinedCallHits(allocator, info, fl, calls, if (bodies) |*b| b else null, hits, &unproven);
+        hits = try addInlinedCallHits(allocator, sources, info, fl, calls, if (bodies) |*b| b else null, hits, &unproven);
         try doubtMissed(allocator, in.coverable, states, unproven.items);
     }
     return .{ .states = states, .hits = hits };
@@ -556,7 +557,7 @@ fn openBinary(io: std.Io, bin_path: []const u8) !OpenedBinary {
 /// and a coverable line for the same row always get the same path.
 fn resolvePcs(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     info: *debug.Info,
     slide: i64,
     pcs: []const u64,
@@ -572,7 +573,7 @@ fn resolvePcs(
 
     for (pcs, result) |pc, *out| {
         const vaddr = try vaddrOf(pc, slide);
-        out.* = try locate(allocator, io, info, vaddr);
+        out.* = try locate(allocator, sources, info, vaddr);
         done += 1;
     }
     return result;
@@ -583,11 +584,11 @@ const unknown_location: ResolvedLocation = .{ .file = "<unknown>", .line = 0, .c
 /// Source location of one virtual address, or `unknown_location`.
 fn locate(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    sources: *Sources,
     info: *debug.Info,
     vaddr: u64,
 ) error{OutOfMemory}!ResolvedLocation {
-    const key = translate(info, allocator, io, vaddr) orelse return unknown_location;
+    const key = translate(info, allocator, sources.io, vaddr) orelse return unknown_location;
     const d: *debug.Dwarf = @ptrFromInt(key.obj);
     if (d.compile_units_by_pc.len == 0) {
         d.populateRanges(allocator) catch return unknown_location;
@@ -599,7 +600,7 @@ fn locate(
     const slc = &cu.src_loc_cache.?;
     const entry = slc.findSource(key.addr) catch return unknown_location;
     if (entry.isInvalid()) return unknown_location;
-    const path = try sourcePath(allocator, cu, slc, entry.file) orelse return unknown_location;
+    const path = try sourcePath(allocator, sources, cu, slc, entry.file) orelse return unknown_location;
     return .{ .file = path, .line = entry.line, .column = entry.column };
 }
 
@@ -735,6 +736,7 @@ const FlowInput = struct { result: flow.Result, spans: []const Span };
 /// Takes ownership of `hits` on success.
 fn addInlinedCallHits(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     info: *debug.Info,
     flow_input: FlowInput,
     calls: []const u64,
@@ -750,10 +752,10 @@ fn addInlinedCallHits(
     defer list.deinit(allocator);
     errdefer for (list.items) |loc| allocator.free(loc.file);
     switch (info.impl) {
-        .elf => |*ef| if (ef.dwarf) |*d| try inlinedCalls(allocator, d, flow_input, calls, bodies, &seen, &list, unproven),
+        .elf => |*ef| if (ef.dwarf) |*d| try inlinedCalls(allocator, sources, d, flow_input, calls, bodies, &seen, &list, unproven),
         .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
             const of = &(maybe_of.* catch continue);
-            try inlinedCalls(allocator, &of.dwarf, flow_input, calls, bodies, &seen, &list, unproven);
+            try inlinedCalls(allocator, sources, &of.dwarf, flow_input, calls, bodies, &seen, &list, unproven);
         },
     }
     if (list.items.len == 0) return hits;
@@ -764,6 +766,7 @@ fn addInlinedCallHits(
 
 fn inlinedCalls(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     d: *const debug.Dwarf,
     flow_input: FlowInput,
     calls: []const u64,
@@ -784,7 +787,7 @@ fn inlinedCalls(
             const start = Span.vaddrOf(flow_input.spans, .{ .obj = @intFromPtr(d), .addr = low }) orelse continue;
             var n = std.sort.lowerBound(u64, calls, start, debug.Dwarf.order_u64);
             if (n == calls.len or calls[n] - start >= high - low) continue;
-            const file = try sourcePath(allocator, cu, slc, call.file) orelse continue;
+            const file = try sourcePath(allocator, sources, cu, slc, call.file) orelse continue;
             errdefer allocator.free(file);
             if (bodies) |b| {
                 while (n < calls.len and calls[n] - start < high - low) : (n += 1) {
@@ -1669,6 +1672,7 @@ fn dupeLocations(allocator: std.mem.Allocator, locs: []const ResolvedLocation) !
 /// directory/file strings the address resolver uses, so they match hit paths.
 fn enumerateCoverable(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     info: *debug.Info,
     keys: *std.ArrayList(AddrKey),
     unreadable: *usize,
@@ -1680,7 +1684,7 @@ fn enumerateCoverable(
     }
 
     switch (info.impl) {
-        .elf => |*ef| try enumerateDwarf(allocator, &ef.dwarf.?, &out, keys, unreadable),
+        .elf => |*ef| try enumerateDwarf(allocator, sources, &ef.dwarf.?, &out, keys, unreadable),
         .macho => |*mf| {
             // Mach-O debug info is split per object file, loaded lazily during
             // address resolution.
@@ -1689,7 +1693,7 @@ fn enumerateCoverable(
                     unreadable.* += 1;
                     continue;
                 });
-                try enumerateDwarf(allocator, &of.dwarf, &out, keys, unreadable);
+                try enumerateDwarf(allocator, sources, &of.dwarf, &out, keys, unreadable);
             }
         },
     }
@@ -1699,6 +1703,7 @@ fn enumerateCoverable(
 
 fn enumerateDwarf(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     d: *debug.Dwarf,
     out: *std.ArrayList(ResolvedLocation),
     keys: *std.ArrayList(AddrKey),
@@ -1718,7 +1723,7 @@ fn enumerateDwarf(
         for (slc.line_table.keys(), slc.line_table.values()) |addr, entry| {
             if (entry.isInvalid()) continue; // end_sequence marker
             if (entry.line == 0) continue;
-            const path = try sourcePath(allocator, cu, slc, entry.file) orelse continue;
+            const path = try sourcePath(allocator, sources, cu, slc, entry.file) orelse continue;
             try out.append(allocator, .{ .file = path, .line = entry.line, .column = entry.column });
             try keys.append(allocator, .{ .obj = obj, .addr = addr });
         }
@@ -1773,7 +1778,7 @@ fn repairDwarf(
             if (n == addrs.len or addrs[n] != low) continue;
             const first = rows[n];
             if (first.isInvalid()) continue;
-            const path = try sourcePath(arena, cu, slc, first.file) orelse continue;
+            const path = try sourcePath(arena, sources, cu, slc, first.file) orelse continue;
             if (!std.mem.endsWith(u8, path, ".zig")) continue;
             const file = try files.getOrPut(arena, path);
             if (!file.found_existing) {
@@ -1882,10 +1887,10 @@ fn enumerateFunctions(
     defer arena.deinit();
     var copied: CopiedLines = .{ .sources = sources, .arena = arena.allocator(), .unparsed = unparsed };
     switch (info.impl) {
-        .elf => |*ef| if (ef.dwarf) |*d| try enumerateDwarfFunctions(allocator, d, entries, &copied, &out),
+        .elf => |*ef| if (ef.dwarf) |*d| try enumerateDwarfFunctions(allocator, sources, d, entries, &copied, &out),
         .macho => |*mf| for (mf.ofiles.values()) |*maybe_of| {
             const of = &(maybe_of.* catch continue);
-            try enumerateDwarfFunctions(allocator, &of.dwarf, entries, &copied, &out);
+            try enumerateDwarfFunctions(allocator, sources, &of.dwarf, entries, &copied, &out);
         },
     }
     return out.toOwnedSlice(allocator);
@@ -1893,6 +1898,7 @@ fn enumerateFunctions(
 
 fn enumerateDwarfFunctions(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     d: *const debug.Dwarf,
     entries: *const std.AutoHashMapUnmanaged(AddrKey, FunctionEntry),
     copied: *CopiedLines,
@@ -1923,7 +1929,7 @@ fn enumerateDwarfFunctions(
             // inline body's first line-table row with the caller's line number
             // paired with the callee's file.
             if (row.isInvalid() or row.line == 0) continue;
-            const file = try sourcePath(allocator, cu, slc, row.file) orelse continue;
+            const file = try sourcePath(allocator, sources, cu, slc, row.file) orelse continue;
             errdefer allocator.free(file);
             const name = try allocator.dupe(u8, if (entry) |e| e.name else debug_name);
             errdefer allocator.free(name);
@@ -1948,6 +1954,7 @@ fn enumerateDwarfFunctions(
 /// index is out of range. Caller owns the result.
 fn sourcePath(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     cu: *const debug.Dwarf.CompileUnit,
     slc: *const debug.Dwarf.CompileUnit.SrcLocCache,
     file: u32,
@@ -1962,7 +1969,7 @@ fn sourcePath(
     // DWARF 5 also records the compilation directory as directory 0.
     const comp_dir: []const u8 = cu.comp_dir orelse
         if (slc.directories.len > 0) slc.directories[0].path else "";
-    return try joinSourcePath(allocator, comp_dir, slc.directories[fe.dir_index].path, fe.path);
+    return try joinSourcePath(allocator, sources, comp_dir, slc.directories[fe.dir_index].path, fe.path);
 }
 
 /// Build a source path the way DWARF defines it: a relative file name is
@@ -1972,8 +1979,11 @@ fn sourcePath(
 /// Skipping the last step is what made Linux reports list ~140 files of Zig's
 /// std and compiler_rt as project files: their compile units use the directory
 /// entries `std` and `compiler_rt`, relative to the Zig lib directory.
+///
+/// A source in a Zig cache is given the path it has (`Sources.locate`).
 pub fn joinSourcePath(
     allocator: std.mem.Allocator,
+    sources: *Sources,
     comp_dir: []const u8,
     dir: []const u8,
     file: []const u8,
@@ -1995,7 +2005,13 @@ pub fn joinSourcePath(
     // Resolve `.` and `..` so the path names the file it really is: the
     // project filter compares prefixes, and `<project>/../x` is not in it.
     defer allocator.free(joined);
-    return std.fs.path.resolveAlloc(allocator, &.{joined});
+    const given = try std.fs.path.resolveAlloc(allocator, &.{joined});
+    errdefer allocator.free(given);
+    const path = try sources.locate(given, comp_dir, dir, file);
+    if (path.ptr == given.ptr) return given;
+    const copy = try allocator.dupe(u8, path);
+    allocator.free(given);
+    return copy;
 }
 
 /// Drop locations whose line lies past the end of their source file.
@@ -2133,43 +2149,51 @@ test "report address slides preserve discarded PC entries" {
 
 test "joinSourcePath resolves a relative directory against comp_dir (Linux std/compiler_rt)" {
     const a = std.testing.allocator;
+    var sources: Sources = .init(a, std.testing.io);
+    defer sources.deinit();
     // What Linux builds emit for Zig's prebuilt fuzzer runtime and compiler_rt:
     // a relative directory entry, relative to the Zig lib directory.
-    const p = try joinSourcePath(a, "/opt/zig/lib", "std", "mem.zig");
+    const p = try joinSourcePath(a, &sources, "/opt/zig/lib", "std", "mem.zig");
     defer a.free(p);
     try std.testing.expectEqualStrings("/opt/zig/lib/std/mem.zig", p);
 
-    const q = try joinSourcePath(a, "/opt/zig/lib", "compiler_rt", "absv.zig");
+    const q = try joinSourcePath(a, &sources, "/opt/zig/lib", "compiler_rt", "absv.zig");
     defer a.free(q);
     try std.testing.expectEqualStrings("/opt/zig/lib/compiler_rt/absv.zig", q);
 }
 
 test "joinSourcePath keeps absolute directories and files as they are" {
     const a = std.testing.allocator;
-    const p = try joinSourcePath(a, "/home/u/proj", "/home/u/proj/src", "main.zig");
+    var sources: Sources = .init(a, std.testing.io);
+    defer sources.deinit();
+    const p = try joinSourcePath(a, &sources, "/home/u/proj", "/home/u/proj/src", "main.zig");
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/proj/src/main.zig", p);
 
-    const q = try joinSourcePath(a, "/home/u/proj", "src", "/abs/file.zig");
+    const q = try joinSourcePath(a, &sources, "/home/u/proj", "src", "/abs/file.zig");
     defer a.free(q);
     try std.testing.expectEqualStrings("/abs/file.zig", q);
 }
 
 test "joinSourcePath with an empty directory entry uses comp_dir" {
     const a = std.testing.allocator;
-    const p = try joinSourcePath(a, "/home/u/proj", "", "build.zig");
+    var sources: Sources = .init(a, std.testing.io);
+    defer sources.deinit();
+    const p = try joinSourcePath(a, &sources, "/home/u/proj", "", "build.zig");
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/proj/build.zig", p);
 
     // Without any directory information the name is all there is.
-    const q = try joinSourcePath(a, "", "", "build.zig");
+    const q = try joinSourcePath(a, &sources, "", "", "build.zig");
     defer a.free(q);
     try std.testing.expectEqualStrings("build.zig", q);
 }
 
 test "joinSourcePath resolves . and .. in the result" {
     const a = std.testing.allocator;
-    const p = try joinSourcePath(a, "/home/u/proj", "../other/./src", "x.zig");
+    var sources: Sources = .init(a, std.testing.io);
+    defer sources.deinit();
+    const p = try joinSourcePath(a, &sources, "/home/u/proj", "../other/./src", "x.zig");
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/other/src/x.zig", p);
 }
