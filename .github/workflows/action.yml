@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request cancels the run of the one before. Other runs have a
+# group of their own, so nothing cancels them.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   action:
     name: Action (${{ matrix.runner }}, Zig ${{ matrix.zig }})
