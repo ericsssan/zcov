@@ -986,7 +986,14 @@ fn checkStaleCaptures(
     const resized = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, short } });
     check(contains(resized.stderr, "blocks and its test binary"), "stale: a different block count must be noticed");
 
-    try cwd.deleteFile(io, try std.fs.path.join(arena, &.{ project, "src/math.zig" }));
+    // A source edited into one that does not parse.
+    const math = try std.fs.path.join(arena, &.{ project, "src/math.zig" });
+    const source = try cwd.readFileAlloc(io, math, arena, .limited(1 << 20));
+    try cwd.writeFile(io, .{ .sub_path = math, .data = try std.mem.concat(arena, u8, &.{ source, "fn edited(a: bool) void { if (a) fn() }\n" }) });
+    const unparsable = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, captures[2] } });
+    check(contains(unparsable.stderr, "math.zig changed after its test binary was built"), "stale: a source that no longer parses must be named");
+
+    try cwd.deleteFile(io, math);
     const gone = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, captures[2] } });
     check(contains(gone.stderr, "is gone or cannot be read"), "stale: a removed source must be noticed");
     std.debug.print("PASS report leaves out captures from another build, and merges those of this one\n", .{});

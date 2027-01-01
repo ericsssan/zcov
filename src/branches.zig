@@ -103,6 +103,14 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
     return out.toOwnedSlice(gpa);
 }
 
+/// The parse tree of `source`, allocated with `arena`, or null when it does not
+/// parse: a file can be edited after the tests ran. The functions that read a
+/// tree assume one without errors, so every source is parsed here.
+fn parseSource(arena: std.mem.Allocator, source: [:0]const u8) !?std.zig.Ast {
+    const tree = try std.zig.Ast.parse(arena, source, .{});
+    return if (tree.errors.len == 0) tree else null;
+}
+
 /// Every line of the functions that may be compiled more than once under one
 /// name: those in a local type that refers to a local name of a generic
 /// function or of a loop or `inline` switch prong around it, or to a value of
@@ -112,8 +120,7 @@ pub fn conditionalBodies(gpa: std.mem.Allocator, source: [:0]const u8) ![]Span {
 /// Allocates the result and the parse tree with `arena`.
 pub fn copiedFunctionLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.AutoHashMapUnmanaged(u32, void) {
     var out: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    const tree = try std.zig.Ast.parse(arena, source, .{});
-    if (tree.errors.len != 0) return null;
+    const tree = try parseSource(arena, source) orelse return null;
     var newlines: std.ArrayList(usize) = .empty;
     for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
 
@@ -304,11 +311,11 @@ fn refersTo(
 
 /// For every function with a body in `source`: the line its declaration starts
 /// on, with `pub` or another modifier (DWARF's `DW_AT_decl_line`), to the line
-/// of the body's opening brace.
+/// of the body's opening brace. Empty when `source` does not parse.
 /// Allocates the result and the parse tree with `arena`.
 pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, u32) {
     var out: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    const tree = try std.zig.Ast.parse(arena, source, .{});
+    const tree = try parseSource(arena, source) orelse return out;
     // Offsets of the newlines, to turn a token's offset into its line.
     var newlines: std.ArrayList(usize) = .empty;
     for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
@@ -332,9 +339,11 @@ pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Au
 /// counts, not only `else` and `_`: which one is written last depends on the
 /// switch.
 /// Braced bodies of `if`, loops and the like are `conditionalBodies`' concern.
+/// Empty when `source` does not parse.
 /// Allocates the result and the parse tree with `arena`.
 pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.AutoHashMapUnmanaged(u32, void) {
     const Ast = std.zig.Ast;
+    const tree = try parseSource(arena, source) orelse return .empty;
     var newlines: std.ArrayList(usize) = .empty;
     for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
     const Lines = struct {
@@ -369,8 +378,7 @@ pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !std.Auto
             try l.add(e, l.tree.lastToken(then));
         }
     };
-    var l: Lines = .{ .arena = arena, .tree = try Ast.parse(arena, source, .{}), .newlines = newlines.items };
-    const tree = l.tree;
+    var l: Lines = .{ .arena = arena, .tree = tree, .newlines = newlines.items };
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (tree.fullIf(node)) |full| {
@@ -445,14 +453,13 @@ pub const IfBodies = struct {
         return parts;
     }
 
+    /// No bodies when `source` does not parse.
     /// Allocates the result and the parse tree with `arena`.
     pub fn parse(arena: std.mem.Allocator, source: [:0]const u8) !IfBodies {
         var arms: std.ArrayList(Arm) = .empty;
         var newlines: std.ArrayList(usize) = .empty;
         for (source, 0..) |c, i| if (c == '\n') try newlines.append(arena, i);
-        const tree = try std.zig.Ast.parse(arena, source, .{});
-        // A file edited into something that does not parse has no bodies.
-        if (tree.errors.len != 0) return .{};
+        const tree = try parseSource(arena, source) orelse return .{};
         for (0..tree.nodes.len) |i| {
             const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
             const full = tree.fullIf(node) orelse continue;
@@ -1229,19 +1236,11 @@ test "copiedFunctionLines: names a local type declares are its own" {
     );
 }
 
-test "copiedFunctionLines: a source that does not parse" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    for ([_][:0]const u8{ "fn f( void {", "const S = struct {", "}", "fn f() void { for }" }) |source| {
-        try std.testing.expectEqual(null, try copiedFunctionLines(arena.allocator(), source));
-    }
-}
-
 test "sharedCodeLines: switch prongs and the right sides of and, or, orelse and catch" {
     try expectSharedLines(&.{ 3, 4, 7, 8, 9, 10, 11, 12, 13, 17, 19 },
         \\fn f(a: bool, b: bool, n: u8) void {
-        \\    if (a and
-        \\        b or
+        \\    if ((a and
+        \\        b) or
         \\        a) g();
         \\    if (a and b) g();
         \\    switch (n) {
@@ -1348,13 +1347,66 @@ test "IfBodies: the lines of each arm, with the innermost condition" {
     }
 }
 
-test "IfBodies: a source that does not parse has no bodies" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    for ([_][:0]const u8{ "fn f() void { if (a) fn() }", "fn f() void {\n if (a)\n g();" }) |source| {
-        const bodies = try IfBodies.parse(arena.allocator(), source);
-        try std.testing.expectEqual(0, bodies.arms.len);
+test "a source that does not parse" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each after a function that parses and has something for every reader.
+    const good = "fn g(a: bool) void {\n if (a)\n  g(a);\n}\n";
+    try std.testing.expect((try copiedFunctionLines(arena, good)) != null);
+    try std.testing.expectEqual(1, (try functionBodyLines(arena, good)).count());
+    try std.testing.expectEqual(1, (try sharedCodeLines(arena, good)).count());
+    try std.testing.expectEqual(1, (try IfBodies.parse(arena, good)).arms.len);
+    for ([_][:0]const u8{
+        good ++ "fn f() void { if (a) fn() }",
+        good ++ "fn f() void { if (a) fn",
+        good ++ "fn f( void {",
+        good ++ "const S = struct {",
+        good ++ "}",
+        good ++ "fn f() void { for }",
+        good ++ "\x00",
+        "fn f() void {\n if (a)\n g();",
+    }) |source| {
+        try std.testing.expectEqual(null, try copiedFunctionLines(arena, source));
+        try std.testing.expectEqual(0, (try functionBodyLines(arena, source)).count());
+        try std.testing.expectEqual(0, (try sharedCodeLines(arena, source)).count());
+        try std.testing.expectEqual(0, (try IfBodies.parse(arena, source)).arms.len);
     }
+    // An empty file parses.
+    try std.testing.expectEqual(0, (try copiedFunctionLines(arena, "")).?.count());
+    try std.testing.expectEqual(0, (try functionBodyLines(arena, "")).count());
+    try std.testing.expectEqual(0, (try sharedCodeLines(arena, "")).count());
+    try std.testing.expectEqual(0, (try IfBodies.parse(arena, "")).arms.len);
+}
+
+test "only parseSource calls the parser" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // build.zig runs the tests in the project directory.
+    var dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(arena);
+    var calls: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        const source = try dir.readFileAllocOptions(io, entry.path, arena, .unlimited, .of(u8), 0);
+        var tok = std.zig.Tokenizer.init(source);
+        var before: [2][]const u8 = .{ "", "" };
+        while (true) {
+            const t = tok.next();
+            if (t.tag == .eof) break;
+            const text = source[t.loc.start..t.loc.end];
+            if (std.mem.eql(u8, before[0], "Ast") and std.mem.eql(u8, before[1], ".") and std.mem.startsWith(u8, text, "parse")) {
+                calls += 1;
+                errdefer std.debug.print("{s} calls the parser; use parseSource\n", .{entry.path});
+                try std.testing.expect(calls == 1 and std.mem.eql(u8, entry.path, "branches.zig"));
+            }
+            before = .{ before[1], text };
+        }
+    }
+    try std.testing.expectEqual(1, calls);
 }
 
 test "IfBodies: which conditions have parts with counters" {
