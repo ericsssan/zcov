@@ -490,6 +490,11 @@ const Block = struct {
     maybe_indirect: bool = false,
     /// See `Region`.
     counters: ?[2]u64 = null,
+    /// A probe's address is its start.
+    probed: bool = false,
+    /// The block `markCounting` came here from, 0 for none: it is not used for
+    /// the entry.
+    walked_from: u32 = 0,
 };
 
 const Cfg = struct {
@@ -653,6 +658,7 @@ const Cfg = struct {
         self.probe_blocks = try gpa.alloc(u32, probes.len);
         for (probes, self.probe_blocks) |pr, *b| {
             b.* = block_of[indexOf(addrs.items, pr.addr).?];
+            self.blocks.items[b.*].probed = true;
             const counter = pr.counter orelse continue;
             const range = &self.blocks.items[b.*].counters;
             range.* = if (range.*) |c| .{ @min(c[0], counter), @max(c[1], counter) } else .{ counter, counter };
@@ -694,43 +700,55 @@ const Cfg = struct {
                     blk.counter_end = addrs.items[i] + insns.items[i].len;
                     break;
                 }
-            } else if (arch == .aarch64) self.markCounting(f, addrs.items, block_of, b);
+            } else if (arch == .aarch64) try self.markCounting(gpa, f, addrs.items, block_of, b);
         }
         return self;
     }
 
-    /// Marks the blocks after `b` that the increment it starts with goes on in:
-    /// a loop around a load and a store that fails when the byte has changed.
-    fn markCounting(self: *Cfg, f: binary.Function, addrs: []const u64, block_of: []const u32, b: u32) void {
+    /// Marks the blocks after `b` that the increment it starts with goes on in,
+    /// on a CPU without atomic adds: a loop around a load and a store that fails
+    /// when the byte has changed. If other code leads there too, it is not the
+    /// increment of `b` alone, and nothing is marked.
+    ///
+    /// A walk ends at a block that an earlier one came to, as both probes lead
+    /// there. So each block is looked at once.
+    fn markCounting(self: *Cfg, gpa: std.mem.Allocator, f: binary.Function, addrs: []const u64, block_of: []const u32, b: u32) std.mem.Allocator.Error!void {
         const blocks = self.blocks.items;
+        var found: std.ArrayList(u32) = .empty;
+        defer found.deinit(gpa);
         // Nothing branches off between the start and the load.
         var load = b;
-        for (0..blocks.len) |_| {
-            var i = std.sort.lowerBound(u64, addrs, blocks[load].start, orderU64);
-            const loads = while (i < addrs.len and block_of[i] == load) : (i += 1) {
-                if (aarch64.increment(f.code[@intCast(addrs[i] - f.addr)..]) != null) break true;
-            } else false;
-            if (loads) break;
+        while (!loadsExclusive(f, addrs, block_of, blocks[load].start)) {
             if (self.succs.items[load].items.len != 1) return;
             load = self.succs.items[load].items[0];
-            if (load == b) return;
-        } else return;
-        if (load == b) return;
-        // All that leads to the load without starting over at `b`. More than a
-        // few blocks are a loop of the program, entered from elsewhere.
-        var found: [8]u32 = undefined;
-        found[0] = load;
-        var n: usize = 1;
+            if (blocks[load].probed or blocks[load].walked_from != 0) return;
+            blocks[load].walked_from = b;
+            try found.append(gpa, load);
+        }
+        // All that leads to the load without starting over at `b`.
         var at: usize = 0;
-        while (at < n) : (at += 1) {
-            for (self.preds.items[found[at]].items) |p| {
-                if (p == b or std.mem.indexOfScalar(u32, found[0..n], p) != null) continue;
-                if (n == found.len) return;
-                found[n] = p;
-                n += 1;
+        while (at < found.items.len) : (at += 1) {
+            const preds = self.preds.items[found.items[at]].items;
+            if (preds.len == 0) return;
+            for (preds) |p| {
+                if (p == b or blocks[p].walked_from == b) continue;
+                if (blocks[p].probed or blocks[p].walked_from != 0) return;
+                blocks[p].walked_from = b;
+                try found.append(gpa, p);
             }
         }
-        for (found[0..n]) |t| blocks[t].counting = true;
+        for (found.items) |t| blocks[t].counting = true;
+    }
+
+    /// Whether the block at `start` has the load of an increment that is a loop.
+    fn loadsExclusive(f: binary.Function, addrs: []const u64, block_of: []const u32, start: u64) bool {
+        const first = indexOf(addrs, start).?;
+        for (addrs[first..], block_of[first..]) |addr, block| {
+            if (block != block_of[first]) break;
+            const code = f.code[@intCast(addr - f.addr)..];
+            if (aarch64.increment(code) != null and !isCounterIncrement(.aarch64, code[0..4])) return true;
+        }
+        return false;
     }
 
     /// Whether some counter is not added to by exactly one block, always, and
@@ -1243,6 +1261,60 @@ test "the retry loop of an increment counts and does nothing else" {
     defer result.deinit(testing.allocator);
     for ([_]u64{ 0x00, 0x08, 0x28 }) |a| try testing.expect(!result.regions[result.regionAt(a).?].counting);
     for ([_]u64{ 0x10, 0x14, 0x20, 0x24 }) |a| try testing.expect(result.regions[result.regionAt(a).?].counting);
+}
+
+test "only the retry loop that a probe alone leads to counts" {
+    const load: u32 = 0x085F_FD69; // ldaxrb w9, [x11]
+    const Case = struct { word: u32, skip_to: u32 = 0x18, probes: []const Probe, counting: bool = false };
+    const own = [_]Probe{ .{ .addr = 0x00, .executed = true }, .{ .addr = 0x08, .executed = true } };
+    for ([_]Case{
+        .{ .word = load, .probes = &own, .counting = true },
+        // An atomic add has no such loop: this is the program's own, with the
+        // counter of another block.
+        .{ .word = counter_at.add, .probes = &own },
+        .{ .word = load, .probes = &(own ++ .{Probe{ .addr = 0x0c, .executed = true }}) },
+        .{ .word = load, .probes = &(own ++ .{Probe{ .addr = 0x14, .executed = true }}) },
+        .{ .word = load, .skip_to = 0x0c, .probes = &own },
+    }) |case| {
+        const words = [_]u32{
+            a64.nop, //                   0x00 entry
+            a64.cbz(0x04, case.skip_to),
+            a64.nop, //                   0x08 a probe without an increment
+            case.word, //                 0x0c
+            0x1100_0529, //               0x10 add w9, w9, #1
+            a64.cbnz(0x14, 0x0c),
+            a64.ret, //                   0x18
+        };
+        var code: [words.len * 4]u8 = undefined;
+        for (words, 0..) |w, i| std.mem.writeInt(u32, code[i * 4 ..][0..4], w, .little);
+        var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, case.probes);
+        defer result.deinit(testing.allocator);
+        for (result.regions) |r| try testing.expectEqual(case.counting and r.start == 0x0c, r.counting);
+    }
+}
+
+test "many probes that lead down one chain take no longer than the chain" {
+    const n = 20_000;
+    const code = try testing.allocator.alloc(u8, (n + 1) * 4);
+    defer testing.allocator.free(code);
+    const probes = try testing.allocator.alloc(Probe, n);
+    defer testing.allocator.free(probes);
+    // Each block leads to the next. Then the first half all jump to the second.
+    for ([_]usize{ n, n / 2 }) |probed| {
+        for (0..n) |i| {
+            const to = if (probed < n and i < probed) probed else i + 1;
+            std.mem.writeInt(u32, code[i * 4 ..][0..4], a64.b(@intCast(i * 4), @intCast(to * 4)), .little);
+        }
+        std.mem.writeInt(u32, code[n * 4 ..][0..4], a64.ret, .little);
+        for (probes[0..probed], 0..) |*p, i| p.* = .{ .addr = i * 4, .executed = true };
+        var fns = [_]binary.Function{.{ .addr = 0, .code = code }};
+        const start = std.Io.Timestamp.now(testing.io, .awake);
+        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, probes[0..probed]);
+        defer result.deinit(testing.allocator);
+        // Well under a second. Walking the chain once per probe takes minutes.
+        try testing.expect(start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).toSeconds() < 10);
+    }
 }
 
 test "merged increments count where each path picks its counter" {

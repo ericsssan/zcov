@@ -881,6 +881,7 @@ fn doubtSharedRows(
                 led_to_counters = false;
             } else {
                 led_to = false;
+                break;
             }
         }
         if (led_to and led_to_counters) continue;
@@ -2538,6 +2539,28 @@ test "a line stays run when the retry loop of another counter carries it" {
         .{ .pc = 0x28, .count = 1 },
     }, .{ 0x04, 0x2c, 0x10 }, path, .{ 22, 5, 5 }, .{ .lines = .{ 1, 3, 3 } });
     try std.testing.expectEqual(Verdict.run, got[1]);
+}
+
+test "a line with `} else x;` is not run when its own counter is zero" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data =
+        \\fn f() void { if (c()) {
+        \\    g();
+        \\} else x = 58; }
+    });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    // Line 3 is where the `else` side adds to its counter, and in the code after.
+    const got = try testVerdicts(3, &two_arms, &.{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x10, .count = 1 },
+        .{ .pc = 0x20, .count = 0 },
+        .{ .pc = 0x30, .count = 1 },
+    }, .{ 0x0c, 0x20, 0x3c }, path, .{ 19, 8, 3 }, .{ .lines = .{ 1, 3, 3 } });
+    try std.testing.expectEqual(Verdict.run, got[0]);
+    try std.testing.expectEqual(Verdict.not_settled, got[2]);
 }
 
 test "code is not run when its counter was added to elsewhere" {
