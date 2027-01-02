@@ -807,7 +807,7 @@ relative to the root the service expects.
 
 ```
 Magic:      [4]u8  = "ZCOV"
-Version:    u32    = 2  (little-endian throughout)
+Version:    u32    = 3  (little-endian throughout)
 Slide:      i64    = ASLR slide (subtract from PCs to get virtual addresses)
 NumPCs:     u32    = number of instrumented blocks
 BinPathLen: u16    = byte length of binary path
@@ -815,7 +815,13 @@ BinPath:    [BinPathLen]u8
 PCs:        [NumPCs]u64 = address of every instrumented block
 Counts:     [NumPCs]u8  = execution count per block, modulo 256 (the
                           counters wrap: 256 runs read as 0)
+Known:      u32    = 1 when the calls that had not returned are known
+NumStops:   u32
+Stops:      [NumStops]u64 = addresses where those calls would have gone on
 ```
+
+`report` also reads version 2, which ends after `Counts`. It does not say which
+calls returned, so lines that only follow a call are left out, with a warning.
 
 Multiple `.zcov` files (one per test binary invocation) are merged by the CLI before generating the report.
 
@@ -874,9 +880,23 @@ zig build bench
 - **Requires the LLVM backend.** Coverage instrumentation is only emitted by the LLVM backend. Zig increasingly defaults to the self-hosted backend (already the case for Debug on x86_64), which silently produces no instrumentation, so zig-cov forces LLVM with `use_llvm = true` on every test step it instruments (and the optional snippet does the same). This also means `Debug` or `ReleaseSafe` only — `ReleaseFast`/`ReleaseSmall` are not supported. Coverage is inherently a debug-time activity, so this is not expected to be a practical constraint. Tracked upstream: [#23242](https://github.com/ziglang/zig/issues/23242).
 - **32-bit Linux is tested under emulation only.** 32-bit Linux (x86, arm) is cross-compiled in CI and its runtime tests (including the fstatat64 fallback) run under qemu-user, which translates syscalls to a 64-bit host kernel, so the struct stat64 layout is checked against qemu's emulation of the 32-bit ABI, not against a 32-bit kernel.
 - **Line-level accuracy.** The fast mode reports line coverage, not branch/expression coverage. A line is marked hit if any control-flow edge on that line executed.
+- **Calls that do not return.** A line after a call is only known to have run if the call returned. A panic, `exit` in a helper or a signal leaves functions half way, so when the process ends, the runtime reads the stack of the thread that ends it, and lines after an unfinished call are not reported as run. A word left on the stack by an earlier call can look like an unfinished one, which leaves out more lines.
+
+  Only that one stack is read, so in some processes the calls are not known, for example:
+
+  - another thread is still alive as the process ends, such as a thread pool that is never shut down;
+  - the process ends on a stack outside the main thread's, such as another thread's, a signal stack or a coroutine's own stack;
+  - it is a child made by `fork()` while there were other threads. A `fork` or `clone` system call made directly is not noticed, and such a child is taken to be complete;
+  - it runs under emulation, such as qemu or an x86-64 container on an Arm machine: the emulator has threads of its own, so no capture knows.
+
+  Then every line that only follows a call is left out as not settled, and `zig-cov` warns. For such a run of zig-cov's own tests or zbc's, that would be 27 to 42% of the run lines. To tell a thread that has just ended from one that stays, the runtime waits up to 10 ms as a process ends, and 1 ms at each `fork()`. A child forked before a thread that has ended is gone, which under heavy load can take longer than that, does not know its calls.
+
+  Where the calls are known, the line that crashed can itself be left out. In a loop that ends the process on a later turn, lines after that call are left out although they ran in the earlier turns.
+
+  `longjmp` and `pthread_exit` also leave calls unfinished, and leave no trace of them. Lines after such a call can still be reported as run.
 - **Line coverage is inferred.** Coverage points are chosen by the Zig compiler, and it places them where *fuzzing* benefits rather than at every branch — `Sema.zig` marks error-handling branches as points of interest and explicitly declines others ("code coverage is not valuable on either branch", "not wanted for panic branches"). Most code therefore has no counter of its own, and whether it ran has to be worked out.
 
-  zig-cov does that from the program's control flow. It decodes each instrumented function's machine code into basic blocks (AArch64, and the x86-64 instructions LLVM emits) and propagates what the counters prove: code that every path to a block that ran passes through, or that every path from it reaches, ran too; code reachable only through a block that never ran did not; a panic or trap path is presumed not taken, since the process would have died before writing its counters. Each line then takes the status of the code it starts in. This is what makes the lines after a successful `try` read as covered: Zig lays the `try`'s error stub, which has a counter, in front of the success path, which has none, so going by address order alone reports them missed.
+  zig-cov does that from the program's control flow. It decodes each instrumented function's machine code into basic blocks (AArch64, and the x86-64 instructions LLVM emits) and propagates what the counters prove: code that every path to a block that ran passes through, or that every path from it reaches, ran too; code reachable only through a block that never ran did not; a panic or trap path is presumed not taken, unless a call had stopped in it. Each line then takes the status of the code it starts in. This is what makes the lines after a successful `try` read as covered: Zig lays the `try`'s error stub, which has a counter, in front of the success path, which has none, so going by address order alone reports them missed.
 
   When a function is inlined, the calling line can be left without any code of its own that runs, as `defer list.deinit(gpa);` is in a `ReleaseSafe` build. zig-cov also counts a line as run when the debug info says it made an inlined call and a call inside the inlined code ran. Only a call counts, because the optimiser readily moves a comparison or a load out of a branch that was not taken, and does so far less with a call. Inlined code that makes no call, or reaches none, leaves the line as it was. This can add lines that reports used to leave out, which raises the percentage.
 

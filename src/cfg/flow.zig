@@ -204,13 +204,54 @@ pub const Result = struct {
     }
 };
 
+/// Where calls stopped for good: the addresses at which the functions that had
+/// not returned would have gone on when the counters were read. That a path
+/// leads somewhere shows nothing for a call that stopped on it.
+pub const Stops = struct {
+    /// Sorted. Null when not known: any function may have stopped, in any call
+    /// and block.
+    at: ?[]const u64 = &.{},
+    /// Code in which any call may have stopped, as address ranges: the other
+    /// inlined copies of a function that has a call which did. Counters are
+    /// placed before inlining, so all copies add to the same ones.
+    within: []const [2]u64 = &.{},
+    /// The counters in the order of the binary's table, for the functions that
+    /// none of the probes are in.
+    counts: []const u8 = &.{},
+
+    pub const none: Stops = .{};
+
+    /// Those that concern `f`. An address just past the end is that of a last
+    /// call.
+    fn in(self: Stops, f: binary.Function) Stops {
+        var out = self;
+        const all = self.at orelse return out;
+        // At the entry nothing of `f` has run.
+        const first = std.sort.upperBound(u64, all, f.addr, orderU64);
+        const end = std.sort.upperBound(u64, all, f.addr + f.code.len, orderU64);
+        out.at = all[first..end];
+        return out;
+    }
+
+    fn overlaps(self: Stops, start: u64, end: u64) bool {
+        if (self.at == null) return true;
+        for (self.within) |r| if (r[0] < end and start < r[1]) return true;
+        return false;
+    }
+
+    /// Whether `in(f)`, which `self` is, changes anything in `f`.
+    fn any(self: Stops, f: binary.Function) bool {
+        return self.overlaps(f.addr, f.addr + f.code.len) or self.at.?.len != 0;
+    }
+};
+
 fn orderU64(a: u64, b: u64) std.math.Order {
     return std.math.order(a, b);
 }
 
 /// Analyse every function in `image` that contains at least one probe.
 /// `probes` must be sorted by address.
-pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Probe) std.mem.Allocator.Error!Result {
+pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Probe, stops: Stops) std.mem.Allocator.Error!Result {
     const fns = image.functions;
     const returns = try findReturningFunctions(gpa, image);
     defer gpa.free(returns);
@@ -255,17 +296,29 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
         while (p < probes.len and probes[p].addr < f.addr) p += 1;
         var q = p;
         while (q < probes.len and probes[q].addr - f.addr < f.code.len) q += 1;
-        if (q == p) continue; // not instrumented: nothing to go on
+        const here = stops.in(f);
+        // Without a probe there is nothing to go on, except where a call
+        // stopped: a function that is not instrumented can have had an
+        // instrumented one inlined into it, increments and all.
+        const table: ?binary.Image.Counters = if (q != p) null else c: {
+            const c = image.counters orelse continue;
+            break :c if (c.len == stops.counts.len and c.len <= std.math.maxInt(u64) - c.addr) c else continue;
+        };
+        if (q == p and !here.any(f)) continue;
         _ = arena_state.reset(.retain_capacity);
-        var cfg = Cfg.build(arena, image.arch, fns, returns, fi, probes[p..q]) catch |e| switch (e) {
+        var cfg = Cfg.build(arena, image.arch, fns, returns, fi, probes[p..q], here) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Undecodable => continue,
         };
+        if (table) |c| {
+            if (!try cfg.seedIncrements(c.addr, stops.counts)) continue;
+        }
         const idom = try cfg.solve(arena, probes[p..q]);
         const base: u32 = @intCast(regions.items.len);
         followed = followed or cfg.followed;
         // A function's counters follow that of its entry, up to the next one's.
         const rearranged = cfg.rearranged or lost: {
+            if (q == p) break :lost false;
             const entry = (cfg.blocks.items[0].counters orelse break :lost false)[0];
             const i = std.sort.upperBound(u64, gone.items, entry, orderU64);
             const next = std.sort.upperBound(u64, entries.items, entry, orderU64);
@@ -338,10 +391,7 @@ pub fn runCalls(
                 .jump => insn.target -% f.addr >= f.code.len,
                 else => false,
             };
-            const indirect = insn.kind == .normal and switch (image.arch) {
-                .aarch64 => aarch64.isIndirectCall(std.mem.readInt(u32, code[0..4], .little)),
-                .x86_64 => x86_64.isIndirectCall(code[0..insn.len]),
-            };
+            const indirect = insn.kind == .normal and isIndirectCall(image.arch, code[0..insn.len]);
             if (!direct and !indirect) continue;
             if (direct) if (binary.find(image.functions, insn.target)) |to| {
                 // Coverage callbacks and the pieces `ReleaseSmall` outlines.
@@ -394,6 +444,13 @@ pub const Walker = struct {
         return insn;
     }
 };
+
+fn isIndirectCall(arch: binary.Arch, code: []const u8) bool {
+    return switch (arch) {
+        .aarch64 => aarch64.isIndirectCall(std.mem.readInt(u32, code[0..4], .little)),
+        .x86_64 => x86_64.isIndirectCall(code),
+    };
+}
 
 fn isCounterIncrement(arch: binary.Arch, code: []const u8) bool {
     return switch (arch) {
@@ -482,6 +539,8 @@ const Block = struct {
     counting: bool = false,
     /// Ends in a trap or a call that never returns.
     dead_end: bool = false,
+    /// A call of the function may have ended here for good.
+    stops: bool = false,
     /// Leaves the function: returns, tail calls or jumps indirectly.
     exits: bool = false,
     /// Ends in an indirect jump.
@@ -495,6 +554,11 @@ const Block = struct {
     /// The block `markCounting` came here from, 0 for none: it is not used for
     /// the entry.
     walked_from: u32 = 0,
+
+    /// Whether a path can end here.
+    fn ends(b: Block) bool {
+        return b.exits or b.stops;
+    }
 };
 
 const Cfg = struct {
@@ -503,6 +567,8 @@ const Cfg = struct {
     preds: std.ArrayList(std.ArrayList(u32)) = .empty,
     status: std.ArrayList(Status) = .empty,
     increments: []const counters.Increment = &.{},
+    /// The same, also when the table is followed instead.
+    increments_found: []const counters.Increment = &.{},
     unread: bool = false,
     /// Counters are applied to the code that increments them, and not to the
     /// address the table names.
@@ -511,6 +577,8 @@ const Cfg = struct {
     rearranged: bool = false,
     /// The block at each probe's address.
     probe_blocks: []u32 = &.{},
+    /// Of each block, the address past its first counter increment, if it has one.
+    incremented: []?u64 = &.{},
 
     fn deinit(self: *Cfg, gpa: std.mem.Allocator) void {
         for (self.succs.items) |*l| l.deinit(gpa);
@@ -528,6 +596,7 @@ const Cfg = struct {
         returns: []const bool,
         fi: usize,
         probes: []const Probe,
+        stops: Stops,
     ) (error{Undecodable} || std.mem.Allocator.Error)!Cfg {
         const f = fns[fi];
         const end = f.addr + f.code.len;
@@ -575,6 +644,29 @@ const Cfg = struct {
         for (f.address_taken) |a| if (indexOf(addrs.items, a)) |i| {
             leader[i] = true;
         };
+        var stopped: std.ArrayList(u64) = .empty;
+        defer stopped.deinit(gpa);
+        for (stops.at orelse &.{}) |a| {
+            const i = std.sort.lowerBound(u64, addrs.items, a, orderU64);
+            // No call comes before: data in code can be ahead of the first.
+            if (i == 0) continue;
+            // The error return trace, which is on the stack too, holds where
+            // each error went on from this.
+            const before = insns.items[i - 1];
+            // The next function's entry, from a pointer to it: only a call
+            // that never returns goes on there.
+            if (a == end and before.kind != .call) continue;
+            if (before.kind == .call) if (binary.find(fns, before.target)) |to| {
+                if (std.mem.eql(u8, fns[to].name, "lang.returnError")) continue;
+            };
+            if (i < n and addrs.items[i] == a) leader[i] = true;
+            try stopped.append(gpa, a);
+        }
+        for (insns.items[0 .. n - 1], leader[1..], 0..) |insn, *l, i| {
+            const at: usize = @intCast(addrs.items[i] - f.addr);
+            const call = insn.kind == .call or isIndirectCall(arch, f.code[at..][0..insn.len]);
+            if (call and stops.overlaps(addrs.items[i], addrs.items[i] + insn.len)) l.* = true;
+        }
 
         var self: Cfg = .{};
         errdefer self.deinit(gpa);
@@ -648,11 +740,25 @@ const Cfg = struct {
             }
         }
 
+        // A call that stopped got no further than the block before the address.
+        // A signal can also stop it right after a jump there.
+        for (stopped.items) |a| {
+            const i = std.sort.lowerBound(u64, addrs.items, a, orderU64);
+            if (i < n and addrs.items[i] == a) for (self.preds.items[block_of[i]].items) |p| {
+                self.blocks.items[p].stops = true;
+            };
+            const before = &self.blocks.items[block_of[i - 1]];
+            if (before.end == a) before.stops = true;
+        }
+        for (self.blocks.items) |*b| {
+            if (stops.overlaps(b.start, b.end)) b.stops = true;
+        }
+
         const unknown_entry = try gpa.alloc(bool, nb);
         defer gpa.free(unknown_entry);
         for (self.blocks.items, unknown_entry) |b, *u| u.* = b.maybe_indirect;
         // Allocated from `gpa`, which the caller resets for each function.
-        if (probes.len > 0 and probes[0].counter != null) {
+        if (probes.len == 0 or probes[0].counter != null) {
             self.increments = try counters.find(gpa, arch, f, addrs.items, insns.items, block_of, self.preds.items, self.succs.items, unknown_entry);
         }
         self.probe_blocks = try gpa.alloc(u32, probes.len);
@@ -668,6 +774,7 @@ const Cfg = struct {
         }
         self.rearranged = try self.isRearranged(gpa, probes);
         self.followed = try self.tableIsWrong(gpa, probes);
+        self.increments_found = self.increments;
         if (!self.followed) self.increments = &.{};
 
         var pi: usize = 0;
@@ -689,20 +796,73 @@ const Cfg = struct {
                 self.status.items[b] = if (!agree) .unknown else if (pr.executed) .executed else .not_executed;
             }
             if (first == 0) continue; // a function's entry inherits nothing
-            // Find the counter increment; failing that, assume only a row that
-            // starts exactly at the block's first instruction is inherited.
-            const blk = &self.blocks.items[b];
-            blk.counter_end = blk.start + 1;
-            var i = first;
-            while (i < n and block_of[i] == b) : (i += 1) {
-                const at = std.math.cast(usize, addrs.items[i] - f.addr) orelse continue;
-                if (isCounterIncrement(arch, f.code[at..][0..insns.items[i].len])) {
-                    blk.counter_end = addrs.items[i] + insns.items[i].len;
-                    break;
-                }
-            } else if (arch == .aarch64) try self.markCounting(gpa, f, addrs.items, block_of, b);
+            try self.skipIncrement(gpa, f, arch, addrs.items, insns.items, block_of, b);
+        }
+        self.incremented = try gpa.alloc(?u64, nb);
+        @memset(self.incremented, null);
+        for (self.increments_found) |inc| {
+            var i = std.sort.lowerBound(u64, addrs.items, self.blocks.items[inc.block].start, orderU64);
+            while (i < n and block_of[i] == inc.block) : (i += 1) {
+                const at: usize = @intCast(addrs.items[i] - f.addr);
+                if (!isCounterIncrement(arch, f.code[at..][0..insns.items[i].len])) continue;
+                self.incremented[inc.block] = addrs.items[i] + insns.items[i].len;
+                break;
+            }
         }
         return self;
+    }
+
+    /// Places the counter increment of block `b`, which a probe names: what is
+    /// before it does not carry its own line.
+    fn skipIncrement(
+        self: *Cfg,
+        gpa: std.mem.Allocator,
+        f: binary.Function,
+        arch: binary.Arch,
+        addrs: []const u64,
+        insns: []const Insn,
+        block_of: []const u32,
+        b: u32,
+    ) std.mem.Allocator.Error!void {
+        const blk = &self.blocks.items[b];
+        // Failing an increment, assume only a row that starts exactly at the
+        // block's first instruction is inherited.
+        blk.counter_end = blk.start + 1;
+        var i = indexOf(addrs, blk.start).?;
+        while (i < insns.len and block_of[i] == b) : (i += 1) {
+            const at: usize = @intCast(addrs[i] - f.addr);
+            if (isCounterIncrement(arch, f.code[at..][0..insns[i].len])) {
+                blk.counter_end = addrs[i] + insns[i].len;
+                break;
+            }
+        } else if (arch == .aarch64) try self.markCounting(gpa, f, addrs, block_of, b);
+    }
+
+    /// Applies the counters to a function that none of the probes are in, from
+    /// its increments alone. `base` is the address of the first counter. False
+    /// when it has no increment.
+    fn seedIncrements(self: *Cfg, base: u64, counts: []const u8) std.mem.Allocator.Error!bool {
+        var any = false;
+        // A counter that is zero settles its block, whatever else the block adds to.
+        for ([_]bool{ true, false }) |ran| {
+            for (self.increments_found) |inc| {
+                const target = inc.target orelse continue;
+                if (!inc.always or target < base or target - base >= counts.len) continue;
+                any = true;
+                if ((counts[@intCast(target - base)] != 0) != ran) continue;
+                // Added to by several blocks, one of them ran, not each.
+                const lone = for (self.increments_found) |other| {
+                    if (other.target == target and other.block != inc.block) break false;
+                } else true;
+                if (!ran) {
+                    self.status.items[inc.block] = .not_executed;
+                } else if (lone) self.status.items[inc.block] = .executed;
+                if (inc.block != 0) if (self.incremented[inc.block]) |end| {
+                    self.blocks.items[inc.block].counter_end = end;
+                };
+            }
+        }
+        return any;
     }
 
     /// Marks the blocks after `b` that the increment it starts with goes on in,
@@ -710,8 +870,9 @@ const Cfg = struct {
     /// when the byte has changed. If other code leads there too, it is not the
     /// increment of `b` alone, and nothing is marked.
     ///
-    /// A walk ends at a block that an earlier one came to, as both probes lead
-    /// there. So each block is looked at once.
+    /// A walk ends at a block that an earlier one came to: going forward, both
+    /// probes lead there, and going back, an earlier walk has taken what leads to
+    /// it. So each block is looked at once.
     fn markCounting(self: *Cfg, gpa: std.mem.Allocator, f: binary.Function, addrs: []const u64, block_of: []const u32, b: u32) std.mem.Allocator.Error!void {
         const blocks = self.blocks.items;
         var found: std.ArrayList(u32) = .empty;
@@ -756,7 +917,7 @@ const Cfg = struct {
     /// cannot be read, as with those of unoptimised code without atomic adds,
     /// is taken for that of a counter that has none.
     fn isRearranged(self: *const Cfg, gpa: std.mem.Allocator, probes: []const Probe) std.mem.Allocator.Error!bool {
-        if (probes[0].counter == null) return false;
+        if (probes.len == 0 or probes[0].counter == null) return false;
         if (self.increments.len != probes.len) return true;
         for (probes[1..], probes[0 .. probes.len - 1]) |a, b| if (a.addr == b.addr) return true;
         var named: std.AutoHashMapUnmanaged(u64, u32) = .empty;
@@ -777,7 +938,7 @@ const Cfg = struct {
     /// names the success path for the increments of the error exits.
     /// Unoptimised code does neither.
     fn tableIsWrong(self: *const Cfg, gpa: std.mem.Allocator, probes: []const Probe) std.mem.Allocator.Error!bool {
-        if (self.increments.len == 0) return false;
+        if (probes.len == 0 or self.increments.len == 0) return false;
         var named: std.AutoHashMapUnmanaged(u64, u32) = .empty;
         defer named.deinit(gpa);
         for (probes, self.probe_blocks) |pr, b| try named.put(gpa, pr.counter.?, b);
@@ -847,7 +1008,7 @@ const Cfg = struct {
         var always = true;
         while (todo.pop()) |x| {
             if (adds[x]) continue;
-            if (self.blocks.items[x].exits) always = false;
+            if (self.blocks.items[x].ends()) always = false;
             for (self.succs.items[x].items) |s| {
                 if (seen[s]) continue;
                 seen[s] = true;
@@ -886,7 +1047,7 @@ const Cfg = struct {
     ) std.mem.Allocator.Error!void {
         const st = self.status.items;
         outer: for (self.blocks.items, st, self.succs.items) |b, s, succs| {
-            if (s != .executed or b.exits or b.indirect or b.dead_end) continue;
+            if (s != .executed or b.ends() or b.indirect or b.dead_end) continue;
             var live: u32 = 0;
             for (succs.items) |t| switch (st[t]) {
                 .not_executed => {},
@@ -925,9 +1086,10 @@ const Cfg = struct {
             }
         }
 
-        // A dead end that no counter vouches for did not run.
+        // A dead end that no counter vouches for did not run: a call that got
+        // there would still be on the stack.
         for (blocks, st) |b, *s| {
-            if (b.dead_end and s.* == .unknown) s.* = .not_executed;
+            if (b.dead_end and !b.stops and s.* == .unknown) s.* = .not_executed;
         }
 
         // Post-dominators: the same over the reversed graph, from a virtual
@@ -935,7 +1097,7 @@ const Cfg = struct {
         // have no edge to it, so paths into a panic do not count.
         var exit_preds: std.ArrayList(u32) = .empty;
         defer exit_preds.deinit(gpa);
-        for (blocks, 0..) |b, i| if (b.exits) try exit_preds.append(gpa, @intCast(i));
+        for (blocks, 0..) |b, i| if (b.ends()) try exit_preds.append(gpa, @intCast(i));
         const rev_succs = try gpa.alloc([]const u32, nb + 1);
         defer gpa.free(rev_succs);
         const rev_preds = try gpa.alloc([]const u32, nb + 1);
@@ -947,7 +1109,7 @@ const Cfg = struct {
         }
         for (0..nb) |i| {
             rev_succs[i] = self.preds.items[i].items;
-            if (blocks[i].exits) {
+            if (blocks[i].ends()) {
                 // Successors in the original graph, plus the virtual exit.
                 const l = try gpa.alloc(u32, self.succs.items[i].items.len + 1);
                 @memcpy(l[0 .. l.len - 1], self.succs.items[i].items);
@@ -1008,7 +1170,7 @@ const Cfg = struct {
                 switch (st[b]) {
                     .executed => {
                         // All successors but one never ran: that one did.
-                        if (!blocks[b].exits) {
+                        if (!blocks[b].ends()) {
                             if (onlyLive(st, succs)) |s| if (st[s] == .unknown) {
                                 st[s] = .executed;
                                 changed = true;
@@ -1030,7 +1192,7 @@ const Cfg = struct {
                         }
                         // Every successor never ran, and control cannot leave
                         // any other way: it never got here either.
-                        if (st[b] == .unknown and !blocks[b].exits and succs.len > 0 and allNotExecuted(st, succs)) {
+                        if (st[b] == .unknown and !blocks[b].ends() and succs.len > 0 and allNotExecuted(st, succs)) {
                             st[b] = .not_executed;
                             changed = true;
                         }
@@ -1185,7 +1347,7 @@ const a64 = struct {
 
 /// Run the analysis over `fns` and return the status at each of `at`.
 fn statuses(arch: binary.Arch, fns: []binary.Function, probes: []const Probe, at: []const u64, out: []?Status) !void {
-    var result = try analyze(testing.allocator, .{ .arch = arch, .functions = fns }, probes);
+    var result = try analyze(testing.allocator, .{ .arch = arch, .functions = fns }, probes, .none);
     defer result.deinit(testing.allocator);
     for (at, out) |a, *o| o.* = result.statusAt(a);
 }
@@ -1240,6 +1402,144 @@ const counter_at = struct {
     const add: u32 = 0x3829_0109; // ldaddb w9, w9, [x8]
 };
 
+test "what follows a call that did not return is not run" {
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.cbz(0x04, 0x10), // 0x04
+        a64.nop, //            0x08 body (ran)
+        a64.nop, //            0x0c
+        a64.bl(0x10, 0x100), // 0x10 stops in here
+        a64.nop, //            0x14
+        a64.ret, //            0x18
+    });
+    const callee = comptime a64.bytes(&.{a64.ret});
+    var fns = [_]binary.Function{ .{ .addr = 0, .code = &code }, .{ .addr = 0x100, .code = &callee, .name = "app.returnError" } };
+    const probes = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x8, .executed = true }, .{ .addr = 0x100, .executed = true } };
+    const Case = struct { stops: Stops, call: Status = .executed, after: Status };
+    for ([_]Case{
+        .{ .stops = .none, .after = .executed },
+        .{ .stops = .{ .at = &.{0x14} }, .after = .unknown },
+        // Where a signal can strike, before the call.
+        .{ .stops = .{ .at = &.{0x10} }, .call = .unknown, .after = .unknown },
+        .{ .stops = .{ .at = null }, .call = .unknown, .after = .unknown },
+        // A function's entry is what a pointer to it holds, and the next
+        // function's is one too, at this one's end.
+        .{ .stops = .{ .at = &.{ 0x0, 0x100 } }, .after = .executed },
+        .{ .stops = .{ .at = &.{0x1c} }, .after = .executed },
+        // Code in which any call may have stopped, or none of it here.
+        .{ .stops = .{ .within = &.{.{ 0x10, 0x14 }} }, .after = .unknown },
+        .{ .stops = .{ .within = &.{.{ 0x1c, 0x200 }} }, .after = .executed },
+    }) |case| {
+        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes, case.stops);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(case.call, result.statusAt(0x10).?);
+        try testing.expectEqual(case.after, result.statusAt(0x14).?);
+    }
+    // Nor does a pointer to the next function say anything of a jump back at
+    // this one's end.
+    const jumps = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.b(0x04, 0x0c), //  0x04
+        a64.ret, //            0x08
+        a64.nop, //            0x0c
+        a64.b(0x10, 0x08), //  0x10
+    });
+    var one = [_]binary.Function{.{ .addr = 0, .code = &jumps }};
+    var end = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &one }, probes[0..1], .{ .at = &.{0x14} });
+    defer end.deinit(testing.allocator);
+    try testing.expectEqual(.executed, end.statusAt(0x08).?);
+
+    // A signal can strike right after a jump, on its way to the stop.
+    var jumped = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &one }, probes[0..1], .{ .at = &.{0x0c} });
+    defer jumped.deinit(testing.allocator);
+    try testing.expectEqual(.unknown, jumped.statusAt(0x0c).?);
+
+    // A function can start with data, and an address on the stack can fall in
+    // it or on the first instruction after it.
+    const after_data = comptime a64.bytes(&.{
+        a64.ret, //            0x00 data
+        a64.nop, //            0x04 entry (ran)
+        a64.ret, //            0x08
+    });
+    var late = [_]binary.Function{.{ .addr = 0, .code = &after_data, .data = &.{.{ .start = 0, .end = 4, .jump_table = false }} }};
+    var first = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &late }, &.{.{ .addr = 4, .executed = true }}, .{ .at = &.{ 0x2, 0x4 } });
+    defer first.deinit(testing.allocator);
+    try testing.expectEqual(.executed, first.statusAt(0x8).?);
+
+    // The error return trace holds where each `returnError` went on, and only
+    // the compiler's function of that name is the one.
+    for ([_][]const u8{ "lang.returnError", "app.returnError" }, [_]Status{ .executed, .unknown }) |name, after| {
+        fns[1].name = name;
+        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes, .{ .at = &.{0x14} });
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(after, result.statusAt(0x14).?);
+    }
+}
+
+test "a panic path that a call stopped in is not presumed unrun" {
+    const code = comptime a64.bytes(&.{
+        a64.nop, //            0x00 entry (ran)
+        a64.cbz(0x04, 0x0c), // 0x04
+        a64.bl(0x08, 0x100), // 0x08 panics
+        a64.ret, //            0x0c
+    });
+    const panics = comptime a64.bytes(&.{a64.brk});
+    var fns = [_]binary.Function{ .{ .addr = 0, .code = &code }, .{ .addr = 0x100, .code = &panics } };
+    const probes = [_]Probe{.{ .addr = 0x0, .executed = true }};
+    for ([_]Stops{ .none, .{ .at = &.{0x0c} } }, [_][2]Status{ .{ .not_executed, .executed }, .{ .unknown, .unknown } }) |stops, want| {
+        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes, stops);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(want, .{ result.statusAt(0x08).?, result.statusAt(0x0c).? });
+    }
+}
+
+test "a function without a probe is followed by its increments where a call stopped" {
+    const code = comptime a64.bytes(&.{
+        counter_at.page, //    0x00 inlined into here: the entry of a test
+        counter_at.low(0), //  0x04
+        counter_at.add, //     0x08
+        a64.cbz(0x0c, 0x18), //0x0c
+        a64.bl(0x10, 0x100), //0x10 stops in here
+        a64.nop, //            0x14
+        a64.ret, //            0x18
+    });
+    const callee = comptime a64.bytes(&.{a64.ret});
+    var fns = [_]binary.Function{ .{ .addr = 0, .code = &code }, .{ .addr = 0x100, .code = &callee } };
+    const image: binary.Image = .{ .arch = .aarch64, .functions = &fns, .counters = .{ .addr = 0x1000, .len = 2 } };
+    const probes = [_]Probe{.{ .addr = 0x100, .executed = true, .counter = 0x1001 }};
+    for ([_]u8{ 1, 0 }, [_]Status{ .executed, .not_executed }) |count, entry| {
+        var result = try analyze(testing.allocator, image, &probes, .{ .at = &.{0x14}, .counts = &.{ count, 1 } });
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(entry, result.statusAt(0x00).?);
+        try testing.expect(result.statusAt(0x14).? != .executed);
+    }
+    var result = try analyze(testing.allocator, image, &probes, .{ .counts = &.{ 1, 1 } });
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(null, result.statusAt(0x00));
+}
+
+test "a counter that several blocks add to does not show which of them ran" {
+    const code = comptime a64.bytes(&.{
+        counter_at.page, //    0x00 entry
+        counter_at.low(0), //  0x04
+        counter_at.add, //     0x08
+        a64.cbz(0x0c, 0x24), //0x0c
+        counter_at.page, //    0x10 adds to the same counter
+        counter_at.low(0), //  0x14
+        counter_at.add, //     0x18
+        a64.bl(0x1c, 0x100), //0x1c stops in here
+        a64.nop, //            0x20
+        a64.ret, //            0x24
+    });
+    const callee = comptime a64.bytes(&.{a64.ret});
+    var fns = [_]binary.Function{ .{ .addr = 0, .code = &code }, .{ .addr = 0x100, .code = &callee } };
+    const image: binary.Image = .{ .arch = .aarch64, .functions = &fns, .counters = .{ .addr = 0x1000, .len = 2 } };
+    const probes = [_]Probe{.{ .addr = 0x100, .executed = true, .counter = 0x1001 }};
+    var result = try analyze(testing.allocator, image, &probes, .{ .at = &.{0x20}, .counts = &.{ 1, 1 } });
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.statusAt(0x10).? != .executed);
+}
+
 test "the retry loop of an increment counts and does nothing else" {
     const code = comptime a64.bytes(&.{
         a64.nop, //             0x00 entry
@@ -1257,7 +1557,7 @@ test "the retry loop of an increment counts and does nothing else" {
     });
     var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
     const probes = [_]Probe{ .{ .addr = 0x00, .executed = true }, .{ .addr = 0x08, .executed = true } };
-    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes, .none);
     defer result.deinit(testing.allocator);
     for ([_]u64{ 0x00, 0x08, 0x28 }) |a| try testing.expect(!result.regions[result.regionAt(a).?].counting);
     for ([_]u64{ 0x10, 0x14, 0x20, 0x24 }) |a| try testing.expect(result.regions[result.regionAt(a).?].counting);
@@ -1288,7 +1588,7 @@ test "only the retry loop that a probe alone leads to counts" {
         var code: [words.len * 4]u8 = undefined;
         for (words, 0..) |w, i| std.mem.writeInt(u32, code[i * 4 ..][0..4], w, .little);
         var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
-        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, case.probes);
+        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, case.probes, .none);
         defer result.deinit(testing.allocator);
         for (result.regions) |r| try testing.expectEqual(case.counting and r.start == 0x0c, r.counting);
     }
@@ -1310,7 +1610,7 @@ test "many probes that lead down one chain take no longer than the chain" {
         for (probes[0..probed], 0..) |*p, i| p.* = .{ .addr = i * 4, .executed = true };
         var fns = [_]binary.Function{.{ .addr = 0, .code = code }};
         const start = std.Io.Timestamp.now(testing.io, .awake);
-        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, probes[0..probed]);
+        var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, probes[0..probed], .none);
         defer result.deinit(testing.allocator);
         // Well under a second. Walking the chain once per probe takes minutes.
         try testing.expect(start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).toSeconds() < 10);
@@ -1379,7 +1679,7 @@ test "increments away from the table's address are followed" {
         .{ .addr = 0x1c, .executed = false, .counter = 0x1002 },
         .{ .addr = 0x1c, .executed = false, .counter = 0x1003 },
     };
-    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes, .none);
     defer result.deinit(testing.allocator);
     try testing.expect(result.followed);
     try testing.expectEqual(@as(?Status, .executed), result.statusAt(0x1c));
@@ -1401,7 +1701,7 @@ test "without a merged increment the table's addresses are used" {
         .{ .addr = 0x00, .executed = true, .counter = 0x1000 },
         .{ .addr = 0x10, .executed = false, .counter = 0x1001 },
     };
-    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes, .none);
     defer result.deinit(testing.allocator);
     try testing.expect(!result.followed);
     try testing.expectEqual(@as(?Status, .not_executed), result.statusAt(0x10));
@@ -1487,7 +1787,7 @@ test "the way control last left a condition" {
     });
     var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
     const image: binary.Image = .{ .arch = .aarch64, .functions = &fns };
-    var result = try analyze(testing.allocator, image, &.{.{ .addr = 0x0, .executed = true }});
+    var result = try analyze(testing.allocator, image, &.{.{ .addr = 0x0, .executed = true }}, .none);
     defer result.deinit(testing.allocator);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1541,7 +1841,7 @@ test "the unsettled successors of a block that ran are recorded as a choice" {
     });
     var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
     const probes = [_]Probe{.{ .addr = 0x0, .executed = true }};
-    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes, .none);
     defer result.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), result.choices.len);
     const members = result.choiceRegions(0);
@@ -1562,7 +1862,7 @@ test "a settled successor makes no choice" {
     });
     var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
     const probes = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x08, .executed = true } };
-    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes, .none);
     defer result.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), result.choices.len);
 }
@@ -1628,7 +1928,7 @@ test "rows before the counter increment are flagged as inherited" {
     });
     var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
     const probes = [_]Probe{ .{ .addr = 0x0, .executed = true }, .{ .addr = 0x0c, .executed = true } };
-    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes, .none);
     defer result.deinit(testing.allocator);
     const arm = result.regions[result.regionAt(0x0c).?];
     try testing.expectEqual(@as(u64, 0x14), arm.counter_end);
@@ -1647,7 +1947,7 @@ test "Mach-O analysis skips inline data and decodes instructions after it" {
         std.mem.writeInt(u16, m[0xE6..][0..2], kind, .little);
         var image = (try binary.load(testing.allocator, &m)) orelse return error.TestUnexpectedResult;
         defer image.deinit(testing.allocator);
-        var result = try analyze(testing.allocator, image, &probes);
+        var result = try analyze(testing.allocator, image, &probes, .none);
         defer result.deinit(testing.allocator);
         try testing.expectEqual(@as(?usize, null), result.regionAt(0x1002));
         const after_data = result.regionAt(0x1006) orelse return error.TestUnexpectedResult;
