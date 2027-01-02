@@ -29,7 +29,8 @@ var stack: [2]usize = .{ 0, 0 };
 /// Set in a forked child whose parent had other threads: their calls are in the
 /// counters it inherits, and their stacks are not.
 var lost_threads: bool = false;
-var others_at_fork: bool = false;
+/// Public for the tests, which fork and then call the child's handler.
+pub var others_at_fork: bool = false;
 
 var slots: [1 << 14]usize = @splat(0);
 var list: [1 << 13]usize = undefined;
@@ -363,6 +364,7 @@ test "a child forked from a process with threads does not know" {
     prepare(&.{0x1000});
     defer text = .{ 0, 0 };
     defer lost_threads = false;
+    defer others_at_fork = false;
     var done: std.atomic.Value(bool) = .init(false);
     const thread = try std.Thread.spawn(.{}, struct {
         fn wait(d: *std.atomic.Value(bool)) void {

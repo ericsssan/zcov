@@ -482,9 +482,8 @@ test {
 test "a child forked while another thread is alive does not know its calls" {
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     registerAtExit(); // registers the fork handlers, if the constructor has not
-    // Once the thread is gone: what the fork saw stays, and other tests call
-    // the child's handler here.
-    defer stops.beforeFork();
+    // What the fork saw stays, and other tests call the child's handler here.
+    defer stops.others_at_fork = false;
     var done: std.atomic.Value(bool) = .init(false);
     const thread = try std.Thread.spawn(.{}, struct {
         fn wait(d: *std.atomic.Value(bool)) void {
