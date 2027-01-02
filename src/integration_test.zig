@@ -354,6 +354,13 @@ pub fn main(init: std.process.Init) !void {
     step += 1;
     std.debug.print("PASS [{d}] an optimised binary is told from its code, whatever the mode of a module other than the root\n", .{step});
 
+    // No line after the point where a process stopped is reported as run.
+    for ([_][]const u8{ "Debug", "ReleaseSafe" }) |mode| {
+        try checkStops(gpa, io, init.environ_map, zcov_dir, mode);
+        step += 1;
+        std.debug.print("PASS [{d}] no line after the point where a process stopped is run ({s})\n", .{ step, mode });
+    }
+
     // An optimised build is noted as approximate, with the wrapper
     // (shared-module) and with the manual setup (accuracy); a Debug one is not.
     for ([_][]const u8{ build_options.shared_module_dir, build_options.accuracy_dir }) |dir| {
@@ -923,7 +930,7 @@ fn analyze(gpa: std.mem.Allocator, io: std.Io, data: *const zcov_format.ZcovData
     defer unparsed.deinit();
     var sources: Sources = .init(gpa, io);
     defer sources.deinit();
-    const analysis = try resolver.analyze(gpa, &sources, data.bin_path, data.slide, data.pcs, data.counts, &unparsed);
+    const analysis = try resolver.analyze(gpa, &sources, data.bin_path, data.slide, data.pcs, data.counts, data.stops, &unparsed);
     check(unparsed.count() == 0, "a source of a test binary does not parse");
     return analysis;
 }
@@ -996,7 +1003,7 @@ fn checkStaleCaptures(
 
     // A table of blocks of another size.
     const short = try std.fs.path.joinZ(arena, &.{ temp_dir, "stale-short.zcov" });
-    try zcov_format.write(short, data.slide, data.bin_path, data.pcs[1..], data.counts[1..]);
+    try zcov_format.write(short, data.slide, data.bin_path, data.pcs[1..], data.counts[1..], data.stops);
     const resized = try std.process.run(arena, io, .{ .argv = &.{ cli, "report", project_arg, short } });
     check(contains(resized.stderr, "blocks and its test binary"), "stale: a different block count must be noticed");
 
@@ -1116,7 +1123,7 @@ fn checkGeneratedSources(
                     try cwd.createDirPath(io, std.fs.path.dirname(bin).?);
                     try std.Io.Dir.copyFileAbsolute(data.bin_path, bin, io, .{});
                     const path = try std.fmt.allocPrintSentinel(arena, "{s}-{d}.zcov", .{ project, n }, 0);
-                    try zcov_format.write(path, data.slide, bin, data.pcs, data.counts);
+                    try zcov_format.write(path, data.slide, bin, data.pcs, data.counts, data.stops);
                     moved.* = path;
                 }
                 {
@@ -1273,7 +1280,7 @@ fn checkReportArgs(
         const path = try std.fs.path.joinZ(gpa, &.{ case.cwd, case.zcov });
         defer gpa.free(path);
         _ = std.c.unlink(path.ptr);
-        try zcov_format.write(path, data.slide, case.bin, data.pcs, data.counts);
+        try zcov_format.write(path, data.slide, case.bin, data.pcs, data.counts, data.stops);
         defer _ = std.c.unlink(path.ptr);
 
         const result = try std.process.run(gpa, io, .{
@@ -1295,7 +1302,7 @@ fn checkReportArgs(
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = broken, .data = "not a capture" });
     const invalid_binary = try std.fs.path.joinZ(gpa, &.{ temp_dir, "invalid-binary.zcov" });
     defer gpa.free(invalid_binary);
-    try zcov_format.write(invalid_binary, data.slide, temp_dir, data.pcs, data.counts);
+    try zcov_format.write(invalid_binary, data.slide, temp_dir, data.pcs, data.counts, data.stops);
     const status_path = try std.fs.path.join(gpa, &.{ temp_dir, "report-args.status.json" });
     defer gpa.free(status_path);
     const status_arg = try std.fmt.allocPrint(gpa, "--status-file={s}", .{status_path});
@@ -1911,6 +1918,56 @@ fn checkOptimised(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.
     }
 }
 
+/// Run test/stops, merge its captures as `report` does, and judge every
+/// `//@Y` (run) and `//@N` (not run) line.
+fn checkStops(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8, mode: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tag = try std.fmt.allocPrint(arena, "stops-{s}", .{mode});
+    const dir = try std.fs.path.join(arena, &.{ parent_dir, tag });
+    std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+    std.debug.print("test/stops, {s}:\n", .{mode});
+    try runWithCoverage(gpa, io, env, build_options.stops_dir, dir, tag, &.{
+        try std.fmt.allocPrint(arena, "-Doptimize={s}", .{mode}),
+    });
+
+    var cov = coverage_mod.Builder.init(gpa);
+    defer cov.deinit();
+    var unknown: usize = 0;
+    for (try collectZcovFiles(arena, io, dir)) |path| {
+        var d = try zcov_format.read(gpa, io, path);
+        defer d.deinit();
+        if (d.stops == null) unknown += 1;
+        var a = try analyze(gpa, io, &d);
+        defer a.deinit();
+        for (a.hits) |loc| if (loc.line != 0) try cov.recordHit(loc.file, loc.line);
+    }
+    // Only the child with a thread still waiting cannot tell where it stopped.
+    check(unknown == 1, "test/stops: one capture, no more and no less, should not know what had returned");
+
+    var wrong: usize = 0;
+    for ([_][]const u8{ "src/many.zig", "src/one.zig" }) |rel| {
+        const path = try std.fs.path.join(arena, &.{ build_options.stops_dir, rel });
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+        const lines = cov.file_map.get(findFile(&cov, rel) orelse fail("a test/stops source is missing from the report")).?;
+        var it = std.mem.splitScalar(u8, src, '\n');
+        var n: u32 = 0;
+        while (it.next()) |text| {
+            n += 1;
+            const want = if (std.mem.endsWith(u8, text, "//@Y")) true else if (std.mem.endsWith(u8, text, "//@N")) false else continue;
+            const run = (lines.get(n) orelse 0) > 0;
+            if (run == want) continue;
+            std.debug.print("  {s}:{d} is {s}run: {s}\n", .{ rel, n, if (run) "" else "not ", text });
+            wrong += 1;
+        }
+    }
+    check(wrong == 0, "test/stops: lines are not reported as marked");
+}
+
 /// Build and run test/accuracy with coverage, report it the way `zig-cov`
 /// does, and compare every `//@H` / `//@M` / `//@U` / `//@X` line. Returns how
 /// many were judged.
@@ -1968,7 +2025,7 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
         defer sources.deinit();
         var it = cov.file_map.keyIterator();
         while (it.next()) |key| try sources.files.put(sources.arena.allocator(), key.*, .{ .unreadable = error.AccessDenied });
-        var a = try resolver.analyze(gpa, &sources, d.bin_path, d.slide, d.pcs, d.counts, &unparsed);
+        var a = try resolver.analyze(gpa, &sources, d.bin_path, d.slide, d.pcs, d.counts, d.stops, &unparsed);
         defer a.deinit();
         for (a.hits) |loc| if (loc.line != 0) try without.recordHit(loc.file, loc.line);
     };
@@ -2075,7 +2132,7 @@ fn analyzeWith(gpa: std.mem.Allocator, io: std.Io, d: *const zcov_format.ZcovDat
     defer unparsed.deinit();
     var sources: Sources = .init(gpa, io);
     defer sources.deinit();
-    _ = resolver.analyze(allocator.allocator(), &sources, d.bin_path, d.slide, d.pcs, d.counts, &unparsed) catch |err| return @as(?anyerror, err);
+    _ = resolver.analyze(allocator.allocator(), &sources, d.bin_path, d.slide, d.pcs, d.counts, d.stops, &unparsed) catch |err| return @as(?anyerror, err);
     return null;
 }
 

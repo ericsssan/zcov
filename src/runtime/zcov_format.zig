@@ -2,7 +2,7 @@
 //!
 //! Layout:
 //!   Magic:      [4]u8  = "ZCOV"
-//!   Version:    u32    = 2 (little-endian throughout)
+//!   Version:    u32    = 3 (little-endian throughout)
 //!   Slide:      i64    = ASLR slide: subtract from stored PCs to get virtual addrs
 //!   NumPCs:     u32    = number of instrumented blocks
 //!   BinPathLen: u16    = byte length of the binary path string
@@ -11,6 +11,12 @@
 //!   Counts:     [NumPCs]u8  = execution count per block, modulo 256: the
 //!                             compiler's counters wrap, so a block that ran
 //!                             a multiple of 256 times reads as 0
+//!   Known:      u32    = 1 when the calls that had not returned are known
+//!   NumStops:   u32
+//!   Stops:      [NumStops]u64 = runtime addresses where those calls would have
+//!                               gone on (see stops.zig)
+//!
+//! Version 2 ends after the counts, and says nothing of calls.
 //!
 //! PCs covers *every* instrumented block, not just the executed ones: a block
 //! with count 0 is a real miss. Recording the whole table is what lets the
@@ -21,7 +27,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const magic: [4]u8 = "ZCOV".*;
-pub const version: u32 = 2;
+pub const version: u32 = 3;
+/// Still read.
+const version_without_stops: u32 = 2;
 
 pub const Header = extern struct {
     magic: [4]u8,
@@ -126,8 +134,9 @@ pub fn write(
     bin_path: []const u8,
     pcs: []const u64,
     counts: []const u8,
+    stops: ?[]const u64,
 ) WriteError!void {
-    return writeImpl(path, slide, bin_path, pcs, counts);
+    return writeImpl(path, slide, bin_path, pcs, counts, stops);
 }
 
 /// `write` for native addresses. On 32-bit targets each address is widened to
@@ -138,8 +147,9 @@ pub fn writeAddrs(
     bin_path: []const u8,
     pcs: []const usize,
     counts: []const u8,
+    stops: ?[]const usize,
 ) WriteError!void {
-    return writeImpl(path, slide, bin_path, pcs, counts);
+    return writeImpl(path, slide, bin_path, pcs, counts, stops);
 }
 
 fn writeImpl(
@@ -148,6 +158,7 @@ fn writeImpl(
     bin_path: []const u8,
     pcs: anytype,
     counts: []const u8,
+    stops: anytype,
 ) WriteError!void {
     if (bin_path.len > std.math.maxInt(u16)) return error.BinPathTooLong;
     if (pcs.len != counts.len) return error.CountMismatch;
@@ -159,6 +170,7 @@ fn writeImpl(
     var tmp = try TmpFile.create(path);
     errdefer tmp.abort();
     try tmp.writeBody(slide, bin_path, pcs, counts);
+    try tmp.writeStops(stops);
     try tmp.commit(path);
 }
 
@@ -228,6 +240,12 @@ const TmpFile = struct {
         try writeAll(self.fd, bin_path);
         try writePcs(self.fd, pcs);
         try writeAll(self.fd, counts);
+    }
+
+    fn writeStops(self: *TmpFile, stops: anytype) WriteError!void {
+        const head = [2]u32{ @intFromBool(stops != null), if (stops) |s| @intCast(s.len) else 0 };
+        try writeAll(self.fd, std.mem.asBytes(&head));
+        if (stops) |s| try writePcs(self.fd, s);
     }
 
     /// Write `pcs` (u64 or usize) as u64s. Narrower addresses are widened
@@ -563,12 +581,17 @@ pub const ZcovData = struct {
     pcs: []u64,
     /// Execution count per block, parallel to `pcs`. 0 means the block never ran.
     counts: []u8,
+    /// Runtime addresses where the calls that had not returned would have gone
+    /// on, or null when that is not known.
+    stops: ?[]u64 = null,
+    version: u32 = version,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *ZcovData) void {
         self.allocator.free(self.bin_path);
         self.allocator.free(self.pcs);
         self.allocator.free(self.counts);
+        if (self.stops) |s| self.allocator.free(s);
         self.* = undefined;
     }
 
@@ -603,7 +626,16 @@ pub fn read(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ReadErro
     };
 
     if (!std.mem.eql(u8, &hdr.magic, &magic)) return error.InvalidMagic;
-    if (hdr.version != version) return error.UnsupportedVersion;
+    if (hdr.version != version and hdr.version != version_without_stops) return error.UnsupportedVersion;
+
+    // A damaged count must not make us allocate for more than the file holds.
+    const size = file.length(io) catch |err| switch (err) {
+        error.Streaming => return error.ReadFailed,
+        else => |e| return e,
+    };
+    var left = size -| (@sizeOf(Header) + @as(u64, hdr.bin_path_len));
+    if (@as(u64, hdr.num_pcs) * (@sizeOf(u64) + 1) > left) return error.EndOfStream;
+    left -= @as(u64, hdr.num_pcs) * (@sizeOf(u64) + 1);
 
     const bin_path = try allocator.alloc(u8, hdr.bin_path_len);
     errdefer allocator.free(bin_path);
@@ -632,7 +664,27 @@ pub fn read(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ReadErro
         };
     }
 
+    var stops: ?[]u64 = null;
+    errdefer if (stops) |s| allocator.free(s);
+    if (hdr.version == version) {
+        var head: [2]u32 = undefined;
+        fr.interface.readSliceAll(std.mem.asBytes(&head)) catch |err| switch (err) {
+            error.EndOfStream => return error.EndOfStream,
+            else => |e| return e,
+        };
+        if (@as(u64, head[1]) * @sizeOf(u64) > left -| @sizeOf(@TypeOf(head))) return error.EndOfStream;
+        if (head[0] == 1) {
+            stops = try allocator.alloc(u64, head[1]);
+            fr.interface.readSliceAll(std.mem.sliceAsBytes(stops.?)) catch |err| switch (err) {
+                error.EndOfStream => return error.EndOfStream,
+                else => |e| return e,
+            };
+        }
+    }
+
     return ZcovData{
+        .stops = stops,
+        .version = hdr.version,
         .slide = hdr.slide,
         .bin_path = bin_path,
         .pcs = pcs,
@@ -657,7 +709,7 @@ test "zcov_format write produces valid header bytes" {
     const counts = [_]u8{ 1, 0, 7 };
     const bin = "/usr/bin/test-bin";
     _ = std.c.unlink(path.ptr);
-    try write(path, -256, bin, &pcs, &counts);
+    try write(path, -256, bin, &pcs, &counts, null);
 
     const f = fopen(path.ptr, "rb") orelse return error.TestFailed;
     defer _ = fclose(f);
@@ -677,7 +729,7 @@ test "zcov_format write empty pcs produces zero num_pcs in header" {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try tmpPath(&tmp, &path_buf, "zcov-unit-empty.zcov");
     _ = std.c.unlink(path.ptr);
-    try write(path, 0, "/bin/empty", &.{}, &.{});
+    try write(path, 0, "/bin/empty", &.{}, &.{}, null);
 
     const f = fopen(path.ptr, "rb") orelse return error.TestFailed;
     defer _ = fclose(f);
@@ -695,7 +747,7 @@ test "zcov_format write returns error for bin_path exceeding u16 max" {
     @memset(too_long, 'x');
     try std.testing.expectError(
         error.BinPathTooLong,
-        write("/nonexistent/zcov-unit-toolong.zcov", 0, too_long, &.{}, &.{}),
+        write("/nonexistent/zcov-unit-toolong.zcov", 0, too_long, &.{}, &.{}, null),
     );
 }
 
@@ -712,7 +764,7 @@ test "zcov_format round-trip: read back matches what was written" {
     const slide_in: i64 = -4096;
 
     _ = std.c.unlink(path.ptr);
-    try write(path, slide_in, bin_in, &pcs_in, &counts_in);
+    try write(path, slide_in, bin_in, &pcs_in, &counts_in, null);
 
     var data = try read(alloc, io, path);
     defer data.deinit();
@@ -723,6 +775,62 @@ test "zcov_format round-trip: read back matches what was written" {
     try std.testing.expectEqual(pcs_in[0], data.pcs[0]);
     try std.testing.expectEqual(pcs_in[1], data.pcs[1]);
     try std.testing.expectEqual(pcs_in[2], data.pcs[2]);
+}
+
+test "zcov_format keeps where calls stopped, and reads a capture that does not say" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-stops.zcov");
+
+    for ([_]?[]const u64{ &.{ 0x1234, 0x10 }, &.{}, null }) |stops| {
+        _ = std.c.unlink(path.ptr);
+        try write(path, 0, "/bin/x", &.{0x1000}, &.{1}, stops);
+        var data = try read(alloc, io, path);
+        defer data.deinit();
+        try std.testing.expectEqual(version, data.version);
+        if (stops) |want| try std.testing.expectEqualSlices(u64, want, data.stops.?) else try std.testing.expectEqual(null, data.stops);
+    }
+
+    // The format before this one ends after the counts.
+    const hdr: Header = .{ .magic = magic, .version = version_without_stops, .slide = 0, .num_pcs = 1, .bin_path_len = 1 };
+    _ = std.c.unlink(path.ptr);
+    const f = fopen(path.ptr, "wb") orelse return error.TestFailed;
+    _ = fwrite(&hdr, @sizeOf(Header), 1, f);
+    _ = fwrite("x", 1, 1, f);
+    _ = fwrite(&[_]u64{0x1000}, 8, 1, f);
+    _ = fwrite(&[_]u8{1}, 1, 1, f);
+    _ = fclose(f);
+    var data = try read(alloc, io, path);
+    defer data.deinit();
+    try std.testing.expectEqual(version_without_stops, data.version);
+    try std.testing.expectEqual(null, data.stops);
+    try std.testing.expectEqual(1, data.counts[0]);
+}
+
+test "zcov_format a count larger than the file is refused before it is allocated" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try tmpPath(&tmp, &path_buf, "zcov-unit-counts.zcov");
+    // An allocator that gives nothing: to ask it for anything is the failure.
+    var none: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
+
+    const Damage = struct { num_pcs: u32, num_stops: u32 };
+    for ([_]Damage{ .{ .num_pcs = std.math.maxInt(u32), .num_stops = 0 }, .{ .num_pcs = 0, .num_stops = std.math.maxInt(u32) } }) |d| {
+        const hdr: Header = .{ .magic = magic, .version = version, .slide = 0, .num_pcs = d.num_pcs, .bin_path_len = 0 };
+        _ = std.c.unlink(path.ptr);
+        const f = fopen(path.ptr, "wb") orelse return error.TestFailed;
+        _ = fwrite(&hdr, @sizeOf(Header), 1, f);
+        _ = fwrite(&[_]u32{ 1, d.num_stops }, 8, 1, f);
+        _ = fclose(f);
+        none.alloc_index = 0;
+        none.fail_index = 0;
+        try std.testing.expectError(error.EndOfStream, read(none.allocator(), io, path));
+    }
 }
 
 test "zcov_format writePcs widens narrow addresses across buffer chunks" {
@@ -739,7 +847,7 @@ test "zcov_format writePcs widens narrow addresses across buffer chunks" {
     @memset(&counts_in, 1);
 
     _ = std.c.unlink(path.ptr);
-    try writeImpl(path, 0, "/bin/t", @as([]const u32, &pcs_in), &counts_in);
+    try writeImpl(path, 0, "/bin/t", @as([]const u32, &pcs_in), &counts_in, @as(?[]const u64, null));
 
     var data = try read(alloc, io, path);
     defer data.deinit();
@@ -820,7 +928,7 @@ test "zcov_format round-trip preserves per-block counts" {
     const counts_in = [_]u8{ 5, 0, 0, 255 };
 
     _ = std.c.unlink(path.ptr);
-    try write(path, 0, "/bin/x", &pcs_in, &counts_in);
+    try write(path, 0, "/bin/x", &pcs_in, &counts_in, null);
     var data = try read(alloc, io, path);
     defer data.deinit();
 
@@ -839,7 +947,7 @@ test "zcov_format hitPcs returns only the blocks that executed" {
     const counts_in = [_]u8{ 1, 0, 9, 0 };
 
     _ = std.c.unlink(path.ptr);
-    try write(path, 0, "/bin/x", &pcs_in, &counts_in);
+    try write(path, 0, "/bin/x", &pcs_in, &counts_in, null);
     var data = try read(alloc, io, path);
     defer data.deinit();
 
@@ -853,7 +961,7 @@ test "zcov_format write rejects mismatched pcs and counts" {
     const counts = [_]u8{1};
     try std.testing.expectError(
         error.CountMismatch,
-        write("/nonexistent/zcov-unit-mismatch.zcov", 0, "/bin/x", &pcs, &counts),
+        write("/nonexistent/zcov-unit-mismatch.zcov", 0, "/bin/x", &pcs, &counts, null),
     );
 }
 
@@ -873,7 +981,7 @@ test "zcov_format write refuses to follow a symlink and leaves its target alone"
 
     const pcs = [_]u64{0x10};
     const counts = [_]u8{1};
-    try std.testing.expectError(error.FileExists, write(link_path, 0, "/bin/x", &pcs, &counts));
+    try std.testing.expectError(error.FileExists, write(link_path, 0, "/bin/x", &pcs, &counts, null));
 
     var buf: [64]u8 = undefined;
     const got = try tmp.dir.readFile(io, "target", &buf);
@@ -895,7 +1003,7 @@ test "zcov_format write refuses to replace an existing file" {
 
     const pcs = [_]u64{0x10};
     const counts = [_]u8{1};
-    try std.testing.expectError(error.FileExists, write(path, 0, "/bin/x", &pcs, &counts));
+    try std.testing.expectError(error.FileExists, write(path, 0, "/bin/x", &pcs, &counts, null));
 
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings(old, try tmp.dir.readFile(io, "coverage-1.zcov", &buf));
@@ -930,7 +1038,7 @@ test "zcov_format write removes the partial file when a write fails" {
 
     const pcs = [_]u64{0x10};
     const counts = [_]u8{1};
-    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &pcs, &counts));
+    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &pcs, &counts, null));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "coverage-1.zcov", .{}));
     try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
@@ -946,7 +1054,7 @@ test "zcov_format write leaves another writer's temp file alone and leaves none 
 
     const pcs = [_]u64{ 0x10, 0x20 };
     const counts = [_]u8{ 1, 0 };
-    try write(path, 0, "/bin/x", &pcs, &counts);
+    try write(path, 0, "/bin/x", &pcs, &counts, null);
     var buf: [8]u8 = undefined;
     try std.testing.expectEqualStrings("ZCO", try tmp.dir.readFile(io, "coverage-1.zcov.0.0" ++ tmp_suffix, &buf));
     try std.testing.expectEqual(@as(usize, 1), try countTmpFiles(&tmp));
@@ -976,6 +1084,7 @@ test "zcov_format two writers with the same pid: the first complete file wins, t
         try std.testing.expect(b.nameIsOurs());
         try a.writeBody(1, "/bin/a", &pcs_a, &[_]u8{ 1, 1 });
         try b.writeBody(2, "/bin/b", &pcs_b, &[_]u8{ 1, 1, 1 });
+        for ([_]*TmpFile{ &a, &b }) |t| try t.writeStops(@as(?[]const u64, null));
 
         const first = if (second_commits_first) &b else &a;
         const second = if (second_commits_first) &a else &b;
@@ -1005,7 +1114,7 @@ test "zcov_format a writer killed mid-write is never published" {
 
     // Writer B then writes its whole file and publishes it.
     const pcs = [_]u64{ 0x10, 0x20 };
-    try write(path, 0, "/bin/b", &pcs, &[_]u8{ 1, 0 });
+    try write(path, 0, "/bin/b", &pcs, &[_]u8{ 1, 0 }, null);
     var data = try read(std.testing.allocator, io, path);
     defer data.deinit();
     try std.testing.expectEqualSlices(u64, &pcs, data.pcs);
@@ -1067,9 +1176,9 @@ test "zcov_format write works when statx is unavailable (ENOSYS/EPERM) and facce
             var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
             const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
             const pcs = [_]u64{ 0x10, 0x20 };
-            try write(path, 0, "/bin/x", &pcs, &[_]u8{ 1, 0 });
+            try write(path, 0, "/bin/x", &pcs, &[_]u8{ 1, 0 }, null);
             // link refuses to replace even though the early check could not run.
-            try std.testing.expectError(error.FileExists, write(path, 0, "/bin/y", &pcs, &[_]u8{ 0, 0 }));
+            try std.testing.expectError(error.FileExists, write(path, 0, "/bin/y", &pcs, &[_]u8{ 0, 0 }, null));
             try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
             // The fstatat fallback still sees through to the right answer.
             try std.testing.expect(pathIdNoFollow(path) != null);
@@ -1103,7 +1212,7 @@ test "zcov_format removes its temporary file when exclusive publication is unava
     test_hooks.rename_errno = .NOSYS;
     defer test_hooks.rename_errno = null;
 
-    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &.{0x10}, &.{1}));
+    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &.{0x10}, &.{1}, null));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "coverage-1.zcov", .{}));
     try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
@@ -1116,7 +1225,7 @@ test "zcov_format names stay per-writer when the clock cannot be read" {
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
-    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1});
+    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1}, null);
     try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
 
@@ -1135,7 +1244,7 @@ test "zcov_format EINVAL from fsync is treated as unsupported and still publishe
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
-    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1});
+    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1}, null);
     try std.testing.expect(pathIdNoFollow(path) != null);
     try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
@@ -1150,7 +1259,7 @@ test "zcov_format skip_fsync never calls fsync and still publishes" {
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
-    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1});
+    try write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1}, null);
     try std.testing.expect(pathIdNoFollow(path) != null);
     try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
@@ -1164,7 +1273,7 @@ test "zcov_format a close error without fsync publishes nothing and leaves no te
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
-    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1}));
+    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1}, null));
     try std.testing.expect(pathIdNoFollow(path) == null);
     try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }
@@ -1176,7 +1285,7 @@ test "zcov_format an fsync failure publishes nothing and leaves no temp file" {
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try tmpPath(&tmp, &path_buf, "coverage-1.zcov");
-    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1}));
+    try std.testing.expectError(error.WriteError, write(path, 0, "/bin/x", &[_]u64{0x10}, &[_]u8{1}, null));
     try std.testing.expect(pathIdNoFollow(path) == null);
     try std.testing.expectEqual(@as(usize, 0), try countTmpFiles(&tmp));
 }

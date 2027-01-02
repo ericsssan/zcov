@@ -142,6 +142,9 @@ pub fn analyze(
     slide: i64,
     block_pcs: []const u64,
     counts: []const u8,
+    /// Runtime addresses where the calls that had not returned would have gone
+    /// on, or null when that is not known.
+    stops: ?[]const u64,
     /// Gets the path of each source that does not parse. What depends on
     /// reading it is left unsettled.
     unparsed: *std.BufSet,
@@ -185,21 +188,13 @@ pub fn analyze(
     else
         null;
     defer if (image) |*im| im.deinit(allocator);
-    var flow_result: ?flow.Result = null;
-    defer if (flow_result) |*r| r.deinit(allocator);
-    var flow_fns: std.ArrayList(u32) = .empty; // functions the flow analysis covered
-    defer flow_fns.deinit(allocator);
-    if (image) |im| {
-        const probes = try allocator.alloc(flow.Probe, block_pcs.len);
-        defer allocator.free(probes);
-        for (block_pcs, counts, probes) |pc, c, *pr| pr.* = .{ .addr = try vaddrOf(pc, slide), .executed = c != 0 };
-        std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
-        flow_result = try flow.analyze(allocator, im, probes);
-        for (probes) |pr| {
-            const fi = cfg_binary.find(im.functions, pr.addr) orelse continue;
-            if (flow_fns.items.len > 0 and flow_fns.items[flow_fns.items.len - 1] == fi) continue;
-            try flow_fns.append(allocator, @intCast(fi));
-        }
+    var stopped: flow.Stops = .{ .at = null, .counts = if (block_pcs.len == counts.len) counts else &.{} };
+    const stop_addrs = try allocator.dupe(u64, stops orelse &.{});
+    defer allocator.free(stop_addrs);
+    if (stops != null) {
+        for (stop_addrs) |*a| a.* = try vaddrOf(a.*, slide);
+        std.mem.sort(u64, stop_addrs, {}, std.sort.asc(u64));
+        stopped.at = stop_addrs;
     }
 
     // Warm-up pass. On Mach-O, translating an address can load a new object
@@ -208,8 +203,8 @@ pub fn analyze(
     // Touching every address first means no later step inserts, so the pointers
     // taken afterwards stay valid.
     for (block_pcs) |pc| _ = try translate(&info, allocator, io, try vaddrOf(pc, slide));
-    if (image) |im| for (flow_fns.items) |fi| {
-        _ = try translate(&info, allocator, io, im.functions[fi].addr);
+    if (image) |im| for (im.functions) |f| {
+        _ = try translate(&info, allocator, io, f.addr);
     };
 
     // A malformed line program should not sink the whole report, but what it
@@ -258,6 +253,25 @@ pub fn analyze(
         return .{ .counters_len = countersLen(image), .hits = hits, .coverable = coverable, .blocks = blocks, .functions = functions, .unreadable_line_tables = unreadable, .allocator = allocator };
     }
 
+    const within = if (image) |im| try otherCopies(allocator, &info, io, im, stop_addrs, coverable, coverable_keys.items) else try allocator.alloc([2]u64, 0);
+    defer allocator.free(within);
+    stopped.within = within;
+    var flow_result: ?flow.Result = null;
+    defer if (flow_result) |*r| r.deinit(allocator);
+    var flow_fns: std.ArrayList(u32) = .empty; // functions the flow analysis covered
+    defer flow_fns.deinit(allocator);
+    if (image) |im| {
+        const probes = try allocator.alloc(flow.Probe, block_pcs.len);
+        defer allocator.free(probes);
+        for (block_pcs, counts, probes) |pc, c, *pr| pr.* = .{ .addr = try vaddrOf(pc, slide), .executed = c != 0 };
+        std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
+        flow_result = try flow.analyze(allocator, im, probes, stopped);
+        for (flow_result.?.regions, 0..) |r, i| {
+            if (r.function != i) continue;
+            try flow_fns.append(allocator, @intCast(cfg_binary.find(im.functions, r.start) orelse continue));
+        }
+    }
+
     // Map both the executed PCs and every block start into DWARF address space.
     var exec_keys: std.ArrayList(AddrKey) = .empty;
     defer exec_keys.deinit(allocator);
@@ -294,6 +308,7 @@ pub fn analyze(
         .counts = counts,
         .blocks = blocks,
         .slide = slide,
+        .stops = stopped,
         .unparsed = unparsed,
     };
     var unsettled: std.ArrayList(ResolvedLocation) = .empty;
@@ -344,6 +359,7 @@ const AttributionInput = struct {
     counts: []const u8,
     blocks: []const ResolvedLocation,
     slide: i64,
+    stops: flow.Stops,
     unparsed: *std.BufSet,
 };
 
@@ -514,7 +530,114 @@ fn followIncrements(allocator: std.mem.Allocator, image: cfg_binary.Image, in: A
         .counter = c.addr + i,
     };
     std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
-    return try flow.analyze(allocator, image, probes);
+    return try flow.analyze(allocator, image, probes, in.stops);
+}
+
+/// The code of the other copies of each function that has a call which stopped:
+/// the functions and inlined functions the debug info puts around each of
+/// `stops`, wherever else their code is. Counters are placed before inlining, so
+/// that a copy that did not run can read as run, and nothing in it says that a
+/// call stopped. Copies are told by their name and by a line they share, which
+/// can take one function for another and leave more lines not settled. `rows`
+/// and `keys` are the line table. Caller owns the result, ranges of linked
+/// addresses.
+fn otherCopies(
+    allocator: std.mem.Allocator,
+    info: *debug.Info,
+    io: std.Io,
+    image: cfg_binary.Image,
+    stops: []const u64,
+    rows: []const ResolvedLocation,
+    keys: []const AddrKey,
+) ResolveError![][2]u64 {
+    var out: std.ArrayList([2]u64) = .empty;
+    errdefer out.deinit(allocator);
+    if (stops.len == 0 or rows.len != keys.len) return out.toOwnedSlice(allocator);
+
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Each stop's last instruction, by object and DWARF address.
+    var objects: std.AutoArrayHashMapUnmanaged(usize, std.ArrayList(u64)) = .empty;
+    for (stops) |s| {
+        // A function's entry is what a pointer to it holds, and no call of it
+        // has got anywhere from there.
+        if (cfg_binary.find(image.functions, s)) |f| if (image.functions[f].addr == s) continue;
+        const k = try translate(info, allocator, io, s -| 1) orelse continue;
+        const list = try objects.getOrPut(arena, k.obj);
+        if (!list.found_existing) list.value_ptr.* = .empty;
+        try list.value_ptr.append(arena, k.addr);
+    }
+    var spans: std.ArrayList(Span) = .empty;
+    for (image.functions) |f| {
+        const k = try translate(info, allocator, io, f.addr) orelse continue;
+        try spans.append(arena, .{ .obj = k.obj, .addr = k.addr, .len = f.code.len, .vaddr = f.addr });
+    }
+    std.mem.sort(Span, spans.items, {}, Span.lessThan);
+
+    // The rows by address, to find the lines of a piece of code.
+    const by_address = try arena.alloc(u32, keys.len);
+    for (by_address, 0..) |*r, i| r.* = @intCast(i);
+    const Order = struct {
+        keys: []const AddrKey,
+        fn lessThan(o: @This(), a: u32, b: u32) bool {
+            const x = o.keys[a];
+            const y = o.keys[b];
+            return if (x.obj != y.obj) x.obj < y.obj else x.addr < y.addr;
+        }
+        fn order(ctx: struct { []const AddrKey, AddrKey }, row: u32) std.math.Order {
+            const k = ctx[0][row];
+            if (ctx[1].obj != k.obj) return std.math.order(ctx[1].obj, k.obj);
+            return std.math.order(ctx[1].addr, k.addr);
+        }
+    };
+    std.mem.sort(u32, by_address, Order{ .keys = keys }, Order.lessThan);
+
+    const Copy = struct { cu: usize, func: usize };
+    for (objects.keys(), objects.values()) |obj, *addrs| {
+        std.mem.sort(u64, addrs.items, {}, std.sort.asc(u64));
+        const d: *debug.Dwarf = @ptrFromInt(obj);
+        // The names of the functions around the stops, and each with its lines.
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        var lines: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var holds_stop: std.AutoHashMapUnmanaged(Copy, void) = .empty;
+        for ([_]bool{ true, false }) |finding| {
+            for (d.compile_units.items(.compile_unit), 0..) |*cu, c| {
+                for (cu.funcs_by_pc.items(.low_pc), cu.funcs_by_pc.items(.high_pc), cu.funcs_by_pc.items(.func)) |low, high, fi| {
+                    if (low >= high) continue;
+                    const name = std.mem.span(cu.funcs.items[@backingInt(fi)].name orelse continue);
+                    const copy: Copy = .{ .cu = c, .func = @backingInt(fi) };
+                    if (finding) {
+                        const n = std.sort.lowerBound(u64, addrs.items, low, debug.Dwarf.order_u64);
+                        if (n == addrs.items.len or addrs.items[n] >= high) continue;
+                        try names.put(arena, name, {});
+                        try holds_stop.put(arena, copy, {});
+                    } else if (!names.contains(name) or holds_stop.contains(copy)) continue;
+
+                    const first: AddrKey = .{ .obj = obj, .addr = low };
+                    var i = std.sort.lowerBound(u32, by_address, .{ keys, first }, Order.order);
+                    while (i < by_address.len) : (i += 1) {
+                        const k = keys[by_address[i]];
+                        if (k.obj != obj or k.addr >= high) break;
+                        const row = rows[by_address[i]];
+                        var h: std.hash.Wyhash = .init(row.line);
+                        h.update(name);
+                        h.update(&.{0});
+                        h.update(row.file);
+                        if (finding) {
+                            try lines.put(arena, h.final(), {});
+                        } else if (lines.contains(h.final())) {
+                            const start = Span.vaddrOf(spans.items, first) orelse break;
+                            try out.append(allocator, .{ start, start + (high - low) });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 /// Marks as unknown the rows of the lines in `found`, so that such a line is
@@ -2369,7 +2492,7 @@ fn testVerdicts(
     const blocks = try arena.alloc(ResolvedLocation, all.items.len); // no lines known
     @memset(blocks, .{ .file = "", .line = 0, .column = 0 });
     std.mem.sort(flow.Probe, probes, {}, flow.Probe.lessThan);
-    var by_table = try flow.analyze(a, image, probes);
+    var by_table = try flow.analyze(a, image, probes, .none);
     defer by_table.deinit(a);
 
     var keys: [rows]AddrKey = undefined;
@@ -2428,6 +2551,7 @@ fn testVerdicts(
         .counts = counts,
         .blocks = blocks,
         .slide = 0,
+        .stops = .none,
         .unparsed = &unparsed,
     }, by_table, &unsettled);
     coverable = lines.coverable;

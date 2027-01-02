@@ -561,12 +561,13 @@ fn generateReport(
 
     var unparsed: std.BufSet = .init(sources.arena.allocator());
     var accepted: std.ArrayList([]const u8) = .empty;
+    var blind: Blind = .{};
     var again = false;
     var files = zcov_files;
     while (files.len > 0) {
         const zcov_path = files[0];
         files = files[1..];
-        processZcovFile(gpa, &sources, zcov_path, &builder, filter, tests, missing, check, &unparsed, if (again) null else &accepted) catch |err| {
+        processZcovFile(gpa, &sources, zcov_path, &builder, filter, tests, missing, check, &unparsed, &blind, if (again) null else &accepted) catch |err| {
             // A partly filtered report would be wrong, not just incomplete.
             if (test_lines.failed) return err;
             std.debug.print("zig-cov: warning: failed to process '{s}': {}\n", .{ zcov_path, err });
@@ -598,6 +599,7 @@ fn generateReport(
     defer warnings.deinit();
     try noteUnparsed(&warnings.writer, missing, filter, &unparsed);
     try noteUnreadable(&warnings.writer, missing, filter, &builder);
+    try blind.note(&warnings.writer);
     std.debug.print("{s}", .{warnings.written()});
 
     const left_out = for (missing.items.items) |gap| {
@@ -826,6 +828,7 @@ fn processZcovFile(
     /// Set to check that the capture is from the build on disk.
     check: ?SourceCheck,
     all_unparsed: *std.BufSet,
+    blind: *Blind,
     /// Gets the capture if it is in the report. Null if it was read before, and
     /// what there is to say about it was said.
     accepted: ?*std.ArrayList([]const u8),
@@ -852,6 +855,7 @@ fn processZcovFile(
         data.slide,
         data.pcs,
         data.counts,
+        data.stops,
         &unparsed,
     );
     defer analysis.deinit();
@@ -881,11 +885,54 @@ fn processZcovFile(
         if (loc.line != 0) break;
     } else return error.NoDebugInfo;
 
-    if (accepted) |list| try list.append(sources.arena.allocator(), zcov_path);
+    if (accepted) |list| {
+        try list.append(sources.arena.allocator(), zcov_path);
+        blind.count(data.version, data.stops == null);
+    }
     try sources.keepPaths();
     var it = unparsed.iterator();
     while (it.next()) |path| try all_unparsed.insert(path.*);
     try recordAnalysis(builder, &data, &analysis, filter, tests);
+}
+
+/// The captures used that do not say which calls had returned.
+const Blind = struct {
+    /// Written in a format that has no room for it.
+    old: u32 = 0,
+    /// The runtime could not tell.
+    unknown: u32 = 0,
+
+    fn count(b: *Blind, capture_version: u32, unknown: bool) void {
+        if (!unknown) return;
+        if (capture_version < zcov_format.version) b.old += 1 else b.unknown += 1;
+    }
+
+    fn note(b: Blind, w: *std.Io.Writer) !void {
+        const cost = "lines that only follow a call are left out as not settled";
+        if (b.old != 0) try w.print(
+            "zig-cov: warning: {d} capture(s) were written by an older zig-cov-rt.o, which does not record which calls had returned; " ++ cost ++ ". Link the one installed with this zig-cov\n",
+            .{b.old},
+        );
+        if (b.unknown != 0) try w.print(
+            "zig-cov: warning: in {d} capture(s) it is not known which calls had returned; " ++ cost ++ ". This happens when another thread is still alive as the process ends, or it ends on another stack than the main thread's\n",
+            .{b.unknown},
+        );
+    }
+};
+
+test "captures that do not say which calls returned are counted by why" {
+    var b: Blind = .{};
+    b.count(zcov_format.version, false);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try b.note(&out.writer);
+    try std.testing.expectEqualStrings("", out.written());
+    b.count(2, true);
+    b.count(zcov_format.version, true);
+    b.count(zcov_format.version, true);
+    try b.note(&out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "1 capture(s) were written by an older") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "in 2 capture(s) it is not known") != null);
 }
 
 /// Warn about each source in the report that does not parse, and record the gap.

@@ -44,6 +44,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const zcov = @import("zcov_format.zig");
+const stops = @import("stops.zig");
 
 // ---------------------------------------------------------------------------
 // Instrumentation sections
@@ -115,6 +116,7 @@ fn prepare() void {
     if (counters().len == 0) return;
 
     prepared.slide = getAslrSlide();
+    stops.prepare(blockPcs());
 
     // Our own executable path, so the reporter knows which binary's debug info
     // to resolve these addresses against.
@@ -152,7 +154,7 @@ fn exitWrite(writeFn: *const fn () void) void {
 }
 
 fn exitWriteReport() void {
-    writeCoverage() catch |err| {
+    writeCoverage(@frameAddress()) catch |err| {
         markLost();
         switch (err) {
             error.FileExists => std.debug.print(
@@ -182,7 +184,7 @@ fn markLost() void {
     if (fd >= 0) _ = std.c.close(fd);
 }
 
-fn writeCoverage() !void {
+noinline fn writeCoverage(frame: usize) !void {
     const cntrs = counters();
     const pcs = blockPcs();
     if (cntrs.len == 0 or pcs.len == 0) return; // not instrumented
@@ -207,12 +209,13 @@ fn writeCoverage() !void {
         );
     }
 
-    try writeRaw();
+    try writeRaw(frame);
 }
 
-/// Write the .zcov file. Async-signal-safe: no allocation, no locks, no stdio;
-/// only getpid(2) and the raw open/write/close in `zcov.write`.
-fn writeRaw() !void {
+/// Write the .zcov file, with the calls that had not returned as the stack from
+/// `frame` up shows them (see stops.zig). Async-signal-safe: no allocation, no
+/// locks, no stdio.
+noinline fn writeRaw(frame: usize) !void {
     const cntrs = counters();
     const pcs = blockPcs();
     if (cntrs.len == 0 or pcs.len == 0) return;
@@ -229,7 +232,7 @@ fn writeRaw() !void {
     );
     // `pcs` is []const usize; writeAddrs widens it to the format's u64 on
     // 32-bit targets.
-    try zcov.writeAddrs(path, prepared.slide, prepared.binPath(), pcs, cntrs);
+    try zcov.writeAddrs(path, prepared.slide, prepared.binPath(), pcs, cntrs, stops.collect(frame));
 }
 
 const fatal_signals = [_]std.posix.SIG{ .ABRT, .TERM };
@@ -308,10 +311,15 @@ fn fatalWriteOnce(writeFn: *const fn () void, max_wait_ns: u64) bool {
 /// a write another thread had in progress will never finish in the child.
 fn resetFatalStateInChild() callconv(.c) void {
     fatal_state.store(0, .monotonic);
+    stops.inChild();
+}
+
+fn beforeFork() callconv(.c) void {
+    stops.beforeFork();
 }
 
 fn fatalWrite() void {
-    writeRaw() catch |err| {
+    writeRaw(@frameAddress()) catch |err| {
         markLost();
         // stdio is not safe here; write(2) a fixed message to stderr.
         const msg = switch (err) {
@@ -382,7 +390,7 @@ fn registerAtExit() callconv(.c) void {
     readEnvThenWait(counters().len != 0, &serialize);
     prepare();
     _ = atexit(&writeCoverageOnExit);
-    _ = pthread_atfork(null, null, &resetFatalStateInChild);
+    _ = pthread_atfork(&beforeFork, null, &resetFatalStateInChild);
 }
 
 /// Read ZCOV_NO_FSYNC, then call `wait` (serialize) if `instrumented`. The
@@ -460,9 +468,13 @@ test "section bounds are empty without instrumentation" {
     try std.testing.expectEqual(@as(usize, 0), blockPcs().len);
 }
 
+test {
+    _ = stops;
+}
+
 test "writeCoverage is a no-op without instrumentation" {
     // Must not write a file or fail when there is no coverage data.
-    try writeCoverage();
+    try writeCoverage(@frameAddress());
 }
 
 test "registerAtExit is idempotent" {
