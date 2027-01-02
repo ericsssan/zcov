@@ -32,7 +32,7 @@ RECORDED = {
     },
     'Linux x86_64': {
         (1, 'Debug'): (1418, 0, 0), (2, 'Debug'): (1566, 0, 0), (3, 'Debug'): (1607, 0, 0),
-        (16, 'ReleaseSafe'): (0, 0, 0), (19, 'ReleaseSafe'): (0, 0, 0), (27, 'ReleaseSafe'): (0, 0, 0),
+        (16, 'ReleaseSafe'): (1228, 3, 5), (19, 'ReleaseSafe'): (1087, 9, 5), (27, 'ReleaseSafe'): (1197, 10, 7),
     },
 }
 
