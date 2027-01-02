@@ -559,7 +559,7 @@ fn otherCopies(
     const arena = arena_state.allocator();
 
     // Each stop's last instruction, by object and DWARF address.
-    var objects: std.AutoArrayHashMapUnmanaged(usize, std.ArrayList(u64)) = .empty;
+    var objects: std.array_hash_map.Auto(usize, std.ArrayList(u64)) = .empty;
     for (stops) |s| {
         // A function's entry is what a pointer to it holds, and no call of it
         // has got anywhere from there.
