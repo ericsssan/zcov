@@ -376,7 +376,7 @@ It warns about each entry:
 | `unreadable_line_table` | lost | A line table in a test binary cannot be read, so its lines are missing |
 | `foreign_target` | lost | A test is built for another target and was not measured. Under the wrapper this covers every test compile that any top-level step reaches, run or not; with the optional setup, those reached from `test` and from steps named after `--` |
 | `no_coverage` | lost | There is nothing to report |
-| `unchecked_source` | unchecked | A source file does not parse, so lines that need a check of it are [left out as not settled](#limitations) |
+| `unchecked_source` | unchecked | A source file cannot be read or does not parse, so lines that need a check of it are [left out as not settled](#limitations) |
 | `targets_unchecked` | unchecked | zig-cov could not look for tests built for another target: it ran `build.zig` directly and could not list them (see [Setup](#setup)) |
 | `strays_unchecked` | unchecked | The project directory cannot be listed |
 | `completeness_unknown` | unchecked | `report` cannot know that it was given every capture. This one does not fail `--fail-under` |
@@ -498,9 +498,12 @@ path under any of them, as well as where it is. The file is kept or left out as 
 whole, and a kept file counts the lines that any of them ran. A match by
 `--exclude` on any of the paths leaves the file out.
 
-zig-cov takes the cache that the test binary is in. The path stays as the debug
-info has it in two cases: when the binary was run from elsewhere, such as
-`zig-out/bin`, and when the cache is a link to a directory of another name.
+zig-cov takes the cache that the test binary is in. When the binary was run from
+elsewhere, such as `zig-out/bin`, or the cache is a link to a directory of
+another name, it takes the cache in the build root that the debug info names.
+The debug info names it when the binary has code from a source in the directory
+of the root module, or below it. If it does not, the path stays as the debug info has it, and
+the file [cannot be read](#limitations).
 
 `--exclude-tests` leaves out every line of a `test` declaration, from the `test`
 keyword to its closing brace, in every format and in `--fail-under`. Functions
@@ -889,6 +892,7 @@ zig build bench
   - Lines of a `switch` prong, of the right side of `and`, `or`, `orelse` or `catch`, and of an `if`, `while` or `for` body without braces, when some of the code carrying the line's number is not shown to have run. The compiler can give the code after the `switch`, operand or branch those numbers too. A line that did run can be left out this way. A line that also holds the condition or the left side is not affected.
   - Lines of an `if` or `else` body, when none of the code of the line that ran is code that only that body leads to. Optimised builds move code out of a body, so a line can have code that ran when the body did not. This applies to optimised builds, and to Debug builds for an AArch64 CPU without atomic add instructions. Some lines that did run are left out: about 1% of the run lines of zig-cov's own tests in `ReleaseSafe`. Code made mostly of short branches can lose far more: about a third in generated test programs. It is also more with a condition that is known at compile time or is more than plain `and` and `or`, such as one with `try`, `catch`, `orelse`, `switch` or `!(a or b)`. A few lines that did not run move from missed to not settled. A body on the same line as its condition is not checked.
   - Lines of a source that does not parse, where the last two points depend on it: one edited since the tests, or one that only another Zig version accepts, such as `a and b or c` with zig-cov built with 0.18. Any line can then be such a line, so where `if` bodies are judged (see above), no line of the file is reported as run. Missed lines are still reported. zig-cov names each such file in a warning and records it as `unchecked_source`, so a `--fail-under` above 0 [fails](#incomplete-runs).
+  - Lines of a source that cannot be read, because it is gone, zig-cov has no permission, it is larger than 64 MB or it is not a regular file. In Debug and optimised builds no line of it is reported as run, except that in Debug builds a line counts as run when the debug info says it made an inlined call and a call inside the inlined code ran (see above). Missed lines are still reported, and so is which functions ran, as their counters show that. If that leaves out a line, or such a call is reported, zig-cov names the file and the reason in a warning and records it as `unchecked_source`. With `--exclude-tests` there is no report instead, as zig-cov cannot tell which lines are in tests. A source outside a Zig cache that changed or is gone since the test binary was built leaves its [captures out](#generate-a-report-from-existing-zcov-files) of `report`. To count its lines again, make the file readable and run `report` again; for a generated file that was deleted from a cache, delete that cache and the old `.zcov` files, and run the tests again. Where neither is possible, such as a file over 64 MB, `--exclude=<path>` leaves the file out of the report, and it is no longer a gap.
 
   Such lines count in neither the hit nor the total figure. The summary says how many there are (`Not settled  N lines`), as does `lines_unsettled` in the JSON output. Only the summary and JSON output report that count. `--fail-under` judges only the other lines, so a high percentage can pass while many lines are not settled. With several test binaries, a line that one of them cannot settle is left out unless another shows that it ran, even if the others report no hit. This can raise the percentage.
 

@@ -83,7 +83,7 @@ const Sources = @import("sources.zig").Sources;
 test "anchor: dwarf/resolver is reachable" {
     var sources: Sources = .init(std.testing.allocator, std.testing.io);
     defer sources.deinit();
-    const p = try resolver.joinSourcePath(std.testing.allocator, &sources, "/lib", "std", "mem.zig");
+    const p = try resolver.joinSourcePath(std.testing.allocator, &sources, "/lib", "std", "mem.zig", null);
     defer std.testing.allocator.free(p);
     try std.testing.expectEqualStrings("/lib/std/mem.zig", p);
     _ = &resolver.analyze;

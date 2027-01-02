@@ -54,13 +54,15 @@ pub const Sources = struct {
     /// Where the file is that the debug info puts at `given`, from `dir` and
     /// `file`. Zig names a cache inside the project relative to the build root,
     /// which the debug info does not have: its base is the directory of the root
-    /// module. But Zig also puts the test binary into that cache.
-    pub fn locate(self: *Sources, given: []const u8, dir: []const u8, file: []const u8) error{OutOfMemory}![]const u8 {
+    /// module. But Zig also puts the test binary into that cache, and for one that
+    /// was run from elsewhere the debug info can still tell the `build_root`.
+    pub fn locate(self: *Sources, given: []const u8, dir: []const u8, file: []const u8, build_root: ?[]const u8) error{OutOfMemory}![]const u8 {
         if (!stale.inCache(given)) return given;
         if (self.located.get(given)) |path| return path;
         const arena = self.arena.allocator();
         const key = try arena.dupe(u8, given);
-        const path = try inCacheOf(arena, self.binary, dir, file) orelse key;
+        const path = try inCacheOf(arena, self.binary, dir, file) orelse
+            if (build_root) |root| try std.fs.path.resolveAlloc(arena, &.{ root, dir, file }) else key;
         try self.located.put(arena, key, path);
         return path;
     }
@@ -176,6 +178,26 @@ pub fn testIo(comptime reason: std.Io.Dir.StatFileError) std.Io {
     return .{ .userdata = std.testing.io.userdata, .vtable = &S.vtable };
 }
 
+/// Fails one allocation, unlike `std.testing.FailingAllocator`, which fails every
+/// later one too: then going on after the first is not noticed.
+pub const TestAllocator = struct {
+    gpa: std.mem.Allocator,
+    child: std.mem.Allocator = undefined,
+    fail_at: ?usize = null,
+    /// Of each allocation. None is resized, so that they are the same each time.
+    sizes: std.ArrayList(usize) = .empty,
+
+    pub fn allocator(self: *TestAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = std.mem.Allocator.noFree } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *TestAllocator = @ptrCast(@alignCast(ctx));
+        self.sizes.append(self.gpa, len) catch return null;
+        return if (self.fail_at == self.sizes.items.len - 1) null else self.child.rawAlloc(len, alignment, ret_addr);
+    }
+};
+
 test "what the system is short of is not the source's fault" {
     inline for (.{ error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources }) |reason| {
         var sources: Sources = .init(std.testing.allocator, testIo(reason));
@@ -210,7 +232,12 @@ test "a source in a cache is in the one of the test binary" {
         .{ .binary = "/p/.zig-cache/" ++ hash ++ "/test", .dir = "gen", .path = given },
     }) |case| {
         sources.setBinary(case.binary);
-        for (0..2) |_| try std.testing.expectEqualStrings(case.path, try sources.locate(given, case.dir, case.file));
+        for (0..2) |_| try std.testing.expectEqualStrings(case.path, try sources.locate(given, case.dir, case.file, null));
     }
-    try std.testing.expectEqualStrings("/p/src/a.zig", try sources.locate("/p/src/a.zig", ".zig-cache/" ++ hash, "a.zig"));
+    // Where the binary does not tell, the build root does.
+    for ([_][]const u8{ "/p/zig-out/bin/test", "/p/.zig-cache/" ++ hash ++ "/test" }) |binary| {
+        sources.setBinary(binary);
+        try std.testing.expectEqualStrings("/p/.zig-cache/" ++ hash ++ "/a.zig", try sources.locate(given, ".zig-cache/" ++ hash, "a.zig", "/p"));
+    }
+    try std.testing.expectEqualStrings("/p/src/a.zig", try sources.locate("/p/src/a.zig", ".zig-cache/" ++ hash, "a.zig", null));
 }
