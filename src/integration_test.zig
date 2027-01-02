@@ -356,7 +356,7 @@ pub fn main(init: std.process.Init) !void {
 
     // No line after the point where a process stopped is reported as run.
     for ([_][]const u8{ "Debug", "ReleaseSafe" }) |mode| {
-        try checkStops(gpa, io, init.environ_map, zcov_dir, mode);
+        try checkStops(gpa, io, init.environ_map, cli, zcov_dir, mode);
         step += 1;
         std.debug.print("PASS [{d}] no line after the point where a process stopped is run ({s})\n", .{ step, mode });
     }
@@ -1920,7 +1920,7 @@ fn checkOptimised(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.
 
 /// Run test/stops, merge its captures as `report` does, and judge every
 /// `//@Y` (run) and `//@N` (not run) line.
-fn checkStops(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, parent_dir: []const u8, mode: []const u8) !void {
+fn checkStops(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, cli: []const u8, parent_dir: []const u8, mode: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1938,7 +1938,8 @@ fn checkStops(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map,
     var cov = coverage_mod.Builder.init(gpa);
     defer cov.deinit();
     var unknown: usize = 0;
-    for (try collectZcovFiles(arena, io, dir)) |path| {
+    const captures = try collectZcovFiles(arena, io, dir);
+    for (captures) |path| {
         var d = try zcov_format.read(gpa, io, path);
         defer d.deinit();
         if (d.stops == null) unknown += 1;
@@ -1948,6 +1949,12 @@ fn checkStops(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map,
     }
     // Only the child with a thread still waiting cannot tell where it stopped.
     check(unknown == 1, "test/stops: one capture, no more and no less, should not know what had returned");
+    var argv: std.ArrayList([]const u8) = .empty;
+    const out = try std.fs.path.join(arena, &.{ dir, "stops.lcov" });
+    try argv.appendSlice(arena, &.{ cli, "report", "--format=lcov", try std.fmt.allocPrint(arena, "--output={s}", .{out}) });
+    for (captures) |path| try argv.append(arena, path);
+    const report = try std.process.run(arena, io, .{ .argv = argv.items, .cwd = .{ .path = build_options.stops_dir } });
+    check(std.mem.find(u8, report.stderr, "in 1 capture(s) it is not known which calls had returned") != null, "test/stops: report does not warn of the one capture that does not know");
 
     var wrong: usize = 0;
     for ([_][]const u8{ "src/many.zig", "src/one.zig" }) |rel| {

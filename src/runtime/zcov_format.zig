@@ -136,7 +136,7 @@ pub fn write(
     counts: []const u8,
     stops: ?[]const u64,
 ) WriteError!void {
-    return writeImpl(path, slide, bin_path, pcs, counts, stops);
+    return writeImpl(path, slide, bin_path, pcs, counts, stops, null);
 }
 
 /// `write` for native addresses. On 32-bit targets each address is widened to
@@ -149,8 +149,28 @@ pub fn writeAddrs(
     counts: []const u8,
     stops: ?[]const usize,
 ) WriteError!void {
-    return writeImpl(path, slide, bin_path, pcs, counts, stops);
+    return writeImpl(path, slide, bin_path, pcs, counts, stops, null);
 }
+
+/// `writeAddrs` for stops that take a while to be known: the file is written
+/// and moved into place saying they are not, and only then asks `later`, whose
+/// answer is added to it. A process that ends in between leaves the former.
+pub fn writeAddrsThen(
+    path: [:0]const u8,
+    slide: i64,
+    bin_path: []const u8,
+    pcs: []const usize,
+    counts: []const u8,
+    later: *const fn (usize) ?[]const usize,
+    arg: usize,
+) WriteError!void {
+    return writeImpl(path, slide, bin_path, pcs, counts, @as(?[]const usize, null), .{ .ask = later, .arg = arg });
+}
+
+const Later = struct {
+    ask: *const fn (usize) ?[]const usize,
+    arg: usize,
+};
 
 fn writeImpl(
     path: [:0]const u8,
@@ -159,6 +179,7 @@ fn writeImpl(
     pcs: anytype,
     counts: []const u8,
     stops: anytype,
+    later: ?Later,
 ) WriteError!void {
     if (bin_path.len > std.math.maxInt(u16)) return error.BinPathTooLong;
     if (pcs.len != counts.len) return error.CountMismatch;
@@ -171,7 +192,28 @@ fn writeImpl(
     errdefer tmp.abort();
     try tmp.writeBody(slide, bin_path, pcs, counts);
     try tmp.writeStops(stops);
+    // Kept open past `commit`, to add to the same file whatever its name.
+    const kept: std.c.fd_t = if (later != null) std.c.dup(tmp.fd) else -1;
+    defer if (kept >= 0) {
+        _ = std.c.close(kept);
+    };
     try tmp.commit(path);
+    if (kept >= 0) if (later.?.ask(later.?.arg)) |found| addStops(kept, found);
+}
+
+/// Adds `stops` to a file that ends in the head `writeStops` writes for none
+/// known. The head is written last, so a file that is cut short, or that this
+/// fails on, still says they are not known.
+fn addStops(fd: std.c.fd_t, stops: []const usize) void {
+    var head = [2]u32{ 1, @intCast(stops.len) };
+    const end = std.c.lseek(fd, 0, std.c.SEEK.CUR);
+    if (end < @sizeOf(@TypeOf(head))) return;
+    TmpFile.writePcs(fd, stops) catch return;
+    if (!skip_fsync) switch (fsyncFd(fd)) {
+        .SUCCESS, .INVAL, .OPNOTSUPP, .ROFS => {},
+        else => return,
+    };
+    _ = std.c.pwrite(fd, std.mem.asBytes(&head), @sizeOf(@TypeOf(head)), end - @sizeOf(@TypeOf(head)));
 }
 
 /// A temporary file owned by one writer, from creation to publication.
@@ -847,7 +889,7 @@ test "zcov_format writePcs widens narrow addresses across buffer chunks" {
     @memset(&counts_in, 1);
 
     _ = std.c.unlink(path.ptr);
-    try writeImpl(path, 0, "/bin/t", @as([]const u32, &pcs_in), &counts_in, @as(?[]const u64, null));
+    try writeImpl(path, 0, "/bin/t", @as([]const u32, &pcs_in), &counts_in, @as(?[]const u64, null), null);
 
     var data = try read(alloc, io, path);
     defer data.deinit();
@@ -963,6 +1005,34 @@ test "zcov_format write rejects mismatched pcs and counts" {
         error.CountMismatch,
         write("/nonexistent/zcov-unit-mismatch.zcov", 0, "/bin/x", &pcs, &counts, null),
     );
+}
+
+var then_path: [:0]const u8 = "";
+var then_known_before: ?bool = null;
+fn thenStops(arg: usize) ?[]const usize {
+    var data = read(std.testing.allocator, std.testing.io, then_path) catch return null;
+    defer data.deinit();
+    then_known_before = data.stops != null;
+    const found = [_]usize{ 0x40, 0x80 };
+    return if (arg == 1) &found else null;
+}
+
+test "zcov_format stops that come late are added to a file already in place" {
+    const path = "/tmp/zcov-test-late-stops.zcov";
+    then_path = path;
+    for ([_]usize{ 1, 0 }) |answers| {
+        _ = std.c.unlink(path);
+        defer _ = std.c.unlink(path);
+        then_known_before = null;
+        try writeAddrsThen(path, 0, "/bin/x", &.{0x10}, &.{1}, &thenStops, answers);
+        // It was there, and whole, when asked.
+        try std.testing.expectEqual(false, then_known_before);
+        var data = try read(std.testing.allocator, std.testing.io, path);
+        defer data.deinit();
+        if (answers == 1) {
+            try std.testing.expectEqualSlices(u64, &.{ 0x40, 0x80 }, data.stops.?);
+        } else try std.testing.expectEqual(null, data.stops);
+    }
 }
 
 test "zcov_format write refuses to follow a symlink and leaves its target alone" {

@@ -1449,6 +1449,11 @@ test "what follows a call that did not return is not run" {
     defer end.deinit(testing.allocator);
     try testing.expectEqual(.executed, end.statusAt(0x08).?);
 
+    // A signal can strike right after a jump, on its way to the stop.
+    var jumped = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &one }, probes[0..1], .{ .at = &.{0x0c} });
+    defer jumped.deinit(testing.allocator);
+    try testing.expectEqual(.unknown, jumped.statusAt(0x0c).?);
+
     // A function can start with data, and an address on the stack can fall in
     // it or on the first instruction after it.
     const after_data = comptime a64.bytes(&.{
@@ -1511,6 +1516,28 @@ test "a function without a probe is followed by its increments where a call stop
     var result = try analyze(testing.allocator, image, &probes, .{ .counts = &.{ 1, 1 } });
     defer result.deinit(testing.allocator);
     try testing.expectEqual(null, result.statusAt(0x00));
+}
+
+test "a counter that several blocks add to does not show which of them ran" {
+    const code = comptime a64.bytes(&.{
+        counter_at.page, //    0x00 entry
+        counter_at.low(0), //  0x04
+        counter_at.add, //     0x08
+        a64.cbz(0x0c, 0x24), //0x0c
+        counter_at.page, //    0x10 adds to the same counter
+        counter_at.low(0), //  0x14
+        counter_at.add, //     0x18
+        a64.bl(0x1c, 0x100), //0x1c stops in here
+        a64.nop, //            0x20
+        a64.ret, //            0x24
+    });
+    const callee = comptime a64.bytes(&.{a64.ret});
+    var fns = [_]binary.Function{ .{ .addr = 0, .code = &code }, .{ .addr = 0x100, .code = &callee } };
+    const image: binary.Image = .{ .arch = .aarch64, .functions = &fns, .counters = .{ .addr = 0x1000, .len = 2 } };
+    const probes = [_]Probe{.{ .addr = 0x100, .executed = true, .counter = 0x1001 }};
+    var result = try analyze(testing.allocator, image, &probes, .{ .at = &.{0x20}, .counts = &.{ 1, 1 } });
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.statusAt(0x10).? != .executed);
 }
 
 test "the retry loop of an increment counts and does nothing else" {

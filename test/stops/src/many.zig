@@ -112,6 +112,27 @@ fn copies() void {
     act(17); //@N
 }
 
+/// Two functions of one name and no line in common: a stop in one says nothing
+/// of the other. The one it is in is followed up to the stop, not marked whole.
+const Stops = struct {
+    noinline fn step() void {
+        act(21); //@Y
+        act(22); //@Y
+        die(); //@Y
+        act(23); //@N
+    }
+};
+const GoesOn = struct {
+    noinline fn step() void {
+        act(24); //@Y
+        act(25); //@Y
+    }
+};
+fn namesakes() void {
+    GoesOn.step(); //@Y
+    Stops.step(); //@Y
+}
+
 /// A thread that has been joined is gone, if not at once.
 fn joins() void {
     const thread = std.Thread.spawn(.{}, act, .{18}) catch return; //@Y
@@ -129,5 +150,6 @@ test "stops" {
     inChild(blocks); //@Y
     inChild(copies); //@Y
     inChild(joins); //@Y
+    inChild(namesakes); //@Y
     act(20); //@Y
 }

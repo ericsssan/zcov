@@ -232,7 +232,14 @@ noinline fn writeRaw(frame: usize) !void {
     );
     // `pcs` is []const usize; writeAddrs widens it to the format's u64 on
     // 32-bit targets.
-    try zcov.writeAddrs(path, prepared.slide, prepared.binPath(), pcs, cntrs, stops.collect(frame));
+    const found: ?[]const usize = switch (stops.atOnce(frame)) {
+        .known => |addresses| addresses,
+        .never_known => null,
+        // Waiting for them to end comes after the file is there, as one of
+        // them can end the process first.
+        .others => return zcov.writeAddrsThen(path, prepared.slide, prepared.binPath(), pcs, cntrs, &stops.collect, frame),
+    };
+    try zcov.writeAddrs(path, prepared.slide, prepared.binPath(), pcs, cntrs, found);
 }
 
 const fatal_signals = [_]std.posix.SIG{ .ABRT, .TERM };
@@ -470,6 +477,28 @@ test "section bounds are empty without instrumentation" {
 
 test {
     _ = stops;
+}
+
+test "a child forked while another thread is alive does not know its calls" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    registerAtExit(); // registers the fork handlers, if the constructor has not
+    // Once the thread is gone: what the fork saw stays, and other tests call
+    // the child's handler here.
+    defer stops.beforeFork();
+    var done: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn wait(d: *std.atomic.Value(bool)) void {
+            while (!d.load(.acquire)) _ = sched_yield();
+        }
+    }.wait, .{&done});
+    defer thread.join();
+    defer done.store(true, .release);
+    const pid = std.c.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) std.c._exit(if (stops.lostThreads()) 0 else 1);
+    var status: c_int = 0;
+    try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    try std.testing.expectEqual(0, status);
 }
 
 test "writeCoverage is a no-op without instrumentation" {

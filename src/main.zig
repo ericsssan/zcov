@@ -914,7 +914,7 @@ const Blind = struct {
             .{b.old},
         );
         if (b.unknown != 0) try w.print(
-            "zig-cov: warning: in {d} capture(s) it is not known which calls had returned; " ++ cost ++ ". This happens when another thread is still alive as the process ends, or it ends on another stack than the main thread's\n",
+            "zig-cov: warning: in {d} capture(s) it is not known which calls had returned; " ++ cost ++ ". This happens, for example, when another thread is still alive as the process ends, or it ends on a stack outside the main thread's\n",
             .{b.unknown},
         );
     }

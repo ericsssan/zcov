@@ -882,7 +882,16 @@ zig build bench
 - **Line-level accuracy.** The fast mode reports line coverage, not branch/expression coverage. A line is marked hit if any control-flow edge on that line executed.
 - **Calls that do not return.** A line after a call is only known to have run if the call returned. A panic, `exit` in a helper or a signal leaves functions half way, so when the process ends, the runtime reads the stack of the thread that ends it, and lines after an unfinished call are not reported as run. A word left on the stack by an earlier call can look like an unfinished one, which leaves out more lines.
 
-  Only that one stack is read. When another thread is still alive as the process ends (such as a thread pool that is never shut down), when it ends on a stack other than the main thread's (another thread, a signal stack or a coroutine), or in a child forked while there were other threads, the calls are not known. Then every line that only follows a call is left out as not settled, and `zig-cov` warns. For such a run of zig-cov's own tests or zbc's, that would be 27 to 42% of the run lines.
+  Only that one stack is read, so in some processes the calls are not known, for example:
+
+  - another thread is still alive as the process ends, such as a thread pool that is never shut down;
+  - the process ends on a stack outside the main thread's, such as another thread's, a signal stack or a coroutine's own stack;
+  - it is a child made by `fork()` while there were other threads. A `fork` or `clone` system call made directly is not noticed, and such a child is taken to be complete;
+  - it runs under emulation, such as qemu or an x86-64 container on an Arm machine: the emulator has threads of its own, so no capture knows.
+
+  Then every line that only follows a call is left out as not settled, and `zig-cov` warns. For such a run of zig-cov's own tests or zbc's, that would be 27 to 42% of the run lines. To tell a thread that has just ended from one that stays, the runtime waits up to 10 ms as a process ends, and 1 ms at each `fork()`. A child forked before a thread that has ended is gone, which under heavy load can take longer than that, does not know its calls.
+
+  Where the calls are known, the line that crashed can itself be left out. In a loop that ends the process on a later turn, lines after that call are left out although they ran in the earlier turns.
 
   `longjmp` and `pthread_exit` also leave calls unfinished, and leave no trace of them. Lines after such a call can still be reported as run.
 - **Line coverage is inferred.** Coverage points are chosen by the Zig compiler, and it places them where *fuzzing* benefits rather than at every branch — `Sema.zig` marks error-handling branches as points of interest and explicitly declines others ("code coverage is not valuable on either branch", "not wanted for panic branches"). Most code therefore has no counter of its own, and whether it ran has to be worked out.

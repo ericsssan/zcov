@@ -51,23 +51,30 @@ pub fn prepare(pcs: []const usize) void {
 
 /// To call just before a fork, and then in the child.
 pub fn beforeFork() void {
-    others_at_fork = !alone();
+    others_at_fork = !alone(fork_wait_ns);
 }
 pub fn inChild() void {
     lost_threads = lost_threads or others_at_fork;
 }
+/// Whether the calls of this process can never be known, being a child of one
+/// that had other threads.
+pub fn lostThreads() bool {
+    return lost_threads;
+}
 
-/// How long to wait for other threads to be gone.
+/// How long to wait for other threads to be gone, as the process ends and at a
+/// fork. A fork does it again and again in a process whose threads stay.
 const wait_ns = 10 * std.time.ns_per_ms;
+const fork_wait_ns = std.time.ns_per_ms;
 
 /// Whether the calling thread is the only one. A joined thread can stay listed
-/// for a moment after `join` returns, so the others get `wait_ns` to be gone.
-fn alone() bool {
+/// for a moment after `join` returns, so the others get `limit` to be gone.
+fn alone(limit: u64) bool {
     const start = now() orelse return os.alone();
     while (true) {
         if (os.alone()) return true;
         const t = now() orelse return false;
-        if (t -| start >= wait_ns) return false;
+        if (t -| start >= limit) return false;
         _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000 }, null);
     }
 }
@@ -80,14 +87,36 @@ fn now() ?u64 {
 
 /// The addresses where the calls that had not returned would have gone on, in no
 /// order, or null when that is not known. `frame` is the frame address of the
-/// caller; what lies below it is not looked at.
+/// caller; what lies below it is not looked at. Waits for other threads to be
+/// gone.
 pub fn collect(frame: usize) ?[]const usize {
-    if (lost_threads or text[1] == 0 or frame < stack[0] or frame >= stack[1]) return null;
+    if (!readable(frame) or !alone(wait_ns)) return null;
+    return take(frame);
+}
+
+/// `collect` without the wait, which another thread can cut short by ending
+/// the process.
+pub const AtOnce = union(enum) {
+    known: []const usize,
+    never_known,
+    /// Other threads are listed. `collect` can tell whether they stay.
+    others,
+};
+pub fn atOnce(frame: usize) AtOnce {
+    if (!readable(frame)) return .never_known;
+    if (!os.alone()) return .others;
+    return if (take(frame)) |found| .{ .known = found } else .never_known;
+}
+
+fn readable(frame: usize) bool {
+    if (lost_threads or text[1] == 0 or frame < stack[0] or frame >= stack[1]) return false;
     // A handler on a stack of its own, even one inside the thread's: what it
     // interrupted can be below.
     var alternate: std.c.stack_t = undefined;
-    if (sigaltstack(null, &alternate) != 0 or alternate.flags & SS_ONSTACK != 0) return null;
-    if (!alone()) return null;
+    return sigaltstack(null, &alternate) == 0 and alternate.flags & SS_ONSTACK == 0;
+}
+
+fn take(frame: usize) ?[]const usize {
     @memset(&slots, 0);
     len = 0;
     return if (scan(frame, stack[1])) list[0..len] else null;
@@ -245,7 +274,7 @@ const linux_os = struct {
 test "collect takes what is on the stack, and nothing from another one" {
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     // Under qemu-user the emulator has threads of its own.
-    if (!alone()) return error.SkipZigTest;
+    if (!os.alone()) return error.SkipZigTest;
     prepare(&.{0x1000});
     defer text = .{ 0, 0 };
     var held: [2]usize = .{ 0x1234, 0x0800 };
@@ -253,6 +282,18 @@ test "collect takes what is on the stack, and nothing from another one" {
     const found = collect(@intFromPtr(&held)) orelse return error.NotKnown;
     try std.testing.expect(std.mem.indexOfScalar(usize, found, 0x1234) != null);
     try std.testing.expect(std.mem.indexOfScalar(usize, found, 0x0800) == null);
+    // A C function can sign the address it returns to, in the upper bits.
+    if (builtin.cpu.arch == .aarch64) {
+        var signed: usize = 0x002a_0000_0000_2000;
+        std.mem.doNotOptimizeAway(&signed);
+        const more = collect(@intFromPtr(&signed)) orelse return error.NotKnown;
+        try std.testing.expect(std.mem.indexOfScalar(usize, more, 0x2000) != null);
+    }
+    // More addresses than there is room for.
+    var many: [list.len + 1]usize = undefined;
+    for (&many, 0..) |*word, i| word.* = 0x1000 + i;
+    std.mem.doNotOptimizeAway(&many);
+    try std.testing.expectEqual(null, collect(@intFromPtr(&many)));
     // Outside the stack.
     try std.testing.expectEqual(null, collect(@intFromPtr(&slots)));
 
@@ -263,7 +304,7 @@ test "collect takes what is on the stack, and nothing from another one" {
 
 test "collect knows right after a thread is joined" {
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
-    if (!alone()) return error.SkipZigTest; // an emulator with threads of its own
+    if (!os.alone()) return error.SkipZigTest; // an emulator with threads of its own
     prepare(&.{0x1000});
     defer text = .{ 0, 0 };
     for (0..50) |_| {
@@ -287,6 +328,16 @@ test "collect does not know with a second thread alive" {
     }.wait, .{&done});
     defer thread.join();
     defer done.store(true, .release);
+    // Without a wait there is only that it is listed.
+    const asked = now().?;
+    try std.testing.expect(atOnce(@frameAddress()) == .others);
+    try std.testing.expect(now().? - asked < wait_ns);
+    // A fork does not wait as long as the end of the process does.
+    const forks = now().?;
+    for (0..20) |_| beforeFork();
+    try std.testing.expect(now().? - forks >= 20 * fork_wait_ns);
+    try std.testing.expect(now().? - forks < 10 * wait_ns);
+    others_at_fork = false;
     // The thread stays, so this waits and then gives up.
     const start = now().?;
     try std.testing.expectEqual(null, collect(@frameAddress()));

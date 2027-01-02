@@ -533,6 +533,20 @@ fn followIncrements(allocator: std.mem.Allocator, image: cfg_binary.Image, in: A
     return try flow.analyze(allocator, image, probes, in.stops);
 }
 
+/// The last byte of the call that would have gone on at `stop`. Null for a
+/// function's entry: that is what a pointer to it holds, and no call of it has
+/// got anywhere from there.
+fn callSite(functions: []const cfg_binary.Function, stop: u64) ?u64 {
+    if (cfg_binary.find(functions, stop)) |f| if (functions[f].addr == stop) return null;
+    return stop -| 1;
+}
+
+test "a function's entry is not where a call went on" {
+    const functions = [_]cfg_binary.Function{ .{ .addr = 0x100, .code = &@as([16]u8, @splat(0)) }, .{ .addr = 0x110, .code = &@as([16]u8, @splat(0)) } };
+    try std.testing.expectEqual(null, callSite(&functions, 0x110));
+    try std.testing.expectEqual(0x103, callSite(&functions, 0x104));
+}
+
 /// The code of the other copies of each function that has a call which stopped:
 /// the functions and inlined functions the debug info puts around each of
 /// `stops`, wherever else their code is. Counters are placed before inlining, so
@@ -561,10 +575,8 @@ fn otherCopies(
     // Each stop's last instruction, by object and DWARF address.
     var objects: std.array_hash_map.Auto(usize, std.ArrayList(u64)) = .empty;
     for (stops) |s| {
-        // A function's entry is what a pointer to it holds, and no call of it
-        // has got anywhere from there.
-        if (cfg_binary.find(image.functions, s)) |f| if (image.functions[f].addr == s) continue;
-        const k = try translate(info, allocator, io, s -| 1) orelse continue;
+        const site = callSite(image.functions, s) orelse continue;
+        const k = try translate(info, allocator, io, site) orelse continue;
         const list = try objects.getOrPut(arena, k.obj);
         if (!list.found_existing) list.value_ptr.* = .empty;
         try list.value_ptr.append(arena, k.addr);
