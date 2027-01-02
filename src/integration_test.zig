@@ -1107,6 +1107,30 @@ fn checkGeneratedSources(
                     check(contains(text, try std.fmt.allocPrint(arena, "SF:{s}/o/", .{cache})), "generated: the file must have its own path");
                 }
 
+                // The same binaries, run from outside the cache.
+                const installed = try arena.alloc([]const u8, captures.len);
+                for (captures, installed, 0..) |capture, *moved, n| {
+                    var data = try zcov_format.read(gpa, io, capture);
+                    defer data.deinit();
+                    const bin = try std.fs.path.join(arena, &.{ project, try std.fmt.allocPrint(arena, "zig-out/bin/test-{d}", .{n}) });
+                    try cwd.createDirPath(io, std.fs.path.dirname(bin).?);
+                    try std.Io.Dir.copyFileAbsolute(data.bin_path, bin, io, .{});
+                    const path = try std.fmt.allocPrintSentinel(arena, "{s}-{d}.zcov", .{ project, n }, 0);
+                    try zcov_format.write(path, data.slide, bin, data.pcs, data.counts);
+                    moved.* = path;
+                }
+                {
+                    const report = try std.fmt.allocPrint(arena, "{s}.lcov", .{project});
+                    const made = try std.process.run(arena, io, .{ .argv = try std.mem.concat(arena, []const u8, &.{ &.{ cli, "report", project_arg, "--exclude-tests", "--fail-under=1", "--format=lcov", try std.fmt.allocPrint(arena, "--output={s}", .{report}) }, installed }) });
+                    std.debug.print("[zig-cov stderr, {s} installed]\n{s}\n", .{ cache, made.stderr });
+                    check(made.term == .exited and made.term.exited == 0, "generated: a binary run from outside the cache must be reported");
+                    const text = try cwd.readFileAlloc(io, report, arena, .limited(1 << 20));
+                    check(std.mem.count(u8, text, "/gen.zig\n") == 1 and contains(text, try std.fmt.allocPrint(arena, "SF:{s}\n", .{real[project.len + 1 ..]})), "generated: for a binary run from outside the cache, the file must have its own path");
+                    const of_file = text[std.mem.indexOf(u8, text, "/gen.zig\n").?..];
+                    const lines = of_file[0..std.mem.indexOf(u8, of_file, "end_of_record").?];
+                    check(contains(lines, "\nDA:5,") and !contains(lines, "\nDA:5,0\n"), "generated: for a binary run from outside the cache, lines that ran must be run");
+                }
+
                 // The capture from lib/ is stale and left out, so what it calls
                 // gen.zig is no reason to leave that out, in either order.
                 const other = try std.fs.path.join(arena, &.{ project, "lib", "other.zig" });

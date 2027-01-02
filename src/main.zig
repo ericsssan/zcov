@@ -926,7 +926,7 @@ fn noteUnreadable(w: *std.Io.Writer, missing: *gaps.List, filter: PathFilter, bu
         if (!ran and !builder.unsettled_map.contains(path)) continue;
         try missing.add(.unchecked_source, "{s}: {s}", .{ path, reason });
         try w.print(
-            "zig-cov: warning: cannot read '{s}' ({s}); its lines that would read as run are left out as not settled, except calls that inlined code shows to have run\n",
+            "zig-cov: warning: cannot read '{s}' ({s}); lines of it that would read as run are left out as not settled, in Debug builds apart from calls whose inlined code ran; restore the file, or leave it out with --exclude\n",
             .{ path, reason },
         );
     }
@@ -1074,12 +1074,12 @@ test "a generated file is kept or left out by any of its paths" {
         defer sources.deinit();
         for (order) |root| {
             sources.setBinary(binary);
-            try std.testing.expectEqualStrings(path, try resolver.joinSourcePath(arena, &sources, root, tail, "gen.zig"));
+            try std.testing.expectEqualStrings(path, try resolver.joinSourcePath(arena, &sources, root, tail, "gen.zig", null));
             try sources.keepPaths();
         }
         // The path of a capture that is left out does not count.
         sources.setBinary(binary);
-        _ = try resolver.joinSourcePath(arena, &sources, "/p/old", tail, "gen.zig");
+        _ = try resolver.joinSourcePath(arena, &sources, "/p/old", tail, "gen.zig", null);
 
         const none: []const []const u8 = &.{};
         for ([_]struct { include: []const []const u8 = none, exclude: []const []const u8 = none, project: ?[]const u8 = null, kept: bool, by: ?[]const u8 = null }{

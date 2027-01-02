@@ -10,6 +10,7 @@ const branches = @import("../branches.zig");
 const cfg_binary = @import("../cfg/binary.zig");
 const flow = @import("../cfg/flow.zig");
 const Sources = @import("../sources.zig").Sources;
+const stale = @import("../stale.zig");
 const FunctionCoverage = @import("../coverage.zig").FunctionCoverage;
 /// Whether this is 0.17. Development builds of 0.18 sort below 0.18.0, so
 /// only the major and minor numbers are compared.
@@ -366,14 +367,14 @@ fn judgeLines(
     var by_increment: ?flow.Result = if (in.image) |im| try followIncrements(allocator, im, in) else null;
     defer if (by_increment) |*result| result.deinit(allocator);
 
-    const by_table = try attribute(allocator, sources, info, in, flow_result, .{ .table = if (by_increment) |*result| result else null });
+    const by_table = try attribute(allocator, sources, info, in, flow_result, .{ .table = if (by_increment) |*result| result else null }, unsettled);
     defer allocator.free(by_table.states);
     errdefer freeLocations(allocator, by_table.hits);
 
     const followed_hits = hits: {
         const result = by_increment orelse break :hits try allocator.alloc(ResolvedLocation, 0);
         if (!result.followed) break :hits try allocator.alloc(ResolvedLocation, 0);
-        const attributed = try attribute(allocator, sources, info, in, result, .increments);
+        const attributed = try attribute(allocator, sources, info, in, result, .increments, unsettled);
         allocator.free(attributed.states);
         break :hits attributed.hits;
     };
@@ -403,6 +404,8 @@ fn attribute(
     in: AttributionInput,
     flow_result: ?flow.Result,
     reading: Reading,
+    /// Gets the lines without a row whose source is needed to tell.
+    unsettled: *std.ArrayList(ResolvedLocation),
 ) ResolveError!struct { states: []RowState, hits: []ResolvedLocation } {
     const flow_input: ?FlowInput = if (flow_result) |r| .{ .result = r, .spans = in.spans } else null;
     const row_regions = try allocator.alloc(u32, in.coverable.len);
@@ -470,6 +473,13 @@ fn attribute(
         }
         hits = try addInlinedCallHits(allocator, sources, info, fl, calls, if (bodies) |*b| b else null, hits, &unproven);
         try doubtMissed(allocator, in.coverable, states, unproven.items);
+        // That leaves out a line that has a row. One without would vanish, and
+        // its source with it.
+        for (unproven.items) |loc| {
+            if (try sources.text(loc.file) != null) continue;
+            try unsettled.ensureUnusedCapacity(allocator, 1);
+            unsettled.appendAssumeCapacity(.{ .file = try allocator.dupe(u8, loc.file), .line = loc.line, .column = loc.column });
+        }
     }
     return .{ .states = states, .hits = hits };
 }
@@ -1969,7 +1979,33 @@ fn sourcePath(
     // DWARF 5 also records the compilation directory as directory 0.
     const comp_dir: []const u8 = cu.comp_dir orelse
         if (slc.directories.len > 0) slc.directories[0].path else "";
-    return try joinSourcePath(allocator, sources, comp_dir, slc.directories[fe.dir_index].path, fe.path);
+    return try joinSourcePath(allocator, sources, comp_dir, slc.directories[fe.dir_index].path, fe.path, buildRoot(comp_dir, slc, fi));
+}
+
+/// The directory that the relative path of file `fi` starts from, null if the
+/// debug info does not say. Zig names a source by where it ran and the path from
+/// there, so that directory is listed with the sources in `comp_dir`, which is
+/// the one of the root module and can be further down.
+fn buildRoot(comp_dir: []const u8, slc: *const debug.Dwarf.CompileUnit.SrcLocCache, fi: usize) ?[]const u8 {
+    const isAbs = std.fs.path.isAbsolute;
+    if (isAbs(slc.files[fi].path) or isAbs(slc.directories[slc.files[fi].dir_index].path)) return null;
+    for (slc.files) |source| {
+        if (source.dir_index >= slc.directories.len) continue;
+        const dir = slc.directories[source.dir_index].path;
+        if (!isAbs(dir)) {
+            // The root module is in the cache too, so `comp_dir` ends with its hash.
+            const cache = stale.cacheOf(comp_dir) orelse continue;
+            const own = std.fs.path.dirname(source.path) orelse continue;
+            if (!std.mem.eql(u8, comp_dir[cache.len..], own) or !std.mem.endsWith(u8, cache[0 .. cache.len - 1], dir)) continue;
+            const root = cache[0 .. cache.len - 1 - dir.len];
+            if (std.mem.endsWith(u8, root, "/")) return root;
+            continue;
+        }
+        if (comp_dir.len <= dir.len or comp_dir[dir.len] != '/' or !std.mem.startsWith(u8, comp_dir, dir)) continue;
+        const below = comp_dir[dir.len + 1 ..];
+        if (source.path.len > below.len and source.path[below.len] == '/' and std.mem.startsWith(u8, source.path, below)) return dir;
+    }
+    return null;
 }
 
 /// Build a source path the way DWARF defines it: a relative file name is
@@ -1987,6 +2023,7 @@ pub fn joinSourcePath(
     comp_dir: []const u8,
     dir: []const u8,
     file: []const u8,
+    build_root: ?[]const u8,
 ) error{OutOfMemory}![]u8 {
     const isAbs = std.fs.path.isAbsolute;
     const joined = if (isAbs(file))
@@ -2007,7 +2044,7 @@ pub fn joinSourcePath(
     defer allocator.free(joined);
     const given = try std.fs.path.resolveAlloc(allocator, &.{joined});
     errdefer allocator.free(given);
-    const path = try sources.locate(given, dir, file);
+    const path = try sources.locate(given, dir, file, build_root);
     if (path.ptr == given.ptr) return given;
     const copy = try allocator.dupe(u8, path);
     allocator.free(given);
@@ -2153,11 +2190,11 @@ test "joinSourcePath resolves a relative directory against comp_dir (Linux std/c
     defer sources.deinit();
     // What Linux builds emit for Zig's prebuilt fuzzer runtime and compiler_rt:
     // a relative directory entry, relative to the Zig lib directory.
-    const p = try joinSourcePath(a, &sources, "/opt/zig/lib", "std", "mem.zig");
+    const p = try joinSourcePath(a, &sources, "/opt/zig/lib", "std", "mem.zig", null);
     defer a.free(p);
     try std.testing.expectEqualStrings("/opt/zig/lib/std/mem.zig", p);
 
-    const q = try joinSourcePath(a, &sources, "/opt/zig/lib", "compiler_rt", "absv.zig");
+    const q = try joinSourcePath(a, &sources, "/opt/zig/lib", "compiler_rt", "absv.zig", null);
     defer a.free(q);
     try std.testing.expectEqualStrings("/opt/zig/lib/compiler_rt/absv.zig", q);
 }
@@ -2166,11 +2203,11 @@ test "joinSourcePath keeps absolute directories and files as they are" {
     const a = std.testing.allocator;
     var sources: Sources = .init(a, std.testing.io);
     defer sources.deinit();
-    const p = try joinSourcePath(a, &sources, "/home/u/proj", "/home/u/proj/src", "main.zig");
+    const p = try joinSourcePath(a, &sources, "/home/u/proj", "/home/u/proj/src", "main.zig", null);
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/proj/src/main.zig", p);
 
-    const q = try joinSourcePath(a, &sources, "/home/u/proj", "src", "/abs/file.zig");
+    const q = try joinSourcePath(a, &sources, "/home/u/proj", "src", "/abs/file.zig", null);
     defer a.free(q);
     try std.testing.expectEqualStrings("/abs/file.zig", q);
 }
@@ -2179,12 +2216,12 @@ test "joinSourcePath with an empty directory entry uses comp_dir" {
     const a = std.testing.allocator;
     var sources: Sources = .init(a, std.testing.io);
     defer sources.deinit();
-    const p = try joinSourcePath(a, &sources, "/home/u/proj", "", "build.zig");
+    const p = try joinSourcePath(a, &sources, "/home/u/proj", "", "build.zig", null);
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/proj/build.zig", p);
 
     // Without any directory information the name is all there is.
-    const q = try joinSourcePath(a, &sources, "", "", "build.zig");
+    const q = try joinSourcePath(a, &sources, "", "", "build.zig", null);
     defer a.free(q);
     try std.testing.expectEqualStrings("build.zig", q);
 }
@@ -2193,7 +2230,7 @@ test "joinSourcePath resolves . and .. in the result" {
     const a = std.testing.allocator;
     var sources: Sources = .init(a, std.testing.io);
     defer sources.deinit();
-    const p = try joinSourcePath(a, &sources, "/home/u/proj", "../other/./src", "x.zig");
+    const p = try joinSourcePath(a, &sources, "/home/u/proj", "../other/./src", "x.zig", null);
     defer a.free(p);
     try std.testing.expectEqualStrings("/home/u/other/src/x.zig", p);
 }
@@ -2269,6 +2306,8 @@ fn testVerdicts(
         parses: bool = true,
         /// To read the source with.
         io: ?std.Io = null,
+        /// Gets the first line that is not settled.
+        left_out: ?*u32 = null,
     },
 ) ![rows]Verdict {
     const a = std.testing.allocator;
@@ -2369,6 +2408,7 @@ fn testVerdicts(
     coverable = lines.coverable;
     defer freeLocations(a, lines.hits);
     try std.testing.expectEqual(!more.parses, unparsed.contains(file));
+    if (more.left_out) |line| line.* = if (unsettled.items.len != 0) unsettled.items[0].line else 0;
 
     var verdicts: [rows]Verdict = undefined;
     for (&verdicts, row_lines) |*v, line| {
@@ -2609,6 +2649,54 @@ test "a source that cannot be read has no line that reads as run, except a call 
         [_]Verdict{ .not_settled, .not_settled, .missed },
         try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x20, 0x40 }, path, .{ 1, 1, 1 }, .{}),
     );
+}
+
+test "a call without a row, in a source that cannot be read, is not settled" {
+    const table = [_]TestCounter{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x10, .count = 0 },
+        .{ .pc = 0x20, .count = 1 },
+        .{ .pc = 0x30, .count = 1 },
+        .{ .pc = 0x00, .count = 1 },
+    };
+    var left_out: u32 = 0;
+    _ = try testVerdicts(1, &two_arms, &table, .{0x0c}, "/nonexistent/a.zig", .{1}, .{ .inlined = .{ .addr = 0x3c, .line = 7 }, .left_out = &left_out });
+    try std.testing.expectEqual(7, left_out);
+}
+
+test "the debug info tells the build root by the sources of the root module" {
+    const SrcLocCache = debug.Dwarf.CompileUnit.SrcLocCache;
+    const Entry = @typeInfo(@FieldType(SrcLocCache, "files")).pointer.child;
+    const dirs = [_]Entry{ .{ .path = "/zig/lib" }, .{ .path = "/p" }, .{ .path = ".zig-cache" }, .{ .path = "/" }, .{ .path = "/p/s" }, .{ .path = "/q" }, .{ .path = "tmp" } };
+    const generated: Entry = .{ .path = "o/0fd66142b7b8fdae7aeca103fecaa5b1/gen.zig", .dir_index = 2 };
+    for ([_]struct { Entry, []const u8, ?[]const u8 }{
+        .{ .{ .path = "src/root.zig", .dir_index = 1 }, "/p/src", "/p" },
+        .{ .{ .path = "src/sub/a.zig", .dir_index = 1 }, "/p/src", "/p" },
+        // Not in the directory of the root module.
+        .{ .{ .path = "lib/other.zig", .dir_index = 1 }, "/p/src", null },
+        .{ .{ .path = "srcs/a.zig", .dir_index = 1 }, "/p/src", null },
+        .{ .{ .path = "std/std.zig", .dir_index = 0 }, "/p/src", null },
+        .{ .{ .path = "c/a.zig", .dir_index = 4 }, "/p/src", null },
+        .{ .{ .path = "src/root.zig", .dir_index = 5 }, "/p/src", null },
+        .{ .{ .path = "src/root.zig", .dir_index = 9 }, "/p/src", null },
+        // The root module is in the cache too.
+        .{ .{ .path = "tmp/e48c2232a9e53650/a.zig", .dir_index = 2 }, "/p/.zig-cache/tmp/e48c2232a9e53650", "/p/" },
+        .{ .{ .path = "tmp/e48c2232a9e53650/a.zig", .dir_index = 2 }, "/p/.zig-cache/tmp/e48c2232a9e53651", null },
+        .{ .{ .path = "tmp/e48c2232a9e53650/a.zig", .dir_index = 2 }, "/p/cache/tmp/e48c2232a9e53650", null },
+        .{ .{ .path = "tmp/e48c2232a9e53650/a.zig", .dir_index = 2 }, "/p/x.zig-cache/tmp/e48c2232a9e53650", null },
+        .{ .{ .path = "e48c2232a9e53650/a.zig", .dir_index = 6 }, "/p/.zig-cache/tmp/e48c2232a9e53650", null },
+        .{ .{ .path = "src/a.zig", .dir_index = 2 }, "/p/.zig-cache/src", null },
+        // The root module is in the build root: the path is right as it is.
+        .{ .{ .path = "root.zig", .dir_index = 1 }, "/p", null },
+    }) |case| {
+        var files = [_]Entry{ generated, case[0] };
+        const slc: SrcLocCache = .{ .line_table = .{}, .directories = &dirs, .files = &files, .version = 5 };
+        const root = buildRoot(case[1], &slc, 0);
+        if (case[2]) |want| try std.testing.expectEqualStrings(want, root orelse "") else try std.testing.expectEqual(null, root);
+    }
+    // An absolute path starts from nowhere.
+    var files = [_]Entry{.{ .path = "src/root.zig", .dir_index = 1 }};
+    try std.testing.expectEqual(null, buildRoot("/p/src", &.{ .line_table = .{}, .directories = &dirs, .files = &files, .version = 5 }, 0));
 }
 
 test "a line is not run for want of the memory to check it" {
