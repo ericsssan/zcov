@@ -22,7 +22,7 @@ FUNCTIONS = 150
 # Per platform and seed: the lines that ran and are reported run, the others
 # being not settled, and the lines that never ran and are reported run.
 RECORDED = {
-    'Darwin arm64': {1: (1459, 22), 2: (1598, 14), 3: (1646, 18)},
+    'Darwin arm64': {1: (1407, 0), 2: (1541, 0), 3: (1589, 0)},
     'Linux x86_64': {1: (1459, 22), 2: (1601, 14), 3: (1645, 18)},
 }
 

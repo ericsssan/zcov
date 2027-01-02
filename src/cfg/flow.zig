@@ -66,6 +66,9 @@ pub const Region = struct {
     function: u32 = 0,
     /// The regions control can go to from here (see `Result.nextOf`).
     next: Slice = .{},
+    /// Holds nothing but the rest of the increment that a block before it starts
+    /// with, as where adding to a byte takes a loop.
+    counting: bool = false,
     /// Lowest and highest address of the counters whose block the compiler's
     /// table puts here. Only where the probes name their counters.
     counters: ?[2]u64 = null,
@@ -280,6 +283,7 @@ pub fn analyze(gpa: std.mem.Allocator, image: binary.Image, probes: []const Prob
                 .end = b.end,
                 .status = s,
                 .counter_end = b.counter_end,
+                .counting = b.counting,
                 .idom = if (d == none or d == i) null else base + d,
                 .function = base,
                 .next = next,
@@ -474,6 +478,8 @@ const Block = struct {
     start: u64,
     end: u64,
     counter_end: u64,
+    /// See `Region`.
+    counting: bool = false,
     /// Ends in a trap or a call that never returns.
     dead_end: bool = false,
     /// Leaves the function: returns, tail calls or jumps indirectly.
@@ -688,9 +694,43 @@ const Cfg = struct {
                     blk.counter_end = addrs.items[i] + insns.items[i].len;
                     break;
                 }
-            }
+            } else if (arch == .aarch64) self.markCounting(f, addrs.items, block_of, b);
         }
         return self;
+    }
+
+    /// Marks the blocks after `b` that the increment it starts with goes on in:
+    /// a loop around a load and a store that fails when the byte has changed.
+    fn markCounting(self: *Cfg, f: binary.Function, addrs: []const u64, block_of: []const u32, b: u32) void {
+        const blocks = self.blocks.items;
+        // Nothing branches off between the start and the load.
+        var load = b;
+        for (0..blocks.len) |_| {
+            var i = std.sort.lowerBound(u64, addrs, blocks[load].start, orderU64);
+            const loads = while (i < addrs.len and block_of[i] == load) : (i += 1) {
+                if (aarch64.increment(f.code[@intCast(addrs[i] - f.addr)..]) != null) break true;
+            } else false;
+            if (loads) break;
+            if (self.succs.items[load].items.len != 1) return;
+            load = self.succs.items[load].items[0];
+            if (load == b) return;
+        } else return;
+        if (load == b) return;
+        // All that leads to the load without starting over at `b`. More than a
+        // few blocks are a loop of the program, entered from elsewhere.
+        var found: [8]u32 = undefined;
+        found[0] = load;
+        var n: usize = 1;
+        var at: usize = 0;
+        while (at < n) : (at += 1) {
+            for (self.preds.items[found[at]].items) |p| {
+                if (p == b or std.mem.indexOfScalar(u32, found[0..n], p) != null) continue;
+                if (n == found.len) return;
+                found[n] = p;
+                n += 1;
+            }
+        }
+        for (found[0..n]) |t| blocks[t].counting = true;
     }
 
     /// Whether some counter is not added to by exactly one block, always, and
@@ -1181,6 +1221,29 @@ const counter_at = struct {
     }
     const add: u32 = 0x3829_0109; // ldaddb w9, w9, [x8]
 };
+
+test "the retry loop of an increment counts and does nothing else" {
+    const code = comptime a64.bytes(&.{
+        a64.nop, //             0x00 entry
+        a64.cbz(0x04, 0x28), // 0x04
+        a64.nop, //             0x08 counter block
+        a64.b(0x0c, 0x10), //   0x0c
+        a64.nop, //             0x10 tries again from here
+        0x085F_FD69, //         0x14 ldaxrb w9, [x11]
+        0x6B2A_013F, //         0x18 cmp w9, w10, uxtb
+        a64.cbnz(0x1c, 0x24), //0x1c the byte has changed
+        a64.cbnz(0x20, 0x14), //0x20 the store failed
+        a64.cbz(0x24, 0x10), // 0x24
+        a64.nop, //             0x28 the code itself
+        a64.ret, //             0x2c
+    });
+    var fns = [_]binary.Function{.{ .addr = 0, .code = &code }};
+    const probes = [_]Probe{ .{ .addr = 0x00, .executed = true }, .{ .addr = 0x08, .executed = true } };
+    var result = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &fns }, &probes);
+    defer result.deinit(testing.allocator);
+    for ([_]u64{ 0x00, 0x08, 0x28 }) |a| try testing.expect(!result.regions[result.regionAt(a).?].counting);
+    for ([_]u64{ 0x10, 0x14, 0x20, 0x24 }) |a| try testing.expect(result.regions[result.regionAt(a).?].counting);
+}
 
 test "merged increments count where each path picks its counter" {
     // Two paths each load their own counter's address and share the
