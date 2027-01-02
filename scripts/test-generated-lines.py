@@ -357,7 +357,9 @@ class Program:
 
 BUILD = '''const std = @import("std");
 pub fn build(b: *std.Build) void {
-    const t = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("root.zig"), .target = b.graph.host, .optimize = b.standardOptimizeOption(.{}) }) });
+    // The optimiser's choices, and so the numbers in RECORDED, depend on the CPU.
+    const target = b.resolveTargetQuery(.{ .cpu_model = .baseline });
+    const t = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("root.zig"), .target = target, .optimize = b.standardOptimizeOption(.{}) }) });
     b.step("test", "Run tests").dependOn(&b.addRunArtifact(t).step);
 }
 '''
