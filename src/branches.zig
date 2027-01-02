@@ -338,10 +338,17 @@ pub fn functionBodyLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.A
 /// `and`, `or`, `orelse` or `catch`, or of a body without braces. Every prong
 /// counts, not only `else` and `_`: which one is written last depends on the
 /// switch.
-/// Braced bodies of `if`, loops and the like are `conditionalBodies`' concern.
+/// The same goes for the code after a braced body, which carries the line of the
+/// body's last statement, or of its first `defer`, which runs last. Left out are
+/// the bodies of functions and tests, which nothing follows, and a `defer`'s own
+/// block, as its copies sit on paths that do not lead to one another.
 /// Null when `source` does not parse.
 /// Allocates the result and the parse tree with `arena`.
-pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.AutoHashMapUnmanaged(u32, void) {
+///
+/// The value is true for the line of `} else x;`. Nothing else is generated for
+/// that line before the code of `x`, so a row of it on the counter of a block is
+/// the line's own, unlike those of other lines (see `flow.Region.counter_end`).
+pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.AutoHashMapUnmanaged(u32, bool) {
     const Ast = std.zig.Ast;
     const tree = try parseSource(arena, source) orelse return null;
     var newlines: std.ArrayList(usize) = .empty;
@@ -350,7 +357,7 @@ pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.Aut
         arena: std.mem.Allocator,
         tree: Ast,
         newlines: []const usize,
-        out: std.AutoHashMapUnmanaged(u32, void) = .empty,
+        out: std.AutoHashMapUnmanaged(u32, bool) = .empty,
 
         /// Adds the lines of `node`, without a first line that also holds
         /// `before`, the token it follows: that one runs with what precedes.
@@ -360,7 +367,7 @@ pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.Aut
             if (before) |t| if (first == lineOf(l.newlines, l.tree.tokenStart(t))) {
                 first += 1;
             };
-            while (first <= last) : (first += 1) try l.out.put(l.arena, first, {});
+            while (first <= last) : (first += 1) _ = try l.out.getOrPutValue(l.arena, first, false);
         }
 
         /// Whether `node` is a block, labelled or not.
@@ -373,14 +380,74 @@ pub fn sharedCodeLines(arena: std.mem.Allocator, source: [:0]const u8) !?std.Aut
         fn addBodies(l: *@This(), then: Ast.Node.Index, otherwise: ?Ast.Node.Index) !void {
             if (!l.isBlock(then)) try l.add(then, l.tree.firstToken(then) - 1);
             const e = otherwise orelse return;
+            if (l.isBlock(e)) return;
+            const end = l.tree.lastToken(then);
+            const after_brace = l.onlyBraces(end);
             // An `else if` chains: its own bodies are looked at by themselves.
-            if (l.isBlock(e) or l.tree.fullIf(e) != null) return;
-            try l.add(e, l.tree.lastToken(then));
+            if (l.tree.fullIf(e) != null) {
+                const own_line = lineOf(l.newlines, l.tree.tokenStart(end)) != lineOf(l.newlines, l.tree.tokenStart(l.tree.firstToken(e)));
+                return if (after_brace or own_line) l.addOneLine(e);
+            }
+            try l.add(e, end);
+            // In `} else x;` the brace is no code of what precedes.
+            if (after_brace) try l.out.put(l.arena, lineOf(l.newlines, l.tree.tokenStart(end)), true);
+        }
+
+        /// Whether the line of token `t` has only closing braces up to it.
+        fn onlyBraces(l: *@This(), t: Ast.TokenIndex) bool {
+            const line = lineOf(l.newlines, l.tree.tokenStart(t));
+            var at = t;
+            while (l.tree.tokenTag(at) == .r_brace) : (at -= 1) {
+                if (at == 0 or lineOf(l.newlines, l.tree.tokenStart(at - 1)) != line) return true;
+            }
+            return false;
+        }
+
+        /// Adds the line of an `if` or loop that has its body there too. The
+        /// code after it can carry that line when not even the condition ran.
+        fn addOneLine(l: *@This(), node: Ast.Node.Index) !void {
+            const line = lineOf(l.newlines, l.tree.tokenStart(l.tree.firstToken(node)));
+            if (line == lineOf(l.newlines, l.tree.tokenStart(l.tree.lastToken(node)))) try l.add(node, null);
+        }
+
+        /// Adds what the code after the block `node` can carry the line of.
+        fn addLast(l: *@This(), node: Ast.Node.Index) !void {
+            var buf: [2]Ast.Node.Index = undefined;
+            const statements = l.tree.blockStatements(&buf, node) orelse return;
+            if (statements.len == 0) return;
+            for (statements) |s| if (l.tree.nodeTag(s) == .@"defer") {
+                const deferred = l.tree.nodeData(s).node;
+                return if (l.isBlock(deferred)) l.addLast(deferred) else l.addStatement(deferred, l.tree.firstToken(s) - 1);
+            };
+            const last = statements[statements.len - 1];
+            try l.addStatement(last, l.tree.firstToken(last) - 1);
+        }
+
+        fn addStatement(l: *@This(), node: Ast.Node.Index, before: Ast.TokenIndex) !void {
+            // Their own bodies are looked at by themselves.
+            if (l.isBlock(node) or l.tree.fullSwitch(node) != null) return;
+            if (l.tree.fullIf(node) != null or l.tree.fullWhile(node) != null or l.tree.fullFor(node) != null) {
+                const starts_line = lineOf(l.newlines, l.tree.tokenStart(before)) != lineOf(l.newlines, l.tree.tokenStart(l.tree.firstToken(node)));
+                return if (starts_line) l.addOneLine(node);
+            }
+            try l.add(node, before);
         }
     };
     var l: Lines = .{ .arena = arena, .tree = tree, .newlines = newlines.items };
+    // The blocks that `addLast` leaves out.
+    var whole: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        switch (tree.nodeTag(node)) {
+            .fn_decl => try whole.put(arena, tree.nodeData(node).node_and_node[1], {}),
+            .test_decl => try whole.put(arena, tree.nodeData(node).opt_token_and_node[1], {}),
+            .@"defer", .@"errdefer" => try whole.put(arena, tree.nodeData(node).node, {}),
+            else => {},
+        }
+    }
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (!whole.contains(node)) try l.addLast(node);
         if (tree.fullIf(node)) |full| {
             try l.addBodies(full.ast.then_expr, full.ast.else_expr.unwrap());
         } else if (tree.fullWhile(node)) |full| {
@@ -1237,7 +1304,7 @@ test "copiedFunctionLines: names a local type declares are its own" {
 }
 
 test "sharedCodeLines: switch prongs and the right sides of and, or, orelse and catch" {
-    try expectSharedLines(&.{ 3, 4, 7, 8, 9, 10, 11, 12, 13, 17, 19 },
+    try expectSharedLines(&.{ 3, 4, 7, 8, 9, 10, 11, 12, 13, 17, 19, 21 },
         \\fn f(a: bool, b: bool, n: u8) void {
         \\    if ((a and
         \\        b) or
@@ -1264,8 +1331,8 @@ test "sharedCodeLines: switch prongs and the right sides of and, or, orelse and 
     );
 }
 
-test "sharedCodeLines: bodies without braces, not else if or labelled blocks" {
-    try expectSharedLines(&.{ 3, 5, 10, 12, 14 },
+test "sharedCodeLines: bodies without braces, and the end of those with" {
+    try expectSharedLines(&.{ 3, 5, 7, 10, 12, 14, 16, 17 },
         \\fn f(a: bool, b: bool, list: []const u8) void {
         \\    if (a)
         \\        g()
@@ -1445,4 +1512,44 @@ fn expectSharedLines(want: []const u32, source: [:0]const u8) !void {
     while (it.next()) |line| try got.append(arena.allocator(), line.*);
     std.mem.sort(u32, got.items, {}, std.sort.asc(u32));
     try std.testing.expectEqualSlices(u32, want, got.items);
+}
+
+test "sharedCodeLines: what the code after a body can carry the line of" {
+    try expectSharedLines(&.{ 5, 9, 14, 16, 20, 24, 29, 30, 31 },
+        \\fn f(a: bool, b: bool, list: []const u8) void {
+        \\    defer g();
+        \\    if (a) {
+        \\        g();
+        \\        return;
+        \\    }
+        \\    const at = for (list) |v| { if (v == 1) break v; } else 9;
+        \\    defer if (a) {
+        \\        defer h();
+        \\        g();
+        \\        g();
+        \\    };
+        \\    const c = if (a) 1 else
+        \\        2;
+        \\    if (b) {
+        \\        defer g();
+        \\        h();
+        \\    }
+        \\    if (a) {
+        \\        g();
+        \\    } else {
+        \\        // An inner body ends the outer one.
+        \\        while (a) {
+        \\            g();
+        \\        }
+        \\    }
+        \\    if (b) {
+        \\        if (a)
+        \\            g(at, c)
+        \\        else if (b) g();
+        \\    } else if (a) return;
+        \\    errdefer {
+        \\        g();
+        \\    }
+        \\}
+    );
 }

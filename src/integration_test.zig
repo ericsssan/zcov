@@ -1975,7 +1975,7 @@ fn checkAccuracy(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.M
 
     var judged: usize = 0;
     var failures: usize = 0;
-    for ([_][]const u8{ "src/cpu.zig", "src/cases.zig", "src/conditions.zig", "src/root.zig", "src/shared.zig" }) |rel| {
+    for ([_][]const u8{ "src/cpu.zig", "src/bodies.zig", "src/cases.zig", "src/conditions.zig", "src/root.zig", "src/shared.zig" }) |rel| {
         // The extra CPU build judges only cpu.zig. The other files have
         // separate accuracy issues with the non-LSE counter sequence (#70).
         if (cpu != null and !std.mem.eql(u8, rel, "src/cpu.zig")) break;

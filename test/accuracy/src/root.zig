@@ -1,6 +1,7 @@
-// Drives src/cases.zig, src/conditions.zig and src/shared.zig. Every statement in these test bodies runs, so each is
+// Drives src/bodies.zig, src/cases.zig, src/conditions.zig and src/shared.zig. Every statement in these test bodies runs, so each is
 // marked //@H: a `try` that succeeds must not hide the lines after it.
 const std = @import("std");
+const bodies = @import("bodies.zig");
 const cases = @import("cases.zig");
 const conditions = @import("conditions.zig");
 const cpu = @import("cpu.zig");
@@ -222,4 +223,32 @@ test "labeled switches with continue" {
     _ = &zero;
     shared.continued(.push); //@H
     shared.continuedInt(zero); //@H
+}
+
+test "the line after a body" {
+    var on = true;
+    var off = false;
+    std.mem.doNotOptimizeAway(.{ &on, &off });
+    var r: u64 = 0; //@H
+    r +%= bodies.loopElseNever(&.{ 4, 5 }, 5); //@H
+    r +%= bodies.loopElseRun(&.{ 4, 5 }, 6); //@H
+    r +%= bodies.loopElseCallNever(0); //@H
+    r +%= bodies.loopElseCallRun(9); //@H
+    r +%= bodies.lastBreakNever(0); //@H
+    r +%= bodies.lastBreakRun(2); //@H
+    bodies.deferIfNever(off); //@H
+    bodies.deferIfRun(on); //@H
+    bodies.elseInlinedNever(0, &r); //@H
+    bodies.elseInlinedRun(1, &r); //@H
+    bodies.lastReturnNever(&.{ 0, 1 }, on); //@H
+    bodies.lastReturnRun(&.{ 0, 1 }, off); //@H
+    bodies.lastOrelseNever(&.{ 0, 1 }, on); //@H
+    bodies.lastOrelseRun(&.{ 0, 1 }, off); //@H
+    bodies.lastCatchNever(&.{ 0, 1 }, on); //@H
+    bodies.lastCatchRun(&.{ 0, 1 }, off); //@H
+    bodies.elseIfReturnNever(on, off, off, &r); //@H
+    bodies.elseIfReturnRun(off, off, on, &r); //@H
+    bodies.switchInLoopNever(1); //@H
+    bodies.switchInLoopRun(7); //@H
+    std.mem.doNotOptimizeAway(r);
 }

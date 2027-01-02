@@ -412,6 +412,10 @@ fn attribute(
     defer allocator.free(row_regions);
     const states = try attributeRows(allocator, in.exec_keys, in.block_keys, in.coverable_keys, flow_input, row_regions);
     errdefer allocator.free(states);
+    switch (reading) {
+        .table => |by_increment| if (by_increment) |other| dropDisputed(other.*, states, row_regions),
+        .increments => {},
+    }
     // Judged now, on what the counters show, and applied to the rows still
     // counted as run once `dropUnprovenBranches` has had its say.
     const doubted = try allocator.alloc(bool, in.coverable.len);
@@ -420,9 +424,9 @@ fn attribute(
     var bodies: ?Bodies = null;
     defer if (bodies) |*b| b.deinit();
     if (flow_input) |fl| {
-        try doubtSharedRows(allocator, sources, fl.result, in, states, row_regions, doubted, reading);
         switch (reading) {
             .table => |by_increment| {
+                try doubtSharedRows(allocator, sources, fl.result, in, states, row_regions, doubted);
                 bodies = try .init(allocator, sources, fl.result, by_increment, in.coverable, states, row_regions, in.unparsed);
                 try doubtBodyRows(&bodies.?, states, doubted);
             },
@@ -482,6 +486,17 @@ fn attribute(
         }
     }
     return .{ .states = states, .hits = hits };
+}
+
+/// Leaves open the code that ran by the compiler's table alone. The table names
+/// one place for each counter. In optimised code another path can add to it too,
+/// as when a `break` out of a loop shares an increment with the loop's body, and
+/// then the code at the place named did not have to run.
+fn dropDisputed(by_increment: flow.Result, states: []RowState, row_regions: []const u32) void {
+    if (!by_increment.followed) return;
+    for (states, row_regions) |*state, r| {
+        if (state.* == .hit and by_increment.regions[r].status != .executed) state.* = .unknown;
+    }
 }
 
 /// The control flow with each counter applied to the code that increments it,
@@ -828,8 +843,8 @@ fn inlinedCalls(
 /// the prong before it. The rows that fail this are marked in `doubted`.
 ///
 /// A source that does not parse does not say which lines those are, so every
-/// line has to pass. The reading from the increments only unsettles misses, and
-/// keeps its rows then.
+/// line has to pass. Not for the reading from the increments: that only unsettles
+/// misses, and a row it lost would leave a line that ran missed.
 ///
 /// Not applied to other lines: a `defer`'s copies sit on paths that do not
 /// dominate one another, and would all be left unsettled.
@@ -841,36 +856,46 @@ fn doubtSharedRows(
     states: []const RowState,
     row_regions: []const u32,
     doubted: []bool,
-    reading: Reading,
 ) !void {
     const coverable = in.coverable;
     // Parsed once per file, and only for files with a line in question.
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var files: std.StringHashMapUnmanaged(?std.AutoHashMapUnmanaged(u32, void)) = .empty;
+    var files: std.StringHashMapUnmanaged(?std.AutoHashMapUnmanaged(u32, bool)) = .empty;
 
-    var lines: LineRows = try .init(allocator, result, coverable, states, row_regions);
+    var lines: LineRows = try .init(allocator, result, coverable, null, row_regions);
     defer lines.deinit(allocator);
     while (lines.next()) |rows| {
-        const led_to = for (rows) |row| {
+        // Rows on a counter say nothing of most lines, but something of some.
+        var led_to = true;
+        var led_to_counters = true;
+        for (rows) |row| {
             const region = row_regions[row];
             if (states[row] == .hit or !result.reachable(region)) continue;
+            const counts = states[row] == .inherited or result.regions[region].counting;
+            if (counts and result.regions[region].status == .executed) continue;
             for (rows) |other| {
                 if (states[other] == .hit and result.dominates(row_regions[other], region)) break;
-            } else break false;
-        } else true;
-        if (led_to) continue;
+            } else if (counts) {
+                led_to_counters = false;
+            } else {
+                led_to = false;
+                break;
+            }
+        }
+        if (led_to and led_to_counters) continue;
         const first = coverable[rows[0]];
         const file = try files.getOrPut(arena, first.file);
         if (!file.found_existing) {
             // For one that cannot be read, `dropUnprovenBranches` doubts every row.
-            file.value_ptr.* = if (try sources.text(first.file)) |src| try branches.sharedCodeLines(arena, src) else @as(std.AutoHashMapUnmanaged(u32, void), .empty);
+            file.value_ptr.* = if (try sources.text(first.file)) |src| try branches.sharedCodeLines(arena, src) else @as(std.AutoHashMapUnmanaged(u32, bool), .empty);
             if (file.value_ptr.* == null) try in.unparsed.insert(first.file);
         }
         if (file.value_ptr.*) |shared| {
-            if (!shared.contains(first.line)) continue;
-        } else if (reading == .increments) continue;
+            const own_counters = shared.get(first.line) orelse continue;
+            if (led_to and !own_counters) continue;
+        } else if (led_to) continue;
         for (rows) |row| {
             if (states[row] == .hit) doubted[row] = true;
         }
@@ -2467,6 +2492,97 @@ test "a missed line stays not settled in a body with only a skipped operand for 
     try std.testing.expectEqual(Verdict.run, got[0]);
     try std.testing.expectEqual(Verdict.missed, got[1]);
     try std.testing.expectEqual(Verdict.not_settled, got[2]);
+}
+
+test "a missed line that an increment shows was reached stays not settled at the end of a body" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data =
+        \\fn f() void { while (c()) {
+        \\    g();
+        \\    x = 58;
+        \\} }
+    });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    // Line 3 also has code in the second exit, which the success path does not
+    // lead to. Only a line that reads as run is doubted for that.
+    const got = try testVerdicts(3, &misplaced_exit.words, &misplaced_exit.table, .{ 0x0c, 0x20, 0x40 }, path, .{ 22, 5, 5 }, .{ .lines = .{ 1, 3, 3 } });
+    try std.testing.expectEqual(Verdict.run, got[0]);
+    try std.testing.expectEqual(Verdict.not_settled, got[1]);
+}
+
+test "a line stays run when the retry loop of another counter carries it" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data =
+        \\fn f() void { while (c()) {
+        \\    g();
+        \\    x = 58;
+        \\} }
+    });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    const got = try testVerdicts(3, &.{
+        0xD503_201F, //                           0x00 entry: nop
+        0x3400_0128, //                           0x04 cbz w8, 0x28
+        0xD503_201F, 0x1400_0001, //              0x08 never ran: nop, b 0x10
+        0xD503_201F, //                           0x10 tries again from here
+        0x085F_FD69, 0x6B2A_013F, //              0x14 ldaxrb w9, [x11]; cmp w9, w10, uxtb
+        0x3500_0049, 0x35FF_FFA9, 0x34FF_FF69, // 0x1c cbnz 0x24; 0x20 cbnz 0x14; 0x24 cbz 0x10
+        0xD503_201F, 0xD65F_03C0, //              0x28 ran: nop, ret
+    }, &.{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x08, .count = 0 },
+        .{ .pc = 0x28, .count = 1 },
+    }, .{ 0x04, 0x2c, 0x10 }, path, .{ 22, 5, 5 }, .{ .lines = .{ 1, 3, 3 } });
+    try std.testing.expectEqual(Verdict.run, got[1]);
+}
+
+test "a line with `} else x;` is not run when its own counter is zero" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data =
+        \\fn f() void { if (c()) {
+        \\    g();
+        \\} else x = 58; }
+    });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a.zig", a);
+    defer a.free(path);
+    // Line 3 is where the `else` side adds to its counter, and in the code after.
+    const got = try testVerdicts(3, &two_arms, &.{
+        .{ .pc = 0x00, .count = 1 },
+        .{ .pc = 0x10, .count = 1 },
+        .{ .pc = 0x20, .count = 0 },
+        .{ .pc = 0x30, .count = 1 },
+    }, .{ 0x0c, 0x20, 0x3c }, path, .{ 19, 8, 3 }, .{ .lines = .{ 1, 3, 3 } });
+    try std.testing.expectEqual(Verdict.run, got[0]);
+    try std.testing.expectEqual(Verdict.not_settled, got[2]);
+}
+
+test "code is not run when its counter was added to elsewhere" {
+    // Two paths add to counter 1. The table names the one that did not run.
+    const words = [_]u32{
+        0xB000_0008, 0x9100_0108, 0x3829_0109, // 0x00 entry: adds to counter 0
+        0x3400_00A8, //                           0x0c cbz w8, 0x20
+        0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x10 one path: counter 1
+        0xD65F_03C0, //                           0x1c ret
+        0xB000_0008, 0x9100_0508, 0x3829_0109, // 0x20 the other: counter 1
+        0xB000_0008, 0x9100_0908, 0x3829_0109, // 0x2c and counter 2
+        0xD65F_03C0, //                           0x38 ret
+    };
+    for ([_]Verdict{ .not_settled, .run }, [_]u64{ 0x10, 0x20 }, [_]u64{ 0x1c, 0x38 }) |want, named, row| {
+        const got = try testVerdicts(2, &words, &.{
+            .{ .pc = 0x00, .count = 1 },
+            .{ .pc = named, .count = 1 },
+            .{ .pc = 0x2c, .count = 1 },
+        }, .{ 0x0c, row }, "", .{ 1, 1 }, .{});
+        try std.testing.expectEqual(Verdict.run, got[0]);
+        try std.testing.expectEqual(want, got[1]);
+    }
 }
 
 test "a line that never ran is not run where a jump table's edge is unknown" {

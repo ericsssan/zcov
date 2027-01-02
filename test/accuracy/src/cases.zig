@@ -726,3 +726,8 @@ pub noinline fn guardsRun(on: *const bool, r: *u64) void {
         r.* += 2; //@H
     }
 }
+
+/// Inlined into bodies.zig. From its own file it would not show the error there.
+pub inline fn mix(r: *u64, v: u64) void {
+    r.* = (r.* ^ v) *% 31;
+}
