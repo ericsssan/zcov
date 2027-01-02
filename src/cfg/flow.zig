@@ -648,6 +648,8 @@ const Cfg = struct {
         defer stopped.deinit(gpa);
         for (stops.at orelse &.{}) |a| {
             const i = std.sort.lowerBound(u64, addrs.items, a, orderU64);
+            // No call comes before: data in code can be ahead of the first.
+            if (i == 0) continue;
             // The error return trace, which is on the stack too, holds where
             // each error went on from this.
             const before = insns.items[i - 1];
@@ -1446,6 +1448,18 @@ test "what follows a call that did not return is not run" {
     var end = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &one }, probes[0..1], .{ .at = &.{0x14} });
     defer end.deinit(testing.allocator);
     try testing.expectEqual(.executed, end.statusAt(0x08).?);
+
+    // A function can start with data, and an address on the stack can fall in
+    // it or on the first instruction after it.
+    const after_data = comptime a64.bytes(&.{
+        a64.ret, //            0x00 data
+        a64.nop, //            0x04 entry (ran)
+        a64.ret, //            0x08
+    });
+    var late = [_]binary.Function{.{ .addr = 0, .code = &after_data, .data = &.{.{ .start = 0, .end = 4, .jump_table = false }} }};
+    var first = try analyze(testing.allocator, .{ .arch = .aarch64, .functions = &late }, &.{.{ .addr = 4, .executed = true }}, .{ .at = &.{ 0x2, 0x4 } });
+    defer first.deinit(testing.allocator);
+    try testing.expectEqual(.executed, first.statusAt(0x8).?);
 
     // The error return trace holds where each `returnError` went on, and only
     // the compiler's function of that name is the one.
